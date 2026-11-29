@@ -2043,7 +2043,9 @@ class LocalRelay {
           fileId: fileId,
           fileToken: fileToken,
           name: name,
-        ).whenComplete(() => _panInflight.remove(cacheKey)),
+        ).whenComplete(() {
+          _panInflight.remove(cacheKey);
+        }),
       );
       link = await future;
       if (link != null && link.ok && link.url.isNotEmpty) {
