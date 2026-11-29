@@ -109,6 +109,12 @@ class LocalRelay {
   final Map<String, Map<String, String>> _playCookieJar = {};
   static const _playCookieMax = 20;
 
+  /// `do=pan` 解链缓存（同分享/文件短时间内的并发或连续 Range 请求直接复用，避免重复打网盘 API）。
+  static const Duration _panCacheTtl = Duration(minutes: 3);
+  static const int _panCacheMax = 64;
+  final Map<String, _PanCacheEntry> _panCache = {};
+  final Map<String, Future<NativeDriveLink?>> _panInflight = {};
+
   /// 最多记忆多少个 provider，避免任意 `ck=` 参数把会话表撑大。
   static const _playCookieProvidersMax = 32;
 
@@ -451,6 +457,8 @@ class LocalRelay {
     _playTargets.clear();
     _playTargetTokens.clear();
     _playCookieJar.clear();
+    _panCache.clear();
+    _panInflight.clear();
     _streamCache = null;
     _imgCacheDir = null;
     _imgCacheBytes = null;
@@ -481,6 +489,15 @@ class LocalRelay {
     _tmdbImageClient = null;
   }
 
+  void clearPanCache([String? provider]) {
+    if (provider == null || provider.isEmpty) {
+      _panCache.clear();
+      return;
+    }
+    final prefix = '${provider.toLowerCase().trim()}|';
+    _panCache.removeWhere((k, _) => k.startsWith(prefix));
+  }
+
   /// 网盘登录态变化时清掉该 provider 的播放期 Cookie。
   ///
   /// 换账号 / 重新扫码后旧账号的 `__puus` 仍在 jar 里，会覆盖新账号刚注入的
@@ -488,9 +505,11 @@ class LocalRelay {
   void clearPlaySession([String? provider]) {
     if (provider == null || provider.isEmpty) {
       _playCookieJar.clear();
+      _panInflight.clear();
     } else {
       _playCookieJar.remove(provider);
     }
+    clearPanCache(provider);
   }
 
   String playUrl(
@@ -610,8 +629,13 @@ class LocalRelay {
       return;
     }
     try {
-      // /play、/proxy 的分片请求量很大，只在清单/失败时记录；其余路由逐条记。
-      if (path != '/play' && path != '/proxy' && !path.startsWith('/proxy/')) {
+      // /play、/proxy、/img、/file 的请求量很大，只在清单/异常时记录；其余路由逐条记。
+      if (path != '/play' &&
+          path != '/proxy' &&
+          !path.startsWith('/proxy/') &&
+          path != '/img' &&
+          path != '/file' &&
+          !path.startsWith('/file/')) {
         AppLog.i('relay', '${request.method} $path');
       }
       if (path == '/play') {
@@ -1065,11 +1089,19 @@ class LocalRelay {
   /// 问题，没必要把一次长请求拆成几十段。provider 缺失时按 host 兜底
   /// （壳的 `do=pan` 有时不带 `site` 参数）。
   static bool _shouldClampRange(String provider, String target) {
+    final uri = Uri.tryParse(target);
+    final path = uri?.path.toLowerCase() ?? '';
+    if (path.endsWith('.m3u8') ||
+        path.endsWith('.mpd') ||
+        path.endsWith('.ts') ||
+        path.endsWith('.m4s')) {
+      return false;
+    }
     final p = provider.toLowerCase().trim();
     if (p.startsWith('quark') || p.startsWith('uc') || p.startsWith('baidu')) {
       return true;
     }
-    final host = Uri.tryParse(target)?.host.toLowerCase() ?? '';
+    final host = uri?.host.toLowerCase() ?? '';
     if (host.isEmpty) return false;
     return host.contains('quark.cn') ||
         host.contains('uc.cn') ||
@@ -1933,9 +1965,10 @@ class LocalRelay {
         if (head.startsWith('#EXTM3U')) {
           bufferedPlainM3u8 = bytes;
         } else {
+          final preview = head.replaceAll(RegExp(r'\s+'), ' ').trim();
           AppLog.w(
             'relay',
-            '取流 JVM 返回无效 text/plain 响应（HTTP ${upstream.statusCode}, len=${bytes.length}）',
+            '取流 JVM 返回无效 text/plain 响应（HTTP ${upstream.statusCode}, len=${bytes.length}, body=$preview）',
           );
           return false;
         }
@@ -1975,11 +2008,98 @@ class LocalRelay {
         .trim()
         .toLowerCase();
     final text = _panShareText(q, provider);
+    if (text.isEmpty) {
+      return _text(res, 400, 'do=pan 缺少分享地址/描述符');
+    }
     final jvmPort = _jvmProxyPort();
     final shareId = (q['shareId'] ?? q['share_id'] ?? q['surl'] ?? '').trim();
     final fileToken = (q['fileToken'] ?? q['token'] ?? '').trim();
     final fileId = (q['fileId'] ?? q['fsid'] ?? '').trim();
     final name = (q['name'] ?? '').trim();
+    final onlyFileId =
+        shareId.isEmpty && fileToken.isEmpty && fileId.isNotEmpty;
+    final baiduLike =
+        provider.startsWith('baidu') ||
+        text.startsWith('baidu@') ||
+        text.contains('pan.baidu.com') ||
+        text.contains('baidupcs.com');
+
+    final cacheKey = '$provider|$shareId|$fileId|$fileToken|$text';
+    final now = DateTime.now();
+    NativeDriveLink? link;
+    final cached = _panCache[cacheKey];
+    if (cached != null && now.isBefore(cached.expiresAt)) {
+      link = cached.link;
+    } else {
+      if (cached != null) _panCache.remove(cacheKey);
+      final future = _panInflight.putIfAbsent(
+        cacheKey,
+        () => _resolvePanLink(
+          q: q,
+          provider: provider,
+          text: text,
+          jvmPort: jvmPort,
+          shareId: shareId,
+          fileId: fileId,
+          fileToken: fileToken,
+          name: name,
+        ).whenComplete(() => _panInflight.remove(cacheKey)),
+      );
+      link = await future;
+      if (link != null && link.ok && link.url.isNotEmpty) {
+        if (_panCache.length >= _panCacheMax) {
+          _panCache.remove(_panCache.keys.first);
+        }
+        _panCache[cacheKey] = _PanCacheEntry(
+          link,
+          DateTime.now().add(_panCacheTtl),
+        );
+        AppLog.i('relay', 'do=pan 解链成功（已缓存） ${redactUrl(link.url)}');
+      }
+    }
+
+    if (link == null || !link.ok || link.url.isEmpty) {
+      AppLog.w('relay', 'do=pan 解链失败 provider=$provider ${link?.reason ?? ''}');
+      // 本地解不了（典型：分享会话只在壳进程内存里）→ 交回 JVM 宿主代理。
+      if (jvmPort > 0 && jvmPort != _port) {
+        AppLog.i('relay', 'do=pan 改交 JVM 宿主代理 provider=$provider');
+        if (await _tryForwardJvmProxy(request, jvmPort)) return;
+      }
+      // 最后兜底：fileId 确实可能是本人盘文件（不是分享者的 fs_id）。
+      if (onlyFileId && baiduLike) {
+        link = await resolveBaiduDirect(
+          text,
+          cookie: (_driveTokens()['baidu'] ?? '').trim(),
+          episodeName: name,
+        );
+      }
+    }
+    if (link == null || !link.ok || link.url.isEmpty) {
+      return _text(res, 502, '网盘解链失败：${link?.reason ?? '未识别的网盘'}');
+    }
+    final headers = <String, String>{...link.headers};
+    final host = Uri.tryParse(link.url)?.host.toLowerCase() ?? '';
+    if (host.contains('baidu') || host.contains('bdstatic')) {
+      if (_headerValue(headers, HttpHeaders.userAgentHeader).isEmpty) {
+        headers[HttpHeaders.userAgentHeader] = 'netdisk;P2SP;3.0.0;windows;;;';
+      }
+      if (_headerValue(headers, HttpHeaders.refererHeader).isEmpty) {
+        headers[HttpHeaders.refererHeader] = 'https://pan.baidu.com/';
+      }
+    }
+    await _streamTarget(request, link.url, headers, provider: provider);
+  }
+
+  Future<NativeDriveLink?> _resolvePanLink({
+    required Map<String, String> q,
+    required String provider,
+    required String text,
+    required int jvmPort,
+    required String shareId,
+    required String fileId,
+    required String fileToken,
+    required String name,
+  }) async {
     final onlyFileId =
         shareId.isEmpty && fileToken.isEmpty && fileId.isNotEmpty;
     // 壳把分享文件的 fs_id 塞进 fileId、shareId 留空时（fileToken 可能仍有值），
@@ -2003,9 +2123,6 @@ class LocalRelay {
         text.startsWith('uc@') ||
         text.contains('drive.uc.cn') ||
         looksLikeUcCompound(text);
-    if (text.isEmpty) {
-      return _text(res, 400, 'do=pan 缺少分享地址/描述符');
-    }
 
     NativeDriveLink? link;
     // ★ 只有 fileId 的百度请求：fs_id 往往是**分享者**的，不在本账号网盘里，
@@ -2075,38 +2192,7 @@ class LocalRelay {
         );
       }
     }
-
-    if (link == null || !link.ok || link.url.isEmpty) {
-      AppLog.w('relay', 'do=pan 解链失败 provider=$provider ${link?.reason ?? ''}');
-      // 本地解不了（典型：分享会话只在壳进程内存里）→ 交回 JVM 宿主代理。
-      if (jvmPort > 0 && jvmPort != _port) {
-        AppLog.i('relay', 'do=pan 改交 JVM 宿主代理 provider=$provider');
-        if (await _tryForwardJvmProxy(request, jvmPort)) return;
-      }
-      // 最后兜底：fileId 确实可能是本人盘文件（不是分享者的 fs_id）。
-      if (onlyFileId && baiduLike) {
-        link = await resolveBaiduDirect(
-          text,
-          cookie: (tokens['baidu'] ?? '').trim(),
-          episodeName: name,
-        );
-      }
-    }
-    if (link == null || !link.ok || link.url.isEmpty) {
-      return _text(res, 502, '网盘解链失败：${link?.reason ?? '未识别的网盘'}');
-    }
-    AppLog.i('relay', 'do=pan 解链成功 ${redactUrl(link.url)}');
-    final headers = <String, String>{...link.headers};
-    final host = Uri.tryParse(link.url)?.host.toLowerCase() ?? '';
-    if (host.contains('baidu') || host.contains('bdstatic')) {
-      if (_headerValue(headers, HttpHeaders.userAgentHeader).isEmpty) {
-        headers[HttpHeaders.userAgentHeader] = 'netdisk;P2SP;3.0.0;windows;;;';
-      }
-      if (_headerValue(headers, HttpHeaders.refererHeader).isEmpty) {
-        headers[HttpHeaders.refererHeader] = 'https://pan.baidu.com/';
-      }
-    }
-    await _streamTarget(request, link.url, headers, provider: provider);
+    return link;
   }
 
   /// 通用宿主代理 `do=proxy` / `do=url` / `do=img`：按 `url` 原样转发。
@@ -2868,4 +2954,11 @@ class _PlaySession {
 
   /// 立即停止转发：取消对上游响应体的订阅，并关掉那条 HTTP 连接。
   final void Function() cancel;
+}
+
+class _PanCacheEntry {
+  const _PanCacheEntry(this.link, this.expiresAt);
+
+  final NativeDriveLink link;
+  final DateTime expiresAt;
 }
