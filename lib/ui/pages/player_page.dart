@@ -50,6 +50,7 @@ import '../../services/relay/play_speed_meter.dart';
 import '../../services/party/party_room.dart';
 import '../../services/party/watch_party.dart';
 import '../../services/jar_spider/hyms_native.dart';
+import '../../services/jar_spider_service.dart';
 import '../../services/mpv_extension.dart';
 import '../../services/play_page_unwrap.dart';
 import '../../services/danmaku/danmaku_endpoints.dart';
@@ -966,6 +967,46 @@ class _PlayerPageState extends State<PlayerPage>
       }
     }
     if (seq != _openSeq || !mounted) return false;
+    // 内置播放器打开壳内 /chunk 前先做一次单连接探针：
+    // ① 规避壳内 j.f.k() 首次并发登记竞态；
+    // ② 探针 8s 失败则立刻淘汰坏 host 并尝试夸克原生直链 / 换新 host 重试，
+    //    不再傻等 fvp 15s prepare 超时 + 5s dispose 超时。
+    if (JarSpiderService.isLocalChunkPlayUrl(source.url)) {
+      final warmed = await app.sourceService.jar.warmUpLocalPlayUrl(
+        source.url,
+        timeout: const Duration(seconds: 8),
+      );
+      if (seq != _openSeq || !mounted) return false;
+      if (!warmed) {
+        AppLog.w(
+          'player',
+          '/chunk 预热失败，淘汰当前 serve host 并尝试回退 index=$index',
+        );
+        await app.sourceService.jar.evictPlayServeHost();
+        if (seq != _openSeq || !mounted) return false;
+        final rawId = (index >= 0 && index < _episodes.length)
+            ? _episodes[index].url
+            : '';
+        if (rawId.isNotEmpty) {
+          final nativeQuark = await app.sourceService.jar
+              .resolveNativeQuarkFallback(_flag, rawId);
+          if (seq != _openSeq || !mounted) return false;
+          if (nativeQuark != null && nativeQuark.playable) {
+            AppLog.i('player', '/chunk 预热失败，已切换夸克原生直链 index=$index');
+            return _openEpisode(
+              index: index,
+              play: nativeQuark,
+              startMs: startMs,
+              autoAttempt: autoAttempt,
+            );
+          }
+        }
+        if (!autoAttempt && _mediaRetriedEpisode != index) {
+          _mediaRetriedEpisode = index;
+          return _openEpisode(index: index, startMs: startMs);
+        }
+      }
+    }
     AppLog.i(
       'player',
       '开始打开 ${_detail.name} · ${_episodeName.isEmpty ? '正片' : _episodeName} '
@@ -1237,7 +1278,9 @@ class _PlayerPageState extends State<PlayerPage>
       }
       if (!autoAttempt && localSpiderUrl && _mediaRetriedEpisode != index) {
         _mediaRetriedEpisode = index;
-        AppLog.w('player', '本机取流地址打不开，自动重新取链一次 index=$index');
+        AppLog.w('player', '本机取流地址打不开，淘汰旧 host 后自动重新取链一次 index=$index');
+        await app.sourceService.jar.evictPlayServeHost();
+        if (seq != _openSeq || !mounted) return false;
         setState(() {
           _resolving = true;
           _error = '';
