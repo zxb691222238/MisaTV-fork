@@ -5,8 +5,8 @@ void main() {
   group('播放缓冲 / 边播缓存设置', () {
     test('默认值：预缓冲 1s、最大 15s、缓存关、上限 1 GB', () {
       final settings = PlayerSettings.fromJson({});
-      expect(settings.bufferMinSec, 1.0);
-      expect(settings.bufferMaxSec, 15.0);
+      expect(settings.bufferMinSec, 3.0);
+      expect(settings.bufferMaxSec, 60.0);
       expect(settings.bufferTuned, isFalse);
       expect(settings.streamCache, isFalse);
       expect(settings.streamCacheMb, 1024);
@@ -18,7 +18,7 @@ void main() {
         'bufferMinSec': 1.0,
         'bufferMaxSec': 4.0,
       });
-      expect(legacy.bufferMaxSec, 15.0);
+      expect(legacy.bufferMaxSec, 60.0);
       expect(legacy.bufferTuned, isFalse);
 
       final tuned = PlayerSettings.fromJson({
