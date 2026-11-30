@@ -149,6 +149,16 @@ jobs:
         shell: pwsh
         run: ./tool/prepare_windows_runtimes.ps1
 
+      - name: Patch media_kit_libs_windows_video CMake PRE_BUILD
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path "$env:LOCALAPPDATA\Pub\Cache\hosted\pub.dev" -Filter "CMakeLists.txt" -Recurse | Where-Object { $_.FullName -match "media_kit_libs_windows_video.*\\windows\\CMakeLists\.txt$" }
+          foreach ($f in $files) {
+            $c = Get-Content $f.FullName -Raw
+            $c = $c -replace '(add_custom_command\(\s*TARGET\s+[^\r\n]+\r?\n)(\s*COMMAND\b)', '$1  PRE_BUILD $2'
+           Set-Content $f.FullName $c -NoNewline
+           Write-Host "Patched $($f.FullName)"
+          }
       - name: 构建 Windows Release
         run: flutter build windows --release
 
