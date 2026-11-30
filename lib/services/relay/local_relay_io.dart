@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
@@ -36,6 +37,9 @@ class LocalRelay {
 
   static const _playTotalSizesMax = 256;
   final Map<String, int> _playTotalSizes = {};
+  static const int _prefetchMaxEntries = 2;
+  final Map<String, _DrivePrefetchEntry> _drivePrefetchCache = {};
+  final Set<String> _drivePrefetchInFlight = {};
   static const int preferredPort = 9978;
 
   /// BT 取流分片大小：每片写回播放器前做一次 piece 门控。
@@ -326,6 +330,7 @@ class LocalRelay {
   }
 
   int releasePlaySessions({String? keepUrl}) {
+    _drivePrefetchCache.clear();
     if (_playSessions.isEmpty) return 0;
     final keep = keepUrl?.trim() ?? '';
     final drop = <int>[];
@@ -853,6 +858,36 @@ class LocalRelay {
         '/play Range ${range ?? '(无)'} → $clamped ${redactUrl(target)}',
       );
     }
+      if (request.method == 'GET' &&
+          _shouldClampRange(provider, target) &&
+          clamped != null) {
+        final prefKey = '$target\n$clamped';
+        final hit = _drivePrefetchCache.remove(prefKey);
+        if (hit != null &&
+            DateTime.now().difference(hit.createdAt) < const Duration(seconds: 90)) {
+          res.statusCode = hit.statusCode;
+          if (hit.contentType.isNotEmpty) {
+            res.headers.set(HttpHeaders.contentTypeHeader, hit.contentType);
+          }
+          if (hit.contentRange.isNotEmpty) {
+            res.headers.set(HttpHeaders.contentRangeHeader, hit.contentRange);
+          }
+          res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+          res.headers.contentLength = hit.bytes.length;
+          PlaySpeedMeter.instance.add(hit.bytes.length);
+          res.add(hit.bytes);
+          await res.close();
+          AppLog.i('relay', '命中网盘预取缓存 $clamped');
+          _scheduleDrivePrefetch(
+            target: target,
+            headers: headers,
+            provider: provider,
+            currentClamped: clamped,
+            knownTotal: _playTotalSizes[target] ?? knownTotal,
+          );
+          return;
+        }
+      }
     final opened = await _openPlayWithSession(
       target,
       headers: headers,
@@ -872,6 +907,18 @@ class LocalRelay {
     _noteSeekProbe(clamped ?? range, upstream, target);
     // 只在本实例确实改过 Range 时打一行诊断：HLS / DASH 的每个分片都会走
     // 这个函数，无条件打日志会把整份日志淹掉。
+      if (request.method == 'GET' &&
+          upstream.statusCode == HttpStatus.partialContent &&
+          _shouldClampRange(provider, target) &&
+          clamped != null) {
+        _scheduleDrivePrefetch(
+          target: target,
+          headers: headers,
+          provider: provider,
+          currentClamped: clamped,
+          knownTotal: _playTotalSizes[target] ?? knownTotal,
+        );
+      }
     if (changed) {
       final contentRange = _responseHeader(
         upstream,
@@ -1172,6 +1219,84 @@ class LocalRelay {
     if (end == null || end < start) return range;
     if (end <= maxEnd) return range;
     return 'bytes=$start-$maxEnd';
+  }
+
+  static String? _nextDriveRange(String? clamped, int? knownTotal) {
+    if (clamped == null) return null;
+    final m = RegExp(r'^bytes=(\d+)-(\d+)$').firstMatch(clamped.trim());
+    if (m == null) return null;
+    final end = int.tryParse(m.group(2) ?? '');
+    if (end == null) return null;
+    final nextStart = end + 1;
+    if (knownTotal != null && knownTotal > 0 && nextStart >= knownTotal) {
+      return null;
+    }
+    var nextEnd = nextStart + _maxUpstreamRangeBytes - 1;
+    if (knownTotal != null && knownTotal > 0 && nextEnd >= knownTotal) {
+      nextEnd = knownTotal - 1;
+    }
+    return 'bytes=$nextStart-$nextEnd';
+  }
+
+  void _scheduleDrivePrefetch({
+    required String target,
+    required Map<String, String> headers,
+    required String provider,
+    required String? currentClamped,
+    required int? knownTotal,
+  }) {
+    final nextRange = _nextDriveRange(currentClamped, knownTotal);
+    if (nextRange == null) return;
+    final key = '$target\n$nextRange';
+    if (_drivePrefetchCache.containsKey(key) ||
+        _drivePrefetchInFlight.contains(key)) {
+      return;
+    }
+    _drivePrefetchInFlight.add(key);
+    final headerCopy = Map<String, String>.from(headers);
+    unawaited(() async {
+      try {
+        final opened = await _openPlayWithSession(
+          target,
+          headers: headerCopy,
+          method: 'GET',
+          range: nextRange,
+          provider: provider,
+        );
+        final up = opened.response;
+        if (up.statusCode != HttpStatus.partialContent) {
+          await up.drain<void>();
+          return;
+        }
+        final builder = BytesBuilder(copy: false);
+        await for (final chunk in up) {
+          builder.add(chunk);
+          if (builder.length > _maxUpstreamRangeBytes + 65536) {
+            return;
+          }
+        }
+        final bytes = builder.takeBytes();
+        if (bytes.isEmpty) return;
+        while (_drivePrefetchCache.length >= _prefetchMaxEntries) {
+          _drivePrefetchCache.remove(_drivePrefetchCache.keys.first);
+        }
+        _drivePrefetchCache[key] = _DrivePrefetchEntry(
+          statusCode: up.statusCode,
+          contentType: _responseContentType(up),
+          contentRange: _responseHeader(up, HttpHeaders.contentRangeHeader),
+          bytes: bytes,
+          createdAt: DateTime.now(),
+        );
+        AppLog.i(
+          'relay',
+          '预取网盘下一片完成 $nextRange (${(bytes.length / 1048576).toStringAsFixed(1)}MB)',
+        );
+      } catch (_) {
+        // 预取失败静默忽略，不影响主拉流
+      } finally {
+        _drivePrefetchInFlight.remove(key);
+      }
+    }());
   }
 
   /// 只把音视频 / 图片 / 二进制当作可缓存内容，避免把 HTML 错误页写进缓存。
@@ -2963,4 +3088,19 @@ class _PanCacheEntry {
 
   final NativeDriveLink link;
   final DateTime expiresAt;
+}
+
+class _DrivePrefetchEntry {
+  _DrivePrefetchEntry({
+    required this.statusCode,
+    required this.contentType,
+    required this.contentRange,
+    required this.bytes,
+    required this.createdAt,
+  });
+  final int statusCode;
+  final String contentType;
+  final String contentRange;
+  final Uint8List bytes;
+  final DateTime createdAt;
 }
