@@ -425,6 +425,7 @@ class MpvExtension {
     String url, {
     Map<String, String> headers = const {},
     int startSeconds = 0,
+    List<String> extraArgs = const [],
   }) async {
     final exe = await executablePath;
     if (exe.isEmpty) {
@@ -450,6 +451,7 @@ class MpvExtension {
     } catch (_) {
       // 日志目录不可写时不影响播放
     }
+    if (extraArgs.isNotEmpty) args.addAll(extraArgs);
     args.add(url);
     AppLog.i(
       'mpv',
