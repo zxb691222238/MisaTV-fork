@@ -1,18 +1,12 @@
 import 'package:flutter/foundation.dart';
 import 'package:fvp/fvp.dart' as fvp;
+import 'package:video_player_media_kit/video_player_media_kit.dart';
 
-/// 在桌面端用 fvp 接管 video_player，获得 HLS / MKV / FLV 等格式支持。
-///
-/// Android 继续使用官方 ExoPlayer 实现，不覆盖。
+/// Windows 端切换为 media_kit（libmpv）作为 video_player 底层实现；
+/// Linux / macOS 继续使用 fvp；Android 继续使用官方 ExoPlayer。
 void setupPlayerEngine() {
   if (defaultTargetPlatform == TargetPlatform.windows) {
-    fvp.registerWith(
-      options: {
-        'platforms': ['windows'],
-        'video.decoders': ['MFT:d3d=11', 'D3D11', 'DXVA', 'FFmpeg'],
-        'lowLatency': 0,
-      },
-    );
+   VideoPlayerMediaKit.ensureInitialized(windows: true);
   } else if (defaultTargetPlatform == TargetPlatform.linux ||
       defaultTargetPlatform == TargetPlatform.macOS) {
     fvp.registerWith(
