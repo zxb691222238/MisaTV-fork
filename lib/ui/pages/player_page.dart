@@ -1033,7 +1033,7 @@ class _PlayerPageState extends State<PlayerPage>
       final deathWatch = _watchSequentialOnly(source.url);
       try {
         await Future.any<void>([
-          controller.initialize().timeout(const Duration(seconds: 15)),
+          controller.initialize().timeout(Duration(seconds: PlayPageUnwrap.isRangeThrottledDriveCdn(target.url) ? 25 : 15)),
           deathWatch.future,
         ]);
         if (deathWatch.fired()) {
