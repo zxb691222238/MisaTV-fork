@@ -6,6 +6,7 @@ import '../../models/vod.dart';
 import '../../state/app_state.dart';
 import '../services/mpv_extension.dart';
 import '../services/player/external_players.dart';
+import '../services/player/mpv_progress_sync.dart';
 
 /// 把播放地址交给「默认播放器」的统一入口。
 ///
@@ -113,10 +114,30 @@ class DefaultExternalPlayer {
           onMessage?.call('Yaozhi MPV 未安装，已改用内置播放器');
           return false;
         }
+        final syncArgs = playlist == null
+            ? MpvProgressSync.instance.startSession(
+                onPositionMs: (ms) async {
+                  await app.recordHistory(
+                    detail: detail,
+                    site: site,
+                    flag: flag,
+                    episodeName: episodeKey,
+                    episodeIndex: index,
+                    url: play.url,
+                    rawUrl: index >= 0 && index < episodes.length
+                        ? episodes[index].url
+                        : play.url,
+                    headers: play.headers,
+                    positionMs: ms,
+                  );
+                },
+              )
+            : const <String>[];
         await MpvExtension.instance.open(
           playlist ?? source.url,
           headers: playlist == null ? source.headers : const {},
           startSeconds: playlist == null ? seconds : 0,
+          extraArgs: syncArgs,
         );
         AppLog.i('external', 'MPV 已拉起');
       } else {
@@ -138,12 +159,34 @@ class DefaultExternalPlayer {
             break;
           }
         }
+        
+        final kind = externalPlayerKind(customPath);
+        final seekArgs = playlist == null
+            ? externalSeekArgs(kind, seconds)
+            : const <String>[];
+        final syncArgs = playlist == null && kind == 'mpv'
+            ? MpvProgressSync.instance.startSession(
+                onPositionMs: (ms) async {
+                  await app.recordHistory(
+                    detail: detail,
+                    site: site,
+                    flag: flag,
+                    episodeName: episodeKey,
+                    episodeIndex: index,
+                    url: play.url,
+                    rawUrl: index >= 0 && index < episodes.length
+                        ? episodes[index].url
+                        : play.url,
+                    headers: play.headers,
+                    positionMs: ms,
+                  );
+                },
+              )
+            : const <String>[];
         final ok = launchExternalPlayer(
           customPath,
           playlist ?? source.url,
-          extraArgs: playlist == null
-              ? externalSeekArgs(externalPlayerKind(customPath), seconds)
-              : const [],
+         extraArgs: [...seekArgs, ...syncArgs],
           // 进程起不来时（权限 / 杀软拦截 / 路径含特殊字符）以前完全静默，
           // 现在至少能在界面上看到原因，日志里有完整堆栈。
           onLaunchError: (e) => onMessage?.call('$playerName 启动失败：$e'),
