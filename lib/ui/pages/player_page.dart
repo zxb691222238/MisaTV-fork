@@ -3325,16 +3325,10 @@ class _PlayerPageState extends State<PlayerPage>
                                   children: [
                                     if (!_live)
                                       _roundButton(
-                                        icon: _isMobile
-                                            ? Icons.skip_previous_rounded
-                                            : Icons.replay_10_rounded,
-                                        onTap: _isMobile
-                                            ? (_index > 0
-                                                  ? () => _switchTo(_index - 1)
-                                                  : null)
-                                            : () => _seekBy(
-                                                const Duration(seconds: -10),
-                                              ),
+                                        icon: Icons.skip_previous_rounded,
+                                        onTap: _index > 0
+                                            ? () => _switchTo(_index - 1)
+                                            : null,
                                       ),
                                     if (!_live) const SizedBox(width: 22),
                                     _roundButton(
@@ -3347,16 +3341,10 @@ class _PlayerPageState extends State<PlayerPage>
                                     if (!_live) const SizedBox(width: 22),
                                     if (!_live)
                                       _roundButton(
-                                        icon: _isMobile
-                                            ? Icons.skip_next_rounded
-                                            : Icons.forward_10_rounded,
-                                        onTap: _isMobile
-                                            ? (_index + 1 < _episodes.length
-                                                  ? () => _switchTo(_index + 1)
-                                                  : null)
-                                            : () => _seekBy(
-                                                const Duration(seconds: 10),
-                                              ),
+                                        icon: Icons.skip_next_rounded,
+                                        onTap: _index + 1 < _episodes.length
+                                            ? () => _switchTo(_index + 1)
+                                            : null,
                                       ),
                                   ],
                                 ),
@@ -3756,41 +3744,6 @@ class _PlayerPageState extends State<PlayerPage>
               Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
-                  if (!_isMobile && !_live)
-                    IconButton(
-                      tooltip: '上一集',
-                      onPressed: _index > 0
-                          ? () => _switchTo(_index - 1)
-                          : null,
-                      icon: Icon(
-                        Icons.skip_previous_rounded,
-                        color: _index > 0 ? Colors.white : Colors.white24,
-                      ),
-                    ),
-                  if (!_isMobile)
-                    IconButton(
-                      tooltip: _playing ? '暂停' : '播放',
-                      onPressed: _togglePlay,
-                      icon: Icon(
-                        _playing
-                            ? Icons.pause_rounded
-                            : Icons.play_arrow_rounded,
-                        color: Colors.white,
-                      ),
-                    ),
-                  if (!_isMobile && !_live)
-                    IconButton(
-                      tooltip: '下一集',
-                      onPressed: _index + 1 < _episodes.length
-                          ? () => _switchTo(_index + 1)
-                          : null,
-                      icon: Icon(
-                        Icons.skip_next_rounded,
-                        color: _index + 1 < _episodes.length
-                            ? Colors.white
-                            : Colors.white24,
-                      ),
-                    ),
                   IconButton(
                     tooltip: '刷新（重新取流）',
                     onPressed: (_refreshing || _resolving)
@@ -3855,7 +3808,7 @@ class _PlayerPageState extends State<PlayerPage>
                                 label: '音轨',
                                 onTap: _showAudioTracks,
                               ),
-                            if (!_live && _isMobile) ...[
+                            if (!_live) ...[
                               Tooltip(
                                 message: _skipIntro > 0
                                     ? '点按以当前进度覆盖片头，长按精确调整/清除${_skipInheritedFrom.isEmpty ? '' : '（来自$_skipInheritedFrom）'}'
@@ -3884,16 +3837,7 @@ class _PlayerPageState extends State<PlayerPage>
                                   onLongPress: _showSkipSettings,
                                 ),
                               ),
-                            ] else if (!_live)
-                              Tooltip(
-                                message: '跳过片头 / 片尾：${_skipSummary()}',
-                                child: _barAction(
-                                  icon: Icons.content_cut_rounded,
-                                  label: '跳过',
-                                  active: _skipIntro > 0 || _skipOutro > 0,
-                                  onTap: _showSkipSettings,
-                                ),
-                              ),
+                            ],
                             _barAction(
                               icon: Icons.analytics_outlined,
                               label: '详情',
