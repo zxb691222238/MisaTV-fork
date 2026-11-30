@@ -51,7 +51,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.kniephos.kniephos"
+        applicationId = "com.kniephos.kniephos.prefetch"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         // Chaquopy 17 要求 minSdk ≥ 24；Flutter 3.47 的默认值也是 24。
