@@ -23,6 +23,7 @@ import '../../models/site_config.dart';
 import '../../models/user_data.dart';
 import '../../models/vod.dart';
 import '../../models/video_download.dart';
+import '../widgets/app_title_bar.dart';
 import '../widgets/danmaku_overlay.dart';
 import '../widgets/hover_marquee_text.dart';
 import '../widgets/hyms_captcha_dialog.dart';
@@ -3509,13 +3510,12 @@ class _PlayerPageState extends State<PlayerPage>
                       color: Colors.white,
                     ),
                   ),
-                // 最小化到任务栏：只在桌面窗口有意义（移动端没有窗口，
+                // 最小化 / 窗口模式（最大化/还原）：只在桌面窗口有意义（移动端没有窗口，
                 // 全屏时缩下去会让人以为播放器崩了）。
-                if (!mini && _isDesktop && !_fullscreen)
-                  IconButton(
-                    tooltip: '最小化',
-                    onPressed: () => unawaited(minimizeAppWindow()),
-                    icon: const Icon(Icons.remove_rounded, color: Colors.white),
+                if (!mini && !_fullscreen)
+                  const WindowChromeButtons(
+                    color: Colors.white,
+                    showClose: false,
                   ),
                 if (!mini && hasCustomWindowChrome)
                   IconButton(

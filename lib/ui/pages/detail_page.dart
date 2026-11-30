@@ -19,6 +19,7 @@ import '../../services/torrent/torrent_play.dart';
 import '../../state/app_state.dart';
 import '../open_player.dart';
 import '../raw_play.dart';
+import '../widgets/app_title_bar.dart';
 import '../widgets/drive_login_prompt.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/glass.dart';
@@ -2387,12 +2388,7 @@ class _TopBar extends StatelessWidget {
                 color: favorite ? theme.colorScheme.error : null,
               ),
             ),
-            if (hasCustomWindowChrome)
-              IconButton(
-                tooltip: '退出软件',
-                onPressed: closeAppWindow,
-                icon: const Icon(Icons.power_settings_new_rounded),
-              ),
+            const WindowChromeButtons(),
           ],
         ),
       ),

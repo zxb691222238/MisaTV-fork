@@ -9,6 +9,7 @@ import '../../services/download/video_download_manager.dart';
 import '../../services/download/video_download_service.dart';
 import '../../services/relay/local_relay.dart';
 import '../../services/torrent/download_folder.dart';
+import '../widgets/app_title_bar.dart';
 import '../widgets/empty_state.dart';
 
 /// 下载管理：手动下载的记录（暂停 / 继续 / 删除）+ 边播缓存统计与清理。
@@ -296,6 +297,7 @@ class _VideoDownloadsPageState extends State<VideoDownloadsPage> {
                   PopupMenuItem(value: 'delete', child: Text('删除全部（含文件）')),
                 ],
               ),
+              const WindowChromeButtons(),
             ],
           ),
           body: RefreshIndicator(
