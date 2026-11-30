@@ -26,7 +26,7 @@ dependencies:
   video_player: ^2.14.1
   fvp: ^0.39.1
   video_player_media_kit: ^2.0.0
-  media_kit_libs_windows_video: any
+  media_kit_libs_video: ^1.0.7
   path_provider: ^2.1.6
   flutter_js: ^0.8.7
   crypto: ^3.0.8
