@@ -383,8 +383,8 @@ class PlayerSettings {
     this.overlayVisible = false,
     this.volume = 1.0,
     this.m3u8Purify = false,
-    this.bufferMinSec = 1.0,
-    this.bufferMaxSec = 15.0,
+    this.bufferMinSec = 3.0,
+    this.bufferMaxSec = 60.0,
     this.bufferTuned = false,
     this.streamCache = false,
     this.streamCacheMb = 1024,
@@ -655,10 +655,10 @@ class PlayerSettings {
           .clamp(0.0, 1.0)
           .toDouble(),
       m3u8Purify: (j['m3u8Purify'] as bool?) ?? false,
-      bufferMinSec: ((tuned ? storedMin : null) ?? 1.0)
+      bufferMinSec: ((tuned ? storedMin : null) ?? 3.0)
           .clamp(0.2, 30.0)
           .toDouble(),
-      bufferMaxSec: ((tuned ? storedMax : null) ?? 15.0)
+      bufferMaxSec: ((tuned ? storedMax : null) ?? 60.0)
           .clamp(1.0, 120.0)
           .toDouble(),
       bufferTuned: tuned,
