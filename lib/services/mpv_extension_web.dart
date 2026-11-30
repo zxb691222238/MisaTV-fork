@@ -21,6 +21,7 @@ class MpvExtension {
     String url, {
     Map<String, String> headers = const {},
     int startSeconds = 0,
+    List<String> extraArgs = const [],
   }) async {
     throw const MpvException('Yaozhi MPV 扩展仅支持 Windows 桌面版');
   }
