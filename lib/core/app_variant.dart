@@ -9,7 +9,7 @@
 ///
 /// TV 版保留：沉浸观影界面、Python 蜘蛛、JS 蜘蛛、jar/DEX 蜘蛛（安卓原生
 /// DexClassLoader，不需要 JRE）、直播、网盘、WebDAV、弹幕、流转。
-/// TV 版移除：常规 UI 页面、一起看、DLNA 投屏、外部播放器管理、
+/// TV 版移除：常规 UI 页面、一起看、外部播放器管理、
 /// JVM 运行时资源、aria2c、多余字体。
 library;
 

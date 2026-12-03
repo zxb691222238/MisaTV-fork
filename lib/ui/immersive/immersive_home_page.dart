@@ -3,13 +3,16 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../app.dart';
+import '../../core/app_variant.dart';
 import '../../models/site_config.dart';
 import '../../models/user_data.dart';
 import '../../models/vod.dart';
 import '../../services/artwork/artwork_service.dart';
 import '../../services/discover/discover_models.dart';
+import '../../services/jar_spider/spider_failure.dart';
 import '../../state/app_state.dart';
 import '../widgets/mouse_drag_scroll.dart';
+import '../widgets/repo_picker.dart';
 import 'focus_memory.dart';
 import 'hero_title_style.dart';
 import 'immersive_category_page.dart';
@@ -26,6 +29,7 @@ class ImmersiveHomePage extends StatefulWidget {
 
 class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
   String _siteKey = '__init__';
+  String _profileId = '__init__';
   bool _loading = true;
   String? _error;
   List<ImmersiveHeroItem> _hero = const [];
@@ -46,6 +50,9 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
   /// 首页整体的键盘 / 遥控器焦点入口：方向键在货架之间移动。
   final FocusNode _rootFocus = FocusNode(debugLabel: 'immersive-home');
 
+  /// 仓库 / 订阅切换按钮的焦点节点（TV 方向键可达）。
+  final FocusNode _repoFocus = FocusNode(debugLabel: 'immersive-repo');
+
   @override
   void initState() {
     super.initState();
@@ -58,6 +65,7 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
     }
     _focusNodes.clear();
     _rootFocus.dispose();
+    _repoFocus.dispose();
     super.dispose();
   }
 
@@ -99,8 +107,10 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
     super.didChangeDependencies();
     final app = AppScope.of(context);
     final key = app.activeSiteKey ?? '';
-    if (key == _siteKey) return;
+    final profileId = app.activeProfileId ?? '';
+    if (key == _siteKey && profileId == _profileId) return;
     _siteKey = key;
+    _profileId = profileId;
     _load();
   }
 
@@ -164,7 +174,7 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = '$e';
+        _error = classifySpiderFailure(e).message;
       });
     }
     if (mounted) await _loadContinueWatching(app);
@@ -497,14 +507,85 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
     );
   }
 
+  Widget _buildShelf(
+    BuildContext context,
+    int shelfIndex, {
+    required bool wide,
+  }) {
+    final theme = Theme.of(context);
+    final m = ImmersiveMetrics.of(context);
+    final shelf = _shelves[shelfIndex];
+    return Padding(
+      padding: EdgeInsets.fromLTRB(m.gutter, 0, m.gutter, 0),
+      child: ImmersiveShelf(
+        title: shelf.title,
+        itemCount: shelf.items.length,
+        height: wide ? m.landscapeShelfHeight : m.shelfHeight,
+        trailing: wide
+            ? Text(
+                '断点续播',
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: theme.colorScheme.primary.withValues(alpha: 0.82),
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1,
+                ),
+              )
+            : null,
+        itemBuilder: (context, index) {
+          final entry = shelf.items[index];
+          final key = _shelfKey(shelfIndex, index);
+          void open() {
+            // 记住位置：从详情页返回时恢复到这里。
+            _focusMemory.remember(key);
+            _open(entry);
+          }
+
+          if (wide) {
+            return ImmersiveWideCard(
+              title: entry.title,
+              subtitle: entry.subtitle,
+              fallback: entry.fallback,
+              imageHeaders: entry.headers,
+              badge: entry.resume ? '继续观看' : entry.badge,
+              progress: entry.progress,
+              width: m.landscapeCardWidth,
+              focusNode: _focusNodeFor(key),
+              onFocus: () => _focusMemory.remember(key),
+              onTap: open,
+              onLongPress: entry.resume ? () => _showEntryMenu(entry) : null,
+              onSecondaryTap: entry.resume ? () => _showEntryMenu(entry) : null,
+            );
+          }
+          return ImmersiveCard(
+            title: entry.title,
+            year: entry.year,
+            subtitle: entry.subtitle,
+            fallback: entry.fallback,
+            imageHeaders: entry.headers,
+            badge: entry.badge,
+            progress: entry.progress,
+            showText: false,
+            width: m.shelfCardWidth,
+            focusNode: _focusNodeFor(key),
+            onFocus: () => _focusMemory.remember(key),
+            onTap: open,
+            onLongPress: entry.resume ? () => _showEntryMenu(entry) : null,
+            onSecondaryTap: entry.resume ? () => _showEntryMenu(entry) : null,
+          );
+        },
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
     final theme = Theme.of(context);
-    // Hero 直接铺满整屏：大屏模式下第一眼就是完整横图，向下滚动才是分类与货架。
-    // 窄屏（手机）按响应式指标收窄，避免按钮被挤出屏幕。
+    // Hero 只占宽屏约 68% 高度，让首屏同时露出继续观看；窄屏按响应式
+    // 指标收窄，避免按钮被挤出屏幕。
     final m = ImmersiveMetrics.of(context);
     final heroHeight = m.heroHeight;
+    final continueShelf = _shelves.indexWhere((shelf) => shelf.title == '继续观看');
 
     if (_loading) {
       return const Center(child: CircularProgressIndicator());
@@ -542,19 +623,52 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              ImmersiveHero(items: _hero, height: heroHeight),
+              ImmersiveHero(
+                items: _hero,
+                height: heroHeight,
+                // TV 推荐位不自行跳页；桌面大屏保留缓慢轮播，鼠标 / 焦点
+                // 进入主按钮时自动暂停。
+                autoRotate: !kMisaTv,
+              ),
+              if (continueShelf >= 0) ...[
+                _buildShelf(context, continueShelf, wide: true),
+                const SizedBox(height: 24),
+              ],
               Padding(
                 padding: EdgeInsets.fromLTRB(m.gutter, 4, m.gutter, 0),
                 child: Row(
                   children: [
                     Text(
-                      '当前源',
+                      '精选片库',
                       style: theme.textTheme.labelMedium?.copyWith(
                         color: Colors.white.withValues(alpha: 0.44),
                         letterSpacing: 1.4,
                       ),
                     ),
                     const SizedBox(width: 10),
+                    TextButton.icon(
+                      focusNode: _repoFocus,
+                      onPressed: () => showImmersiveRepoPicker(context),
+                      style: TextButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                      ),
+                      icon: Icon(
+                        Icons.account_tree_rounded,
+                        size: 18,
+                        color: Colors.white.withValues(alpha: 0.72),
+                      ),
+                      label: Text(
+                        '仓库',
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
                     PopupMenuButton<String>(
                       tooltip: '切换源',
                       initialValue: app.activeSiteKey,
@@ -636,13 +750,13 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
                       Text(
                         '分类浏览',
                         style: theme.textTheme.titleLarge?.copyWith(
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 0.2,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: -0.2,
                         ),
                       ),
                       const SizedBox(width: 12),
                       Text(
-                        '点击进入分类选片',
+                        '按分类探索',
                         style: theme.textTheme.labelSmall?.copyWith(
                           color: Colors.white.withValues(alpha: 0.42),
                         ),
@@ -652,7 +766,7 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
                 ),
                 const SizedBox(height: 12),
                 SizedBox(
-                  height: 48,
+                  height: 54,
                   child: ScrollConfiguration(
                     behavior: const MouseDragScrollBehavior(),
                     child: ListView.separated(
@@ -679,43 +793,13 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
                 shelfIndex < _shelves.length;
                 shelfIndex++
               ) ...[
-                Padding(
-                  padding: EdgeInsets.fromLTRB(m.gutter, 0, m.gutter, 0),
-                  child: ImmersiveShelf(
-                    title: _shelves[shelfIndex].title,
-                    itemCount: _shelves[shelfIndex].items.length,
-                    height: m.shelfHeight,
-                    itemBuilder: (context, index) {
-                      final entry = _shelves[shelfIndex].items[index];
-                      final key = _shelfKey(shelfIndex, index);
-                      return ImmersiveCard(
-                        title: entry.title,
-                        year: entry.year,
-                        subtitle: entry.subtitle,
-                        fallback: entry.fallback,
-                        imageHeaders: entry.headers,
-                        badge: entry.badge,
-                        progress: entry.progress,
-                        showText: false,
-                        width: m.shelfCardWidth,
-                        focusNode: _focusNodeFor(key),
-                        onFocus: () => _focusMemory.remember(key),
-                        onTap: () {
-                          // 记住位置：从详情页返回时恢复到这里。
-                          _focusMemory.remember(key);
-                          _open(entry);
-                        },
-                        onLongPress: entry.resume
-                            ? () => _showEntryMenu(entry)
-                            : null,
-                        onSecondaryTap: entry.resume
-                            ? () => _showEntryMenu(entry)
-                            : null,
-                      );
-                    },
-                  ),
-                ),
-                const SizedBox(height: 30),
+                // 继续观看已经在 Hero 下方以宽卡展示，不重复占一排小海报。
+                if (shelfIndex == continueShelf) ...[
+                  const SizedBox(height: 30),
+                ] else ...[
+                  _buildShelf(context, shelfIndex, wide: false),
+                  const SizedBox(height: 30),
+                ],
               ],
             ],
           ),
@@ -747,23 +831,45 @@ class _CategoryChip extends StatelessWidget {
       onFocusChange: (focused) {
         if (focused) onFocus?.call();
       },
-      builder: (context, active) => AnimatedContainer(
-        duration: const Duration(milliseconds: 150),
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
-        decoration: BoxDecoration(
-          color: Colors.white.withValues(alpha: active ? 0.13 : 0.07),
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(
+      builder: (context, active) => AnimatedScale(
+        scale: active ? 1.045 : 1,
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOutCubic,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 150),
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+          decoration: BoxDecoration(
             color: active
-                ? theme.colorScheme.primary.withValues(alpha: 0.55)
-                : Colors.white.withValues(alpha: 0.08),
+                ? theme.colorScheme.primary.withValues(alpha: 0.18)
+                : Colors.white.withValues(alpha: 0.07),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: active
+                  ? theme.colorScheme.primary
+                  : Colors.white.withValues(alpha: 0.08),
+              width: active ? 1.5 : 1,
+            ),
           ),
-        ),
-        child: Text(
-          label,
-          style: theme.textTheme.titleSmall?.copyWith(
-            fontWeight: FontWeight.w600,
-            color: Colors.white.withValues(alpha: active ? 0.96 : 0.78),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                label,
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  color: Colors.white.withValues(alpha: active ? 1 : 0.78),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 17,
+                color: active
+                    ? theme.colorScheme.primary
+                    : Colors.white.withValues(alpha: 0.34),
+              ),
+            ],
           ),
         ),
       ),

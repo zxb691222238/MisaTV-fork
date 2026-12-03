@@ -174,7 +174,7 @@ class ProxyRuntime {
 
   /// 局域网 / 私有地址：不应丢进远程代理。
   ///
-  /// WebDAV（NAS / OpenList）、DLNA、Emby 这类目标通常只在局域网可达；
+  /// WebDAV（NAS / OpenList）、Emby 这类目标通常只在局域网可达；
   /// 用户开启 Clash 的系统代理后，把 192.168.x.x 也发给代理会直接超时，
   /// 表现就是「同步/媒体库连不上」。这里统一按私有网段直连。
   static bool isPrivateHost(String host) {

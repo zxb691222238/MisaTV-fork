@@ -108,25 +108,17 @@ class LanDiscovery {
 
   bool get active => _active;
 
-  /// 进入被动监听：只应答 probe，不主动广播。
+  /// 进入被动监听：**只应答** probe，不广播。
   ///
-  /// 与 [start] 共用同一个 socket；已经 start 过就直接标记为 active。
+  /// [active] 表示「用户打开了流转面板，正在主动寻找设备」。它必须保持 false：
+  /// 被动就绪只是让本机能被别人找到，不该向外发任何包。
+  ///
+  /// 这里不能顺便起 [probeNow] 定时器 —— 那会把被动就绪变成常驻广播
+  /// （旧实现的缺陷：应用一启动就每 5 秒往 255.255.255.255 发包，
+  /// 与注释和 README 里「本机点流转前不会有任何外发流量」相反）。
   Future<bool> listenOnly() async {
-    if (_socket != null) {
-      _active = true;
-      _timer?.cancel();
-      _timer = Timer.periodic(announceInterval, (_) => probeNow());
-      probeNow();
-      return true;
-    }
-    final opened = await _openSocket();
-    if (opened) {
-      _active = true;
-      _timer?.cancel();
-      _timer = Timer.periodic(announceInterval, (_) => probeNow());
-      probeNow();
-    }
-    return opened;
+    if (_socket != null) return true;
+    return _openSocket();
   }
 
   Future<bool> _openSocket() async {

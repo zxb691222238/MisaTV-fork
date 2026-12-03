@@ -1,8 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kniephos/models/local_media.dart';
 import 'package:kniephos/models/media_server.dart';
-import 'package:kniephos/services/party/party_room.dart';
-import 'package:kniephos/services/party/watch_party.dart';
 
 void main() {
   group('媒体服务器配置', () {
@@ -54,50 +52,6 @@ void main() {
       expect(isLocalVideoFile(r'D:\movies\a.mkv'), isTrue);
       expect(isLocalVideoFile('/mnt/a.MP4'), isTrue);
       expect(isLocalVideoFile('/mnt/a.nfo'), isFalse);
-    });
-  });
-
-  group('一起看', () {
-    test('房主地址归一：补协议、去尾斜杠', () {
-      expect(
-        normalizeLanBase(' 192.168.1.5:9979/ '),
-        'http://192.168.1.5:9979',
-      );
-      expect(normalizeLanBase('http://host:1///'), 'http://host:1');
-      expect(normalizeLanBase(''), '');
-    });
-
-    test('房间状态 JSON 往返', () {
-      const state = PartyState(
-        title: '某剧',
-        episodeName: '第 3 集',
-        episodeIndex: 2,
-        positionMs: 61000,
-        playing: true,
-        updatedAt: 123,
-        sender: '客厅',
-      );
-      final restored = PartyState.fromJson(state.toJson());
-      expect(restored.title, '某剧');
-      expect(restored.episodeIndex, 2);
-      expect(restored.positionMs, 61000);
-      expect(restored.playing, isTrue);
-      expect(restored.sender, '客厅');
-    });
-
-    test('房间只有发布后才是 open', () {
-      final room = PartyRoom();
-      expect(room.open, isFalse);
-      room
-        ..code = 'ABC123'
-        ..hostName = '客厅';
-      expect(room.open, isFalse);
-      room.publish(const PartyState(title: '某剧', updatedAt: 1));
-      expect(room.open, isTrue);
-      expect(room.revision, 1);
-      room.clear();
-      expect(room.open, isFalse);
-      expect(room.revision, 0);
     });
   });
 }

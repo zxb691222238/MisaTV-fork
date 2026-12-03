@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 
 import '../../core/platform/process_job.dart';
 import '../../models/download_task.dart';
+import '../bundled_runtime.dart';
 import 'magnet.dart';
 
 /// aria2 `getFiles` 条目（数值字段 JSON 里是**字符串**）。
@@ -102,7 +103,7 @@ List<String> aria2Args({
 /// 内置 BT 引擎（aria2c sidecar，磁力播放的地基）。
 ///
 /// 为什么是 aria2c（而不是纯 Dart BT 实现）：
-///   · 纯 exe、无运行时依赖；自带 DHT / PEX / UDP tracker / 元数据预取 / 选择性下载；
+///   · Windows 为纯 exe，macOS 与所需动态库一起随包；自带 DHT / PEX / UDP tracker / 元数据预取 / 选择性下载；
 ///   · JSON-RPC 的 `bitfield` 能**精确回答「某段字节是否已落盘校验」**——
 ///     这是本地中继不喂零字节的前提。
 ///
@@ -118,13 +119,19 @@ class Aria2Sidecar {
   }) : dir = downloadDir.trim().isNotEmpty
            ? downloadDir.trim()
            : p.join(supportDir, 'bt'),
-       _exe = p.join(supportDir, 'aria2', 'aria2c.exe'),
+       _aria2Dir = Directory(p.join(supportDir, 'aria2')),
+       _exe = p.join(
+         supportDir,
+         'aria2',
+         Platform.isWindows ? 'aria2c.exe' : p.join('bin', 'aria2c'),
+       ),
        _log = logger ?? ((_) {});
 
   static const String assetPath = 'assets/aria2/aria2c.exe';
 
   /// 会话目录（所有 BT 会话共用；按 infoHash 分子目录由 aria2 按种子名自动创建）。
   final String dir;
+  final Directory _aria2Dir;
   final String _exe;
   final void Function(String message) _log;
 
@@ -138,17 +145,20 @@ class Aria2Sidecar {
 
   /// 引擎文件是否就位（缺文件时上层给「未内置 BT 引擎」的人话提示，而不是空等超时）。
   Future<bool> available() async {
-    // 内置的是 Windows 版 aria2c.exe：其它平台直接判定不可用（不做无意义的解包）。
-    if (!Platform.isWindows) return false;
+    if (!Platform.isWindows && !Platform.isMacOS) return false;
     try {
       if (File(_exe).existsSync()) return true;
+      if (Platform.isMacOS) {
+        return BundledRuntime.seed('aria2', _aria2Dir) &&
+            File(_exe).existsSync();
+      }
       return await _extract();
     } catch (_) {
       return false;
     }
   }
 
-  /// 把打包的 aria2c.exe 释放到应用数据目录（只在缺失时写；资产是只读的）。
+  /// 把 Windows 专用 aria2c.exe 释放到应用数据目录（只在缺失时写；资产是只读的）。
   Future<bool> _extract() async {
     try {
       final data = await rootBundle.load(assetPath);

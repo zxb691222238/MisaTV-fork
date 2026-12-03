@@ -1,7 +1,7 @@
 name: kniephos
 description: "MisaTV — 轻量、本地优先的 TVBox 客户端（Flutter 重构）"
 publish_to: 'none'
-version: 1.4.0+15
+version: 1.5.0+16
 
 environment:
   sdk: ^3.13.7
@@ -67,6 +67,8 @@ flutter:
   assets:
     - assets/images/
     - assets/js_lib/
+    - assets/node_runner/
+    - assets/node_runtime/
     - assets/python_runner/
     - assets/python_runner/base/
     - assets/jvm/

@@ -136,7 +136,7 @@ jobs:
           "CL=$clFlags" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Exported CL=$clFlags"
 
-      - name: 缓存运行时下载（JDK / dex2jar / Python）
+      - name: 缓存运行时下载（JDK / dex2jar / Python / Node）
         uses: actions/cache@v4
         with:
           path: .rtcache
@@ -175,6 +175,10 @@ jobs:
               'jre/legal/java.base/LICENSE',
               'd2j/dex-tools-v2.4.jar',
               'python/python.exe',
+              'python/Lib/site-packages/requests/__init__.py',
+              'python/Lib/site-packages/.kniephos-libs-v2',
+              'node/node.exe',
+              'node/LICENSE',
               'unidbg/unidbg-android-0.9.9.jar')) {
             if (-not (Test-Path (Join-Path $rt $need))) {
               throw "缺少随包运行时：$rt/$need（先跑 tool/prepare_windows_runtimes.ps1）"
@@ -189,11 +193,15 @@ jobs:
           $a = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
           $bad = @($a.Entries | Where-Object { $_.FullName -like 'userdata*' })
           $rtOk = @($a.Entries | Where-Object { $_.FullName -eq 'runtime/jre/bin/java.exe' })
+          $pyOk = @($a.Entries | Where-Object { $_.FullName -eq 'runtime/python/Lib/site-packages/requests/__init__.py' })
+          $nodeOk = @($a.Entries | Where-Object { $_.FullName -eq 'runtime/node/node.exe' })
           $rtCount = @($a.Entries | Where-Object { $_.FullName -like 'runtime/*' }).Count
           $count = $a.Entries.Count
           $a.Dispose()
           if ($bad.Count -gt 0) { throw "发布包含有 userdata：$($bad.FullName -join ', ')" }
           if ($rtOk.Count -eq 0) { throw '发布包缺少随包运行时 runtime/jre/bin/java.exe' }
+          if ($pyOk.Count -eq 0) { throw '发布包缺少随包 Python 依赖 requests' }
+          if ($nodeOk.Count -eq 0) { throw '发布包缺少猫源 Node.js 运行时' }
           Write-Host "随包运行时条目=$rtCount"
           Write-Host "文件数=$count 体积=$((Get-Item $zip).Length) 字节"
 

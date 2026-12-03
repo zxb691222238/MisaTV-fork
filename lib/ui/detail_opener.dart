@@ -24,6 +24,15 @@ typedef DetailOpener = Future<void> Function(
 
 DetailOpener? _opener;
 
+/// 只有明确标记为豆瓣/推荐型的源才用全源搜索代替详情页。
+///
+/// 不能用 `id == name` 判断：普通源漏返 `vod_id` 时，解析器会用片名补 ID，
+/// 于是正常资源也会命中该规则，点击后看起来像“没有反应”。
+bool shouldSearchInsteadOfDetail(
+  VodItem item, {
+  required bool isDoubanSource,
+}) => isDoubanSource;
+
 /// 安装详情页打开器（各入口在 runApp 之前调用）。
 void installDetailOpener(DetailOpener opener) => _opener = opener;
 

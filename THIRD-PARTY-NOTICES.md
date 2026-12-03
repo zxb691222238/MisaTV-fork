@@ -21,23 +21,25 @@ MisaTV 本体代码以 GPL-3.0 发布（见 [LICENSE](LICENSE)）。仓库里还
 以及 `assets/jvm/` 下的 `*.jar`（`stubs` 为 TVBox 接口兼容桩、其余为对应 Java 源构建的 shim）
 均为本项目自建内容，随本仓库以 GPL-3.0 发布。
 
-## 二、运行期按需下载（不随仓库分发）
+## 二、桌面随包 / 运行期按需下载（不随仓库分发）
 
 | 运行时 | 用途 | 来源与许可 |
 | --- | --- | --- |
-| JRE 17（Adoptium Temurin） | JAR / DEX 蜘蛛 | GPL-2.0 with Classpath Exception，<https://adoptium.net/> |
+| JRE 17（Adoptium Temurin） | Windows 随包；macOS 准备脚本支持，发布 CI 未启用 | GPL-2.0 with Classpath Exception，<https://adoptium.net/>；随包保留 `legal/` |
 | dex2jar | DEX → JAR 转换 | Apache-2.0，<https://github.com/pxb1988/dex2jar> |
-| CPython 3.11 embedded | PY 蜘蛛 | PSF License，<https://www.python.org/> |
+| CPython 3.11（Windows embedded / macOS python-build-standalone） | Windows 随包；macOS 准备脚本支持，发布 CI 未启用 | PSF License，<https://www.python.org/>；macOS 构建来源 <https://github.com/astral-sh/python-build-standalone> |
+| Node.js 22 | Windows 随包；macOS 准备脚本支持，发布 CI 未启用；Android 全功能版使用 DSH-Android 运行时 | Node.js MIT License，<https://nodejs.org/>；Android 运行时见其随包授权 |
 | TVBus Go 引擎 `.so` | Android TVBus P2P 直播 | 由用户导入的直播源 `core.so` 在运行期下载；不随仓库/APK 分发，许可与内容由源提供方负责 |
-| unidbg 0.9.9 + dynarmic | 加固壳 ARM 桥 | Apache-2.0，<https://github.com/zhkl0228/unidbg> |
+| unidbg 0.9.9 + dynarmic | Windows 随包；macOS 准备脚本支持，发布 CI 未启用 | Apache-2.0，<https://github.com/zhkl0228/unidbg> |
 | okhttp / okio / gson / jsoup / slf4j / bcprov / sqlite-jdbc | 蜘蛛支持库 | Apache-2.0 / MIT / EPL-1.0，取自 Maven 镜像 |
+| aria2 | Windows 使用专用 `aria2c.exe`；macOS 准备脚本支持，发布 CI 未启用 | GPL-2.0，<https://github.com/aria2/aria2>；macOS 动态库依赖随各自许可打包 |
 | Yaozhi MPV 整合包 | 可选外部播放器 | GPL-2.0+，<https://github.com/Yaozhil/mpv-Yaozhi> |
 
 ## 三、不随仓库分发（需自行准备，见 README「运行前准备」）
 
 | 内容 | 原因 |
 | --- | --- |
-| `assets/aria2/aria2c.exe` | 第三方产物（aria2，GPLv2），体积大、可自行下载 |
+| `assets/aria2/aria2c.exe` | Windows 专用第三方产物（aria2，GPLv2），体积大、可自行下载；macOS 不使用此文件 |
 | `assets/jvm/shell-real/*.jar` | 第三方加固壳的真实实现，版权归各自权利人；缺失时自动回退原生解包 |
 
 ## 四、依赖与播放内核

@@ -105,8 +105,8 @@ android {
     }
 
     // 两个构建变体：
-    //   full —— 现有全功能版（沉浸 + 常规 UI + 一起看 + DLNA + 外部播放器）
-    //   tv   —— TV 精简版（只有沉浸界面；砍掉一起看 / DLNA / 外部播放器 / JVM 资源）
+    //   full —— 现有全功能版（沉浸 + 常规 UI + 一起看 + 外部播放器）
+    //   tv   —— TV 精简版（只有沉浸界面；砍掉一起看 / 外部播放器 / JVM 资源）
     //
     // Dart 侧通过 --dart-define=MISA_TV=true 配合，让不用的页面被 tree-shake；
     // 这里只负责「资源与清单层面」的裁剪（字体、assets）。
@@ -125,6 +125,15 @@ android {
 
     packaging {
         jniLibs {
+            // Node 启动器必须由系统解压到 nativeLibraryDir 后执行；
+            // Android 10+ 不允许 exec 应用数据目录里的文件。
+            //
+            // AGP 要求用它替代 manifest 里的 android:extractNativeLibs="true"：
+            // 两者同时出现会让 packageFullRelease 直接失败（实测报错原文
+            // "android:extractNativeLibs is set to true ... instead set
+            // android.packagingOptions.jniLibs.useLegacyPackaging"）。
+            // 所以 manifest 里那条属性必须删掉，不能靠注释说明。
+            useLegacyPackaging = true
             // 双保险：Flutter 的 configureAbis 会在插件 apply 时把所有默认 ABI 加回来，
             // 这里按本次实际构建的 ABI 再把不用的目录排除一次。1.2.0 的 APK 因此
             // 多带了 armv7/x86_64 的 ffmpeg/mdk，约 25 MB。
@@ -223,6 +232,11 @@ kotlin {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+
+    // 更新 APK 通过 FileProvider 以 content:// 交给系统安装器。
+    implementation("androidx.core:core-ktx:1.13.1")
+
     // 核心库脱糖运行时（与 compileOptions.isCoreLibraryDesugaringEnabled 配套）。
     // hook-release.aar 的 AAR 元数据要求 nio flavor 且 >= 2.1.5，普通 flavor 会被拒。
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")

@@ -405,7 +405,7 @@ class ConfigParser {
       message = '已导入（JS 蜘蛛）';
     } else if (type == 3 && bean.isPySpider) {
       status = 'OK';
-      message = '已导入（PY 蜘蛛，首次使用需下载运行时）';
+      message = '已导入（PY 蜘蛛，首次使用自动准备运行时）';
     } else if (type == 3) {
       if (jarReady) {
         status = 'OK';
@@ -413,7 +413,7 @@ class ConfigParser {
       } else {
         status = 'DEGRADE';
         reason = 'UNSUPPORTED_JAR';
-        message = '降级：需先下载 JVM 运行时（设置 → 播放 → JVM 运行时）';
+        message = '降级：JVM 运行时不可用，请重新安装应用后重试';
       }
     } else if (type == 5) {
       status = 'OK';

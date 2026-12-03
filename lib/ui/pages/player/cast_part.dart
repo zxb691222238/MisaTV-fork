@@ -2,33 +2,6 @@ part of '../player_page.dart';
 
 /// 以下逻辑由 [player_page.dart] 的 part 拆分而来，仍可访问 State 私有成员。
 extension _PlayerCastExt on _PlayerPageState {
-  Future<void> _castToDevice() async {
-    final current = _currentPlay;
-    if (current == null || current.url.trim().isEmpty) {
-      _toast('还没有可投屏的播放地址');
-      return;
-    }
-    final app = _app;
-    final source = app.preparePlay(current);
-    final title = '${_detail.name} $_episodeName'.trim();
-    final target = parseCastTarget(
-      source.url,
-      title,
-      _position.inMilliseconds,
-      relayBase: LocalRelay.instance.baseUrl,
-      extraHeaders: source.headers,
-    );
-    if (target.url.trim().isEmpty) {
-      _toast('当前地址无法投屏');
-      return;
-    }
-    await showDlnaCastSheet(
-      context,
-      target: target,
-      davAuth: (id) => app.davService.authHeader(id),
-    );
-  }
-
   /// 多集时生成 M3U 选集列表；单集或生成失败返回 null（回退单地址）。
   Future<String?> _externalPlaylistPath({String? currentUrl}) async {
     final service = _app.externalPlaylist;

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../app.dart';
 import '../../models/vod.dart';
+import '../../services/jar_spider/spider_failure.dart';
 import '../../state/app_state.dart';
 import 'immersive_category_page.dart';
 import 'immersive_metrics.dart';
@@ -116,7 +117,7 @@ class _ImmersiveSearchPageState extends State<ImmersiveSearchPage> {
             if (!mounted) return;
             setState(() {
               _progress = progress;
-              _items = progress.items;
+              _items = progress.aggregatedItems;
               _searching = !progress.finished;
             });
             if (_focusResults && progress.items.isNotEmpty) {
@@ -135,8 +136,11 @@ class _ImmersiveSearchPageState extends State<ImmersiveSearchPage> {
               _focusResults = false;
               _keyword = keyword;
             });
-            ScaffoldMessenger.of(context)
-                .showSnackBar(SnackBar(content: Text('搜索失败：$error')));
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('搜索失败：${classifySpiderFailure(error).message}'),
+              ),
+            );
           },
         );
   }

@@ -6,8 +6,14 @@ import 'immersive_metrics.dart';
 import 'immersive_widgets.dart';
 
 /// 沉浸观影历史页：横图卡片墙 + 观看进度。
+///
+/// 作为「追片」页的一个分页使用时传 [embedded] = true：不再绘制自己的大标题，
+/// 标题层级交给外层（追片 → 历史 / 收藏）。
 class ImmersiveHistoryPage extends StatelessWidget {
-  const ImmersiveHistoryPage({super.key});
+  const ImmersiveHistoryPage({super.key, this.embedded = false});
+
+  /// 嵌入「追片」页时隐藏本页自己的标题区。
+  final bool embedded;
 
   @override
   Widget build(BuildContext context) {
@@ -16,27 +22,33 @@ class ImmersiveHistoryPage extends StatelessWidget {
     final m = ImmersiveMetrics.of(context);
     final items = app.history;
 
+    // 嵌入追片页时外层已经加过 gutter / contentTop，这里不能再加一遍，
+    // 否则窄屏上左右各缩进两次会把「清空历史」按钮挤出屏幕。
     return Padding(
-      padding: EdgeInsets.fromLTRB(m.gutter, m.contentTop, m.gutter, 24),
+      padding: embedded
+          ? EdgeInsets.zero
+          : EdgeInsets.fromLTRB(m.gutter, m.contentTop, m.gutter, 24),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              Text(
-                '观看历史',
-                style: theme.textTheme.displaySmall?.copyWith(
-                  fontWeight: FontWeight.w900,
-                  letterSpacing: -1,
+              if (!embedded) ...[
+                Text(
+                  '观看历史',
+                  style: theme.textTheme.displaySmall?.copyWith(
+                    fontWeight: FontWeight.w900,
+                    letterSpacing: -1,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 14),
-              Text(
-                '${items.length} 条',
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: Colors.white.withValues(alpha: 0.42),
+                const SizedBox(width: 14),
+                Text(
+                  '${items.length} 条',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: Colors.white.withValues(alpha: 0.42),
+                  ),
                 ),
-              ),
+              ],
               const Spacer(),
               if (items.isNotEmpty)
                 TextButton.icon(

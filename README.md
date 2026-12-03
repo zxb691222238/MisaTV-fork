@@ -6,8 +6,8 @@
 
 <p>轻量、本地优先的 TVBox 客户端：导入你自备的站源与直播源，即可在电脑上浏览、搜索与播放。
 Flutter 重写，单进程、无账号、无遥测，数据只保存在本机。
-内置 fvp（libmdk / FFmpeg）播放内核，支持 <code>jar</code> / <code>.js</code> / <code>.py</code> 三类蜘蛛、
-网盘取流、磁力 BT、弹幕、外挂字幕、直播 EPG 与 DLNA 投屏。</p>
+内置 fvp（libmdk / FFmpeg）播放内核，支持 QuickJS、Python、JAR/DEX 与 Node CatVod 蜘蛛、
+网盘取流、磁力 BT、弹幕、外挂字幕、直播 EPG 与设备流转。</p>
 
 </div>
 
@@ -20,8 +20,11 @@ Flutter 重写，单进程、无账号、无遥测，数据只保存在本机。
 ## 支持平台
 
 - Windows 10 及以上（x64，主目标平台）
-- Android（可构建，未做重点调优）
+- macOS（Apple Silicon / arm64；Intel Mac 需另行构建 x64 包）
+- Android 10 及以上（arm64；分为全功能版与 TV 精简版，可并存安装）
 - Web（仅界面预览，播放能力受浏览器编解码与跨域策略限制）
+
+Linux 目前没有 Flutter runner 或发布包；更新器只会选择明确标注 Linux 的资产，不会下载其他平台的包。
 
 ## 屏幕截图
 
@@ -68,13 +71,13 @@ Flutter 重写，单进程、无账号、无遥测，数据只保存在本机。
 - [X] 订阅维护：启动后台静默回源、手动刷新、墓碑（删掉的源不复活）、本地新增源保留、批量删除、体检后一键删失败源、站点字段编辑
 - [X] 本地包改写：`clan://localhost`、`assets://`、`pkg://`、相对 `./` 与 `ext` 内文件
 - [X] 点播：CMS type 0（XML）/ type 1、4（JSON），分类、筛选、详情、线路与选集、分页
-- [X] 三类蜘蛛：`.js`（QuickJS，内置 ESM→CJS、`pdfh` / cheerio / CryptoJS）、`.py`（Windows 按需下载嵌入式 Python 3.11；Android 随 APK 内置 CPython 3.12）、`jar` / DEX（按需下载 JRE 17 + dex2jar）
+- [X] 蜘蛛运行时：`.js`（QuickJS，内置 ESM→CJS、`pdfh` / cheerio / CryptoJS）、`.py`（Windows 随包 Python 3.11；macOS 加载与准备脚本已接入，发布 CI 未启用；Android 随 APK 内置 CPython 3.12）、`jar` / DEX（Windows 随包 JRE 17 + dex2jar；macOS 发布 CI 未启用；Android 走 ART / DexClassLoader）、Node CatVod（Windows 随包 Node.js 22；macOS 发布 CI 未启用；普通 Android 版使用 APK 内置 arm64 运行时，TV 版不包含）
 - [X] 加固壳源（Guard / DexNative）：首次用 unidbg ARM 桥解包并缓存，之后走纯 Java shell-shim 快路径
 - [X] 聚合搜索：多源并发流式返回，CMS / JS / PY / JAR 各自独立并发，按名称 + 年份去重并标注来源
 - [X] 发现与详情：豆瓣元数据补全（封面 / 简介 / 评分 / 演职员 / 相关推荐 / 影评），封面兜底与本地 `/img` 中继
 - [X] 播放：进度记忆、自动连播、倍速、全屏、多音轨、6 种画面比例、跳过片头片尾、长按临时倍速、桌面小窗
 - [X] 独立播放器窗口：内置播放器可弹到软件主界面之外的独立窗口播放，主界面保持可见（沉浸观影模式下自动不生效）
-- [X] 播放增强：弹幕（28 个内置接口 + 自定义）、外挂字幕（SubtitleCat / assrt / 自定义 API）、DLNA 投屏、外部播放器（PotPlayer / VLC / mpv / MPC-HC / 自定义 exe）
+- [X] 播放增强：弹幕（28 个内置接口 + 自定义）、外挂字幕（SubtitleCat / assrt / 自定义 API）、设备流转、外部播放器（PotPlayer / VLC / mpv / MPC-HC / 自定义 exe）
 - [X] 本地中继 `127.0.0.1:9978`：UA / Referer / Cookie 注入、m3u8 分片与密钥递归改写、可选去广告、网盘直链、WebDAV Basic、BT Range 取流
 - [X] 网盘：夸克 / UC / 百度网页扫码登录（WebView2），115 / 哔哩手动粘贴 Cookie，Cookie 注入 jar 系蜘蛛，夸克 `/member` 会话刷新；哔哩 Cookie 为可选增强，不配也能播 360P / 480P
 - [X] 磁力（BT）：内置 aria2c sidecar，边下边播、按体积与集名选片、`/bt` piece 门控
@@ -82,7 +85,9 @@ Flutter 重写，单进程、无账号、无遥测，数据只保存在本机。
 - [X] TVBus P2P 直播（Android）：按直播源 `core.so` 下载 Go 引擎并播放 `tvbus://` 频道；Java 包装随 APK，Go 引擎不随包
 - [X] 自定义直播 UA：可设全局默认，也可只对某个直播接口生效（按地址片段 / 正则匹配），列表与频道流都带上
 - [X] WebDAV 只读直连（OpenList / AList / Nextcloud / 群晖 / 坚果云）
-- [X] 内容过滤（R18 屏蔽，关闭需密码）、备份导出 / 导入、收藏 / 历史 / 搜索历史
+- [X] 一起看：接入 Syncplay 公共服务器，跨网同步播放进度，不需要内网穿透；房主播放后会把本集地址一起发到房间，**没有订阅也能直接看**（网盘地址有时效，失效后房主重播一次即可）
+- [X] 「功能」页：内容过滤（R18 屏蔽，关闭需密码）、一起看房间、接收设备流转
+- [X] 备份导出 / 导入、收藏 / 历史 / 搜索历史
 - [X] 外观：浅色 / 深色 / 跟随系统、5 种主题色、响应式布局、沉浸观影模式
 - [X] 桌面细节：自绘无边框标题栏、老板键 / 托盘、播放时阻止休眠、鼠标静止自动隐藏光标与控制栏
 - [ ] 音频源码直通（SPDIF / HDMI 比特流）、超分辨率 —— libmdk 未提供对应接口，不做假开关
@@ -101,6 +106,12 @@ Flutter 重写，单进程、无账号、无遥测，数据只保存在本机。
 - 安装目录不可写（如 Program Files）时自动回落到 `%APPDATA%\com.kniephos\MisaTV`。
 - 首次运行请先阅读并同意使用声明，再到「设置」页导入你自己的站源 / 直播源。
 
+### macOS
+
+- 当前发行包为 Apple Silicon / arm64 的 `.app` 压缩包，解压后即可运行。
+- 源码已接入 macOS 运行时加载路径和 `tool/prepare_macos_runtimes.sh`，但发布 CI 尚未把 `runtime/` 复制进 `.app`；因此正式包目前不保证 JRE、Python、Node.js、dex2jar、unidbg 与 aria2 随包。
+- 首次运行仍需阅读并同意使用声明，再到「设置」页导入你自己的站源 / 直播源。
+
 ## Q&A
 
 <details>
@@ -116,7 +127,7 @@ A: 多数是源站自身问题：站点失效、需要 `ext` 配置、需要登�
 
 #### Q: 第一次进 JAR / 加固壳源为什么要等几分钟？
 
-A: 这类源首次使用要下载运行时（JRE 17 + dex2jar 约 85MB）并做 `jar → dex` 转换；加固壳源还要用 ARM 桥解包一次（约 20–30 秒）。等待期间首页会显示转换 / 解包提示而不是只剩骨架屏，中断的产物下次启动会直接复用，不会重复跑。
+A: Windows 正式包已随包携带 JRE 17、dex2jar、Python、Node.js 与加固壳支持；安装目录可写时直连随包运行时（不往 userdata 写副本），安装目录只读时首次使用只做本地复制，不再下载运行时；macOS 已接入对应加载路径和准备脚本，但发布 CI 尚未启用随包打包，可能仍走下载或系统运行时兜底。之后还要做 `jar → dex` 转换，加固壳源可能再用 ARM 桥解包一次（约 20–30 秒）。等待期间首页会显示转换 / 解压提示而不是只剩骨架屏，中断的产物下次启动会直接复用，不会重复跑。
 
 #### Q: 为什么网盘播放要求先登录？
 
@@ -136,7 +147,7 @@ A: 不会。设置 → 运行时组件里的 Yaozhi MPV 项会静默检查仓库
 
 #### Q: 支持库和软件更新走什么下载线路？
 
-A: GitHub 上的支持库资产（Yaozhi MPV、JRE/dex2jar、沉浸标题字体）与软件更新统一优先走 `https://gh-proxy.com/` 加速，直连只作兜底；非 GitHub 镜像（华为云、清华、PyPI、Maven）保持原样。
+A: Windows 正式包的 JRE/dex2jar、Python、Node.js 与加固壳支持在构建期准备并随包分发，正常使用不再联网下载；macOS 已接入准备脚本和加载路径，但发布 CI 尚未启用随包。GitHub 上的可选支持库资产（Yaozhi MPV、沉浸标题字体）与软件更新统一优先走 `https://gh-proxy.com/` 加速，直连只作兜底；非 GitHub 镜像（华为云、清华、PyPI、Maven）保持原样。
 
 </details>
 
@@ -145,11 +156,11 @@ A: GitHub 上的支持库资产（Yaozhi MPV、JRE/dex2jar、沉浸标题字体�
 
 #### Q: 为什么克隆下来直接编译跑不起来？
 
-A: 仓库包含源码与大部分资源，但以下两项因体积或版权原因**不随仓库分发**（见下方「运行前准备」）：`assets/aria2/aria2c.exe` 与 `assets/jvm/shell-real/*.jar`。缺它们的表现是：磁力播放提示引擎缺失；两个内置壳源首次调用改走原生解包（需在设置里装加固壳支持），功能不失效只是变慢。
+A: 仓库包含源码与大部分资源，但以下两项因体积或版权原因**不随仓库分发**（见下方「运行前准备」）：Windows 的 `assets/aria2/aria2c.exe` 与 `assets/jvm/shell-real/*.jar`。macOS 的 aria2 准备脚本已提供，但发布 CI 尚未接入；缺少 shell-real jar 时，两个内置壳源首次调用改走原生解包，功能不失效只是变慢。
 
 #### Q: 想改点东西，从哪看起？
 
-A: `lib/core` 是基础设施，`lib/models` 是数据模型，`lib/services` 是业务引擎（蜘蛛、中继、播放解析都在这里），`lib/state/app_state.dart` 是唯一的全局状态，`lib/ui` 是页面与组件。单测在 `test/`。开发约定与踩坑记录见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+A: `lib/core` 是基础设施，`lib/models` 是数据模型，`lib/services` 是业务引擎（CMS、QuickJS、Python、JAR/DEX、Node 猫源、中继、播放解析都在这里），`lib/state/app_state.dart` 是唯一的全局状态，`lib/ui` 是页面与组件。单测在 `test/`，各平台随包脚本在 `tool/`。开发约定与踩坑记录见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
 #### Q: 为什么不引入状态管理框架 / 数据库？
 
@@ -164,8 +175,9 @@ A: 这个项目的状态只有一份（`AppState : ChangeNotifier` + `InheritedN
 ```bash
 flutter pub get
 flutter analyze
-flutter test                 # 纯逻辑单测，不依赖真实源站
+flutter test                 # 逻辑与 widget 单测，不依赖真实源站
 flutter run -d windows       # 需要 Visual Studio 的 C++ 桌面开发工具链
+flutter run -d macos         # Apple Silicon；正式随包运行时由 tool/prepare_macos_runtimes.sh 准备
 flutter run -d android       # 64 位设备 / 模拟器；构建机需要 Python 3.12（Chaquopy）
 flutter run -d chrome
 ```
@@ -173,7 +185,14 @@ flutter run -d chrome
 打包：
 
 ```bash
+# Windows：先准备随包运行时，再构建
+powershell -ExecutionPolicy Bypass -File tool/prepare_windows_runtimes.ps1
 flutter build windows
+
+# macOS：只允许 Apple Silicon / arm64
+./tool/prepare_macos_runtimes.sh
+flutter build macos --release
+
 flutter build apk
 flutter build web
 ```
@@ -190,8 +209,10 @@ powershell -ExecutionPolicy Bypass -File tool/make_icons.ps1
 
 | 缺失项 | 影响 | 补齐方式 |
 | --- | --- | --- |
-| `assets/aria2/aria2c.exe` | 磁力 / BT 播放提示引擎缺失 | 见 [assets/aria2/README.md](assets/aria2/README.md) |
+| `assets/aria2/aria2c.exe`（仅 Windows） | Windows 磁力 / BT 播放提示引擎缺失 | 见 [assets/aria2/README.md](assets/aria2/README.md) |
 | `assets/jvm/shell-real/*.jar` | 两个内置加固壳源改走原生解包（首次慢 20–30 秒） | 见 [assets/jvm/shell-real/README.md](assets/jvm/shell-real/README.md) |
+
+macOS 不使用 Windows 的 `aria2c.exe`。`tool/prepare_macos_runtimes.sh` 已支持在 arm64 上准备 aria2 及其动态库，但当前发布 CI 尚未执行该脚本，也尚未把 `runtime/` 复制进 `.app`。
 
 另外 `mdk-sdk/`（libmdk 上游 SDK 转储）与 `build/`、`.dart_tool/` 已在 `.gitignore` 中排除。
 
@@ -201,15 +222,28 @@ powershell -ExecutionPolicy Bypass -File tool/make_icons.ps1
 lib/
   core/       网络（含 DoH、本机代理桥）、GBK 解码、宽容 JSON、日志、主题、桌面窗口
   models/     配置、影片、直播、用户数据模型
-  services/   配置解析、CMS、聚合搜索、直播与 EPG、播放解析、JS / PY / JAR 蜘蛛、
-              本地中继、网盘登录、WebDAV、DLNA、磁力、字幕、弹幕、豆瓣元数据
+  services/   配置解析、CMS、聚合搜索、直播与 EPG、播放解析、JS / PY / JAR / Node 蜘蛛、
+              本地中继、网盘登录、WebDAV、磁力、字幕、弹幕、豆瓣元数据
   state/      AppState（ChangeNotifier）
-  ui/         页面、沉浸页、组件、底部悬浮导航
+  ui/         页面（含追片 / 功能页）、沉浸页、组件、底部悬浮导航
 assets/       JS 支持库、Python 运行时桥、JVM shims 与源码、字体、图标
-test/         纯逻辑单测（配置解析、影片解析、中继、去广告、字幕、弹幕、磁力、DLNA…）
+tool/         各平台随包运行时准备、TV 字体裁剪、图标与发布辅助脚本
+test/         纯逻辑与 widget 单测（配置解析、影片解析、中继、去广告、字幕、弹幕、磁力…）
 ```
 
-数据存储键、Windows 渲染与关窗退出、设置页折叠规范等开发约定见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+数据存储键、Windows 渲染与关窗退出、底部导航与「功能」页、设置页折叠规范等开发约定见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+
+## 随包运行时与平台隔离
+
+| 平台 / 变体 | 随包运行时 | 明确不随包 |
+| --- | --- | --- |
+| Windows x64 | JRE 17、dex2jar、Maven 宿主库、Python 3.11、Node.js 22、unidbg；aria2 使用 Windows 专用 `aria2c.exe` | Android `.so`、macOS 动态库 |
+| macOS arm64 | 已接入 JRE 17、dex2jar、Maven 宿主库、Python 3.11、Node.js 22、unidbg、aria2 的准备脚本与加载路径；发布 CI 尚未启用随包 | Windows `.exe`、Android Node `.so`、Windows CA |
+| Android 全功能 arm64 | Chaquopy Python 3.12、ART/DexClassLoader、Node arm64 启动器与 `.so` | 桌面 JRE、aria2、Windows/macOS 二进制 |
+| Android TV arm64 | Chaquopy Python 3.12、ART/DexClassLoader、QuickJS | Node 猫源运行时、桌面 JRE、aria2 |
+| Web | 无原生蜘蛛运行时 | 所有桌面 / Android 原生运行时 |
+
+运行时准备脚本只在目标平台执行。macOS 脚本已包含 arm64、ELF/PE 与 Homebrew 路径断言，但这些断言尚未接入发布 CI；正式包当前只经过 Flutter 构建与压缩。
 
 ## 说明
 

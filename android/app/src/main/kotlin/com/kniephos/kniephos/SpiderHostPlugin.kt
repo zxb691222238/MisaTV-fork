@@ -587,10 +587,19 @@ for (dir in dirs) {
                     }
                 }
                 "playerContent" -> {
-                    val vips = (args.getOrNull(2) ?: "").split(",").map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
-                            com.github.catvod.crawler.SpiderDebug.clearRecent()
-                                        clazz.getMethod("playerContent", String::class.java, String::class.java, List::class.java)
-                        .invoke(sp, args.getOrNull(0) ?: "", args.getOrNull(1) ?: "", vips) as? String ?: ""
+                    val flag = args.getOrNull(0) ?: ""
+                    val playId = args.getOrNull(1) ?: ""
+                    val vips = (args.getOrNull(2) ?: "")
+                        .split(",")
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .toMutableList()
+                    // 与桌面 JVM host 对齐：宿主凭据有效时跳过加固壳自己的扫码闸门，
+                    // 避免已登录网盘仍被 WoGGGuard 判定为“未扫码登录无法观看”。
+                    DriveLoginGuard.skip(sp, flag, holder.loader)
+                    com.github.catvod.crawler.SpiderDebug.clearRecent()
+                    clazz.getMethod("playerContent", String::class.java, String::class.java, List::class.java)
+                        .invoke(sp, flag, playId, vips) as? String ?: ""
                 }
                 "liveContent" -> clazz.getMethod("liveContent", String::class.java)
                     .invoke(sp, args.getOrNull(0) ?: "") as? String ?: ""

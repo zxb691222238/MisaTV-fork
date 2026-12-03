@@ -20,7 +20,7 @@ jobs:
     # 固定 macos-latest（当前为 Apple Silicon / arm64）。Flutter 没有官方的
     # universal2 开关，产物是 arm64 单架构；Intel Mac 需 Rosetta 或另建一份 x64。
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 

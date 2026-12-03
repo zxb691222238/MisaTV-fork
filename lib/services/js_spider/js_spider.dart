@@ -17,6 +17,7 @@ import '../play_result_parser.dart';
 import '../drive/drive_ext.dart';
 import 'js_spider_worker.dart';
 import 'js_asset_key.dart';
+import 'node_cat_vod.dart';
 
 /// TVBox JS 蜘蛛（type=3，api 以 .js 结尾）的宿主。
 ///
@@ -458,6 +459,9 @@ class JsSpiderService {
     List<dynamic> args, {
     bool retry = true,
   }) async {
+    if (site.api.startsWith('nodecat://')) {
+      return NodeCatVodService.shared.invoke(site, action, args);
+    }
     final slot = _slotIndex(site.key);
     final handle = await _ensureWorker(slot);
     final port = handle.port;

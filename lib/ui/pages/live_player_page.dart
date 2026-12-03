@@ -845,17 +845,21 @@ class _LivePlayerPageState extends State<LivePlayerPage>
     if (_mini || _fsToggling) return;
     _fsToggling = true;
     final next = !_fullscreen;
-    setState(() {
-      _fullscreen = next;
-      _fsAnim.value = 0;
-    });
     try {
+      setState(() {
+        _fullscreen = next;
+        _fsAnim.value = 0;
+      });
       if (!_isMobile) await setWindowFullscreen(next);
-      if (!mounted) return;
-      await WidgetsBinding.instance.endOfFrame;
-      if (!mounted) return;
-      _fsAnim.forward();
+    } catch (e, s) {
+      AppLog.e('live', '切换全屏失败', e, s);
+      if (mounted) _toast('全屏切换未完成，请重试');
     } finally {
+      // 与点播播放器一致：原生调用失败也必须完成淡入，不能停在黑场。
+      if (mounted) {
+        await WidgetsBinding.instance.endOfFrame;
+        if (mounted) _fsAnim.forward();
+      }
       _fsToggling = false;
     }
   }
@@ -1102,16 +1106,20 @@ class _LivePlayerPageState extends State<LivePlayerPage>
         animation: _fsAnim,
         builder: (context, child) {
           final t = Curves.easeOutCubic.transform(_fsAnim.value);
-          final scale = _fullscreen ? 1.045 - 0.045 * t : 0.955 + 0.045 * t;
           final dim = 1 - t;
+          // Windows 不缩放视频，避免无边框全屏异常时一直放大；其他平台保留
+          // 原有过渡。
+          final content = defaultTargetPlatform == TargetPlatform.windows
+              ? (child ?? const SizedBox.expand())
+              : Transform.scale(
+                  scale: _fullscreen ? 1.045 - 0.045 * t : 0.955 + 0.045 * t,
+                  alignment: Alignment.center,
+                  child: child,
+                );
           return Stack(
             fit: StackFit.expand,
             children: [
-              Transform.scale(
-                scale: scale,
-                alignment: Alignment.center,
-                child: child,
-              ),
+              content,
               if (dim > 0)
                 IgnorePointer(
                   child: ColoredBox(color: Colors.black.withValues(alpha: dim)),

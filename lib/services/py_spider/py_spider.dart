@@ -56,7 +56,7 @@ typedef _PyReady = ({
 /// TVBox Python 蜘蛛（type=3，api 以 .py 结尾）。
 ///
 /// 脚本下载到本地缓存：
-/// - Windows：交给随包 runner.py + 按需下载的嵌入式 Python 进程执行；
+/// - Windows：交给随包 runner.py + 内置嵌入式 Python 进程执行；
 /// - Android：交给 Chaquopy 内置的 CPython，在应用进程内执行同一份 runner.py。
 class PySpiderService {
   PySpiderService({PyRuntime? runtime, this.driveTokens})
@@ -375,9 +375,9 @@ class PySpiderService {
       // Chaquopy 内置解释器：没有 python.exe，runnerDir 由 Kotlin 侧加进 sys.path。
       return (dir: dir, exe: '', script: script, cls: cls, ext: ext);
     }
-    final exe = p.join(dir.path, 'python.exe');
+    final exe = p.join(dir.path, PyRuntime.executableRelativePath);
     if (!File(exe).existsSync()) {
-      throw SourceException('Python 运行时缺少 python.exe，请在设置中重新安装');
+      throw SourceException('Python 运行时缺少解释器，请重新安装应用后重试');
     }
     return (dir: dir, exe: exe, script: script, cls: cls, ext: ext);
   }

@@ -14,9 +14,15 @@ import '../widgets/hover_marquee_text.dart';
 import '../widgets/secondary_long_press.dart';
 import 'player_page.dart';
 
-/// 观看历史：独立的底部导航页面（直播与收藏之间），支持关键词搜索与按源筛选。
+/// 观看历史：支持关键词搜索与按源筛选。
+///
+/// 作为「追片」页的一个分页使用时传 [embedded] = true：此时不再绘制自己的
+/// 大标题与副标题，标题层级交给外层（追片 → 历史 / 收藏）。
 class HistoryPage extends StatefulWidget {
-  const HistoryPage({super.key});
+  const HistoryPage({super.key, this.embedded = false});
+
+  /// 嵌入「追片」页时隐藏本页自己的标题区。
+  final bool embedded;
 
   @override
   State<HistoryPage> createState() => _HistoryPageState();
@@ -95,13 +101,15 @@ class _HistoryPageState extends State<HistoryPage> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                '观看历史',
-                                style: theme.textTheme.headlineSmall?.copyWith(
-                                  fontSize: 26,
+                              // 嵌入追片页时不画大标题：外层已经有「追片」和分页，
+                              // 再叠一层「观看历史」会让标题层级变成三层。
+                              if (!widget.embedded)
+                                Text(
+                                  '观看历史',
+                                  style: theme.textTheme.headlineSmall
+                                      ?.copyWith(fontSize: 26),
                                 ),
-                              ),
-                              const SizedBox(height: 3),
+                              if (!widget.embedded) const SizedBox(height: 3),
                               Text(
                                 all.isEmpty
                                     ? '播放记录只保存在本机'

@@ -1,0 +1,244 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:kniephos/app.dart';
+import 'package:kniephos/core/net/app_http.dart';
+import 'package:kniephos/models/site_config.dart';
+import 'package:kniephos/services/cms_source.dart';
+import 'package:kniephos/services/jar_spider_service.dart';
+import 'package:kniephos/services/js_spider_service.dart';
+import 'package:kniephos/services/live_service.dart';
+import 'package:kniephos/services/local_store.dart';
+import 'package:kniephos/services/py_spider_service.dart';
+import 'package:kniephos/services/search_service.dart';
+import 'package:kniephos/services/source_service.dart';
+import 'package:kniephos/state/app_state.dart';
+import 'package:kniephos/ui/widgets/repo_picker.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _FakeHttp extends AppHttp {
+  _FakeHttp(this.responses);
+
+  final Map<String, String> responses;
+  final List<String> requests = [];
+
+  @override
+  Future<HttpResponseText> getText(
+    String url, {
+    Map<String, String>? headers,
+    Duration timeout = const Duration(seconds: 15),
+    bool useDoh = false,
+  }) async {
+    requests.add(url);
+    final body = responses[url];
+    if (body == null) throw Exception('404: $url');
+    return HttpResponseText(url, body, 200, 'application/json');
+  }
+
+  @override
+  Future<HttpResponseText?> probeText(
+    String url, {
+    Map<String, String>? headers,
+    Duration timeout = const Duration(seconds: 15),
+    int maxBytes = 32 << 10,
+    bool useDoh = false,
+    bool skipBinaryMedia = false,
+  }) async => null;
+}
+
+Future<AppState> _newApp(AppHttp http) async {
+  final tokens = <String, String>{};
+  final source = SourceService(
+    CmsSource(http),
+    JsSpiderService(driveTokens: () => tokens, localSeed: () => {}),
+    PySpiderService(driveTokens: () => tokens),
+    JarSpiderService(
+      driveTokens: () => tokens,
+      driveSeed: () => {},
+      http: http,
+    ),
+  );
+  return AppState(
+    store: await LocalStore.create(),
+    http: http,
+    sourceService: source,
+    searchService: SearchService(source),
+    liveService: LiveService(http, source),
+    driveTokens: tokens,
+  );
+}
+
+String _siteConfig(String key) => jsonEncode({
+  'sites': [
+    {
+      'key': key,
+      'name': key.toUpperCase(),
+      'type': 0,
+      'api': 'https://$key.example/api',
+    },
+  ],
+});
+
+const _depotUrl = 'https://depot.example/dc.txt';
+const _aUrl = 'https://a.example/config.json';
+const _bUrl = 'https://b.example/config.json';
+
+Map<String, String> _responses() => {
+  _depotUrl: jsonEncode({
+    'urls': [
+      {'name': 'A', 'url': _aUrl},
+      {'name': 'B', 'url': _bUrl},
+    ],
+  }),
+  _aUrl: _siteConfig('a'),
+  _bUrl: _siteConfig('b'),
+};
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late Directory supportDir;
+  const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    supportDir = await Directory.systemTemp.createTemp('kniephos-depot-test-');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(pathProvider, (_) async => supportDir.path);
+  });
+
+  tearDown(() async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(pathProvider, null);
+    await supportDir.delete(recursive: true);
+  });
+
+  test('多仓导入只拉取第一个子仓，其余保持未加载', () async {
+    final http = _FakeHttp(_responses());
+    final app = await _newApp(http);
+
+    final outcome = await app.importFromUrl(_depotUrl, name: '测试多仓');
+
+    expect(outcome.depotChildCount, 2);
+    expect(app.profiles.length, 2);
+    expect(app.activeProfile!.name, 'A');
+    expect(app.config!.sites.map((s) => s.key), ['a']);
+    expect(app.profiles.where((p) => p.isLazy).length, 1);
+    expect(http.requests.where((url) => url == _bUrl), isEmpty);
+    expect(app.depotGroups.single.name, '测试多仓');
+    expect(app.depotGroups.single.children.length, 2);
+  });
+
+  test('切换到未加载子仓时才拉取该子仓', () async {
+    final http = _FakeHttp(_responses());
+    final app = await _newApp(http);
+    await app.importFromUrl(_depotUrl);
+    final b = app.profiles.firstWhere((p) => p.url == _bUrl);
+    expect(b.isLazy, isTrue);
+
+    await app.activateProfile(b.id);
+
+    final loadedB = app.profiles.firstWhere((p) => p.url == _bUrl);
+    expect(loadedB.isLazy, isFalse);
+    expect(app.activeProfile!.url, _bUrl);
+    expect(app.config!.sites.map((s) => s.key), ['b']);
+    expect(http.requests.where((url) => url == _bUrl).length, 1);
+  });
+
+  test('多仓预览不拉取任何子仓正文', () async {
+    final http = _FakeHttp(_responses());
+    final app = await _newApp(http);
+
+    final preview = await app.previewImportFromUrl(_depotUrl);
+
+    expect(preview.isDepot, isTrue);
+    expect(preview.depotEntries.length, 2);
+    expect(http.requests.where((url) => url == _aUrl), isEmpty);
+    expect(http.requests.where((url) => url == _bUrl), isEmpty);
+  });
+
+  test('多仓分组与未加载状态落盘后可恢复', () async {
+    final http = _FakeHttp(_responses());
+    final app = await _newApp(http);
+    await app.importFromUrl(_depotUrl, name: '测试多仓');
+
+    final reopened = await _newApp(_FakeHttp({}));
+    reopened.profiles = reopened.store.loadProfiles();
+
+    expect(reopened.depotGroups.single.name, '测试多仓');
+    expect(reopened.depotGroups.single.children.length, 2);
+    expect(reopened.profiles.where((p) => p.isLazy).length, 1);
+  });
+
+  test('删除多仓会移除全部子仓档案', () async {
+    final http = _FakeHttp(_responses());
+    final app = await _newApp(http);
+    await app.importFromUrl(_depotUrl);
+    final depotId = app.depotGroups.single.id;
+
+    await app.removeDepot(depotId);
+
+    expect(app.profiles, isEmpty);
+    expect(app.depotGroups, isEmpty);
+    expect(app.activeProfileId, isNull);
+  });
+
+  testWidgets('TV 仓库面板使用大屏卡片且当前子仓自动聚焦', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final app = await _newApp(_FakeHttp({}));
+    app.profiles = [
+      ConfigProfile(
+        id: 'a',
+        name: 'A',
+        url: _aUrl,
+        rawJson: _siteConfig('a'),
+        importedAt: DateTime(2026),
+        siteCount: 1,
+        depotId: _depotUrl,
+        depotName: '测试多仓',
+        depotOrder: 0,
+      ),
+      ConfigProfile(
+        id: 'b',
+        name: 'B',
+        url: _bUrl,
+        rawJson: '',
+        importedAt: DateTime(2026),
+        depotId: _depotUrl,
+        depotName: '测试多仓',
+        depotOrder: 1,
+      ),
+    ];
+    await app.activateProfile('a');
+
+    await tester.pumpWidget(
+      AppScope(
+        state: app,
+        child: MaterialApp(
+          theme: ThemeData.dark(useMaterial3: true),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => showImmersiveRepoPicker(context),
+                child: const Text('打开仓库'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开仓库'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('切换仓库 / 订阅'), findsOneWidget);
+    expect(find.text('未加载 · 切换时拉取'), findsOneWidget);
+    final activeTile = find
+        .ancestor(of: find.text('A'), matching: find.byType(InkWell))
+        .first;
+    expect(tester.widget<InkWell>(activeTile).autofocus, isTrue);
+  });
+}

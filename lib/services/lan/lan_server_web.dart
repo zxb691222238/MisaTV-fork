@@ -1,4 +1,3 @@
-import '../party/party_room.dart';
 import '../sync/sync_bundle.dart';
 import 'flow_payload.dart';
 
@@ -13,8 +12,6 @@ class LanServer {
     String Function()? devicePlatform,
   });
   static const int defaultPort = 9979;
-
-  final PartyRoom party = PartyRoom();
 
   bool get running => false;
   int get port => 0;

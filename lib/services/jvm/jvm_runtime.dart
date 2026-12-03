@@ -22,12 +22,11 @@ class JvmProgress {
   final double? value;
 }
 
-/// 按需安装的 JVM 运行时（JAR / DEX 蜘蛛源依赖）。
+/// Windows / macOS 发布包内置的 JVM 运行时（JAR / DEX 蜘蛛源依赖）。
 ///
-/// 只从公开镜像分件取件，应用不内置大文件：
-///   · JRE 17（Adoptium，清华镜像，华为云兜底）
-///   · dex2jar 2.4（GitHub Release，走加速站）
-///   · okhttp / okio / gson / jsoup / json / slf4j / bcprov / sqlite-jdbc（Maven 阿里云）
+/// 随包包含 JRE 17、dex2jar 2.4 与 Maven 宿主库；安装目录可写时直连随包目录，
+/// 只读安装目录 / macOS 才复制到用户目录。
+/// 下载逻辑只保留给损坏包或旧版本安装，正常发布包不会访问网络。
 /// Android 兼容层（stubs / shims，约 300 KB）随应用内置。
 ///
 /// JRE 必须是 17：内置 stubs 与 SpiderRunner 的 class 文件版本为 61（Java 17）。
@@ -35,7 +34,10 @@ class JvmRuntime {
   JvmRuntime._();
   static final instance = JvmRuntime._();
 
-  static const version = '17.0.20.1';
+  static String get version => Platform.isMacOS ? '17.0.21.1' : '17.0.20.1';
+
+  static String get javaRelativePath =>
+      p.join('bin', Platform.isWindows ? 'java.exe' : 'java');
 
   /// JAR / DEX 蜘蛛运行时是否就绪。
   ///
@@ -44,18 +46,38 @@ class JvmRuntime {
   /// 桌面端的「JRE 17 + dex2jar」。只有桌面端才要求 JRE + dex2jar 已安装。
   static Future<bool> jarSpiderReady() async {
     if (Platform.isAndroid) return true;
+    if (Platform.isWindows || Platform.isMacOS) {
+      final jre = BundledRuntime.locate('jre');
+      final d2j = BundledRuntime.locate('d2j');
+      final libs = BundledRuntime.locate('libs');
+      if (jre != null &&
+          File(p.join(jre.path, javaRelativePath)).existsSync() &&
+          d2j != null &&
+          File(p.join(d2j.path, 'dex-tools-v2.4.jar')).existsSync() &&
+          libs != null) {
+        // 发布包已带齐运行时；允许 JAR 源先通过可用性筛选，首次调用时再复制。
+        return true;
+      }
+    }
     return instance.installed();
   }
 
-  /// JRE 压缩包；解压后取「含 bin/java.exe」的那层目录。
+  /// JRE 压缩包；解压后取「含 bin/java」的那层目录。
   /// 多个镜像：非 GitHub 镜像保留，GitHub 资产统一走 gh-proxy。
-  static const _jreUrls = <String>[
-    'https://mirrors.huaweicloud.com/openjdk/17.0.2/openjdk-17.0.2_windows-x64_bin.zip',
-    'https://mirrors.tuna.tsinghua.edu.cn/Adoptium/17/jre/x64/windows/'
-        'OpenJDK17U-jre_x64_windows_hotspot_17.0.20.1_1.zip',
-    'https://gh-proxy.com/https://github.com/adoptium/temurin17-binaries/releases/download/'
-        'jdk-17.0.20.1%2B1/OpenJDK17U-jre_x64_windows_hotspot_17.0.20.1_1.zip',
-  ];
+  static List<String> get _jreUrls => Platform.isMacOS
+      ? const [
+          'https://github.com/adoptium/temurin17-binaries/releases/download/'
+              'jdk-17.0.21.1%2B2/OpenJDK17U-jre_aarch64_mac_hotspot_17.0.21.1_2.tar.gz',
+          'https://gh-proxy.com/https://github.com/adoptium/temurin17-binaries/releases/download/'
+              'jdk-17.0.21.1%2B2/OpenJDK17U-jre_aarch64_mac_hotspot_17.0.21.1_2.tar.gz',
+        ]
+      : const [
+          'https://mirrors.huaweicloud.com/openjdk/17.0.2/openjdk-17.0.2_windows-x64_bin.zip',
+          'https://mirrors.tuna.tsinghua.edu.cn/Adoptium/17/jre/x64/windows/'
+              'OpenJDK17U-jre_x64_windows_hotspot_17.0.20.1_1.zip',
+          'https://gh-proxy.com/https://github.com/adoptium/temurin17-binaries/releases/download/'
+              'jdk-17.0.20.1%2B1/OpenJDK17U-jre_x64_windows_hotspot_17.0.20.1_1.zip',
+        ];
 
   /// dex2jar 整合包；GitHub 资产统一走 gh-proxy。
   static const _dexToolsUrls = <String>[
@@ -125,10 +147,18 @@ class JvmRuntime {
   Future<Directory> _dir() async {
     final cached = _cachedDir;
     if (cached != null) return cached;
-    final support = await getApplicationSupportDirectory();
-    final dir = Directory(p.join(support.path, 'jvm', version));
+    // 安装目录可写时直连随包根目录（jre/d2j/libs/shims 都在其下），不写副本。
+    final dir = BundledRuntime.directMode
+        ? BundledRuntime.root()!
+        : await _copyDir();
     _cachedDir = dir;
     return dir;
+  }
+
+  /// userdata 里的工作副本目录（只读安装目录 / macOS 用）。
+  Future<Directory> _copyDir() async {
+    final support = await getApplicationSupportDirectory();
+    return Directory(p.join(support.path, 'jvm', version));
   }
 
   /// 已安装时取运行时目录（不触发安装）。
@@ -142,7 +172,7 @@ class JvmRuntime {
     if (cached != null) return cached;
     final dir = await _dir();
     final ok =
-        File(p.join(dir.path, 'jre', 'bin', 'java.exe')).existsSync() &&
+        File(p.join(dir.path, 'jre', javaRelativePath)).existsSync() &&
         Directory(p.join(dir.path, 'd2j')).existsSync() &&
         Directory(p.join(dir.path, 'libs')).existsSync() &&
         Directory(p.join(dir.path, 'shims')).existsSync();
@@ -152,10 +182,10 @@ class JvmRuntime {
 
   String? get installPath => _cachedDir?.path;
 
-  /// java.exe 路径（未安装时为空串）。
+  /// Java 可执行文件路径（未安装时为空串）。
   Future<String> javaExecutable() async {
     final dir = await _dir();
-    final exe = File(p.join(dir.path, 'jre', 'bin', 'java.exe'));
+    final exe = File(p.join(dir.path, 'jre', javaRelativePath));
     return exe.existsSync() ? exe.path : '';
   }
 
@@ -240,7 +270,8 @@ class JvmRuntime {
   }
 
   Future<void> remove() async {
-    final dir = await _dir();
+    // 只删 userdata 副本；直连模式下随包目录属于安装包，不能删。
+    final dir = await _copyDir();
     try {
       if (dir.existsSync()) dir.deleteSync(recursive: true);
     } catch (_) {
@@ -249,9 +280,28 @@ class JvmRuntime {
     _cachedInstalled = null;
   }
 
+  @visibleForTesting
+  void debugReset() {
+    _cachedDir = null;
+    _cachedInstalled = null;
+    _installing = null;
+  }
+
+  /// 直连随包后 userdata 旧副本不再被使用，best-effort 清掉省磁盘。
+  Future<void> _purgeCopy() async {
+    try {
+      final copy = await _copyDir();
+      if (!copy.existsSync()) return;
+      copy.deleteSync(recursive: true);
+      AppLog.i('jvm', '安装目录可写，直连随包运行时并清理副本 ${copy.path}');
+    } catch (_) {
+      // 旧副本被占用时保留，下次准备再清
+    }
+  }
+
   Future<Directory> _install() async {
-    if (!Platform.isWindows) {
-      throw StateError('JVM 运行时目前仅支持 Windows');
+    if (!Platform.isWindows && !Platform.isMacOS) {
+      throw StateError('JVM 运行时目前仅支持 Windows 与 macOS');
     }
     final dir = await _dir();
     dir.createSync(recursive: true);
@@ -260,16 +310,12 @@ class JvmRuntime {
     try {
       // 先试随包运行时（<exe>/runtime/*），命中就只是本地复制，不再下载。
       // 缺失时仍走原来的下载逻辑，保证旧包/第三方打包也能用。
-      _setProgress('解包随包运行时…', 0.03);
-      if (!File(p.join(dir.path, 'jre', 'bin', 'java.exe')).existsSync()) {
-        BundledRuntime.seed('jre', Directory(p.join(dir.path, 'jre')));
-      }
-      if (!File(p.join(dir.path, 'jre', 'bin', 'java.exe')).existsSync()) {
+      _setProgress('准备随包运行时…', 0.03);
+      BundledRuntime.seed('jre', Directory(p.join(dir.path, 'jre')));
+      if (!File(p.join(dir.path, 'jre', javaRelativePath)).existsSync()) {
         await _installJre(dir, http);
       }
-      if (!File(p.join(dir.path, 'd2j', 'dex-tools-v2.4.jar')).existsSync()) {
-        BundledRuntime.seed('d2j', Directory(p.join(dir.path, 'd2j')));
-      }
+      BundledRuntime.seed('d2j', Directory(p.join(dir.path, 'd2j')));
       if (!File(p.join(dir.path, 'd2j', 'dex-tools-v2.4.jar')).existsSync()) {
         await _installDexTools(dir, http);
       }
@@ -281,9 +327,11 @@ class JvmRuntime {
       if (!await installed()) {
         throw StateError('JVM 运行时安装不完整（缺少 jre 或 dex2jar）');
       }
-      _removeOldVersions(dir);
+      // 直连模式下 dir 是随包根目录，_removeOldVersions 会扫到安装目录并误删。
+      if (!BundledRuntime.directMode) _removeOldVersions(dir);
       AppLog.i('jvm', 'JVM 运行时安装完成');
       _setProgress('JVM 运行时已就绪', 1);
+      if (BundledRuntime.directMode) await _purgeCopy();
       return dir;
     } catch (e, s) {
       AppLog.e('jvm', 'JVM 运行时安装失败', e, s);
@@ -332,12 +380,16 @@ class JvmRuntime {
         if (stage.existsSync()) stage.deleteSync(recursive: true);
         stage.createSync(recursive: true);
         try {
-          await extractZipArchive(tmp.path, stage.path);
+          if (Platform.isMacOS) {
+            await extractTarGzArchive(tmp.path, stage.path);
+          } else {
+            await extractZipArchive(tmp.path, stage.path);
+          }
         } catch (e) {
           throw StateError('解压失败：$e');
         }
         final jreRoot = _findJavaRoot(stage);
-        if (jreRoot == null) throw StateError('解压后未找到 java.exe');
+        if (jreRoot == null) throw StateError('解压后未找到 Java 可执行文件');
         final target = Directory(p.join(dir.path, 'jre'));
         if (target.existsSync()) target.deleteSync(recursive: true);
         jreRoot.renameSync(target.path);
@@ -415,14 +467,22 @@ class JvmRuntime {
   Future<void> _installLibs(Directory dir, HttpClient http) async {
     final target = Directory(p.join(dir.path, 'libs'));
     target.createSync(recursive: true);
-    // Maven 镜像测速一次，后面 9 个依赖都按「快 → 慢」顺序回退。
+    final missing = [
+      for (final rel in _libPaths)
+        if (!File(p.join(target.path, rel.split('/').last)).existsSync() ||
+            File(p.join(target.path, rel.split('/').last)).lengthSync() <= 1024)
+          rel,
+    ];
+    // 正常发布包的 9 个宿主库已全部随包复制，直接跳过测速和网络。
+    if (missing.isEmpty) return;
+    // Maven 镜像测速一次，后面缺失的依赖都按「快 → 慢」顺序回退。
     final bases = await _rankedBases(_libPaths.first, '测速选择最快的依赖库镜像…', 0.73);
     var index = 0;
     for (final rel in _libPaths) {
       index++;
+      if (!missing.contains(rel)) continue;
       final name = rel.split('/').last;
       final file = File(p.join(target.path, name));
-      if (file.existsSync() && file.lengthSync() > 1024) continue;
       // 段内按字节推进，避免 large jar（bcprov 8 MB）期间百分比静止。
       final base = 0.74 + 0.22 * (index - 1) / _libPaths.length;
       final span = 0.22 / _libPaths.length;
@@ -487,16 +547,16 @@ class JvmRuntime {
   }
 
   Directory? _findJavaRoot(Directory stage) {
-    final direct = File(p.join(stage.path, 'bin', 'java.exe'));
+    final direct = File(p.join(stage.path, javaRelativePath));
     if (direct.existsSync()) return stage;
     for (final entity in stage.listSync()) {
       if (entity is Directory) {
-        if (File(p.join(entity.path, 'bin', 'java.exe')).existsSync()) {
+        if (File(p.join(entity.path, javaRelativePath)).existsSync()) {
           return entity;
         }
         for (final inner in entity.listSync()) {
           if (inner is Directory &&
-              File(p.join(inner.path, 'bin', 'java.exe')).existsSync()) {
+              File(p.join(inner.path, javaRelativePath)).existsSync()) {
             return inner;
           }
         }

@@ -1,6 +1,9 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kniephos/services/torrent/aria2_sidecar.dart';
 import 'package:kniephos/services/torrent/magnet.dart';
+import 'package:path/path.dart' as p;
 
 void main() {
   final hash = List<String>.filled(40, 'a').join();
@@ -117,6 +120,14 @@ void main() {
   });
 
   group('aria2 协议', () {
+    test('可执行文件按平台命名', () {
+      final sidecar = Aria2Sidecar(supportDir: p.join('tmp', 'misatv'));
+      expect(
+        sidecar.exePath,
+        endsWith(Platform.isWindows ? 'aria2c.exe' : p.join('bin', 'aria2c')),
+      );
+    });
+
     test('followedBy 兼容数组与字符串', () {
       expect(firstFollowedBy(['gid-1']), 'gid-1');
       expect(firstFollowedBy('gid-2'), 'gid-2');

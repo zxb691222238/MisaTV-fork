@@ -1,13 +1,36 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kniephos/core/platform/portable_app_data_io.dart';
 
-/// 这些用例针对「重启后 userdata 全部消失」的真实故障，锁住三条语义：
-///   1. 写入是原子的，进程被强杀不会留下 0 字节文件；
-///   2. 主文件损坏 / 为空时能从 .tmp 恢复；
-///   3. 迁移不会删除已有数据的目录。
+/// 这些用例针对「重启后 userdata 全部消失」和并发丢更新的真实故障。
+Future<void> _writeKeysFromIsolate(List<Object?> message) async {
+  final root = message[0]! as String;
+  final lane = message[1]! as int;
+  final count = message[2]! as int;
+  final reply = message[3]! as SendPort;
+  try {
+    final stores = List.generate(4, (_) => PortablePrefsStore(root));
+    final results = await Future.wait([
+      for (var i = 0; i < count; i++)
+        stores[i % stores.length].setValue(
+          'String',
+          'flutter.cross.$lane.$i',
+          'isolate-$lane-$i',
+        ),
+    ]);
+    reply.send(
+      results.every((success) => success)
+          ? true
+          : 'setValue returned false (${results.where((success) => !success).length} failures)',
+    );
+  } catch (error, stackTrace) {
+    reply.send('$error\n$stackTrace');
+  }
+}
+
 void main() {
   late Directory dir;
 
@@ -52,6 +75,27 @@ void main() {
       final all = await PortablePrefsStore(dir.path).getAll();
       expect(all['flutter.a'], 'new');
     });
+
+    test('替换失败保留旧主文件和最新 .tmp', () async {
+      await PortablePrefsStore(dir.path).setValue('String', 'flutter.a', 'old');
+      final oldRaw = await prefsFile().readAsString();
+      final failingStore = PortablePrefsStore(
+        dir.path,
+        replace: (_, _) => false,
+      );
+
+      final saved = await failingStore.setValue('String', 'flutter.b', 'new');
+
+      expect(saved, isFalse);
+      expect(await prefsFile().readAsString(), oldRaw);
+      expect(tempFile().existsSync(), isTrue);
+      expect(jsonDecode(await tempFile().readAsString()), {
+        'flutter.a': 'old',
+        'flutter.b': 'new',
+      });
+      // 失败后正常主文件仍优先，不能误读这次留下的新 .tmp。
+      expect(await PortablePrefsStore(dir.path).getAll(), {'flutter.a': 'old'});
+    });
   });
 
   group('从 .tmp 恢复', () {
@@ -84,11 +128,120 @@ void main() {
       expect(all['flutter.a'], 'main');
     });
 
+    test('恢复替换失败时主文件和 .tmp 都保留', () async {
+      await prefsFile().writeAsString('');
+      await tempFile().writeAsString(jsonEncode({'flutter.recovered': '1'}));
+      final store = PortablePrefsStore(dir.path, replace: (_, _) => false);
+
+      expect(await store.getAll(), {'flutter.recovered': '1'});
+      expect(await prefsFile().readAsString(), isEmpty);
+      expect(jsonDecode(await tempFile().readAsString()), {
+        'flutter.recovered': '1',
+      });
+    });
+
     test('.tmp 也是空时按空偏好处理，不抛异常', () async {
       await prefsFile().writeAsString('');
       await tempFile().writeAsString('');
       expect(() => PortablePrefsStore(dir.path).getAll(), returnsNormally);
     });
+  });
+
+  group('并发写', () {
+    test('同 root 多实例大量并发写不丢键', () async {
+      const instanceCount = 8;
+      const keysPerInstance = 25;
+      final stores = List.generate(
+        instanceCount,
+        (_) => PortablePrefsStore(dir.path),
+      );
+
+      final results = await Future.wait([
+        for (var instance = 0; instance < instanceCount; instance++)
+          for (var i = 0; i < keysPerInstance; i++)
+            stores[instance].setValue(
+              'String',
+              'flutter.concurrent.$instance.$i',
+              '$instance-$i',
+            ),
+      ]);
+
+      expect(results, everyElement(isTrue));
+      final raw = jsonDecode(await prefsFile().readAsString()) as Map;
+      expect(raw.length, instanceCount * keysPerInstance);
+      for (var instance = 0; instance < instanceCount; instance++) {
+        for (var i = 0; i < keysPerInstance; i++) {
+          expect(raw['flutter.concurrent.$instance.$i'], '$instance-$i');
+        }
+      }
+      expect(tempFile().existsSync(), isFalse);
+    });
+
+    test(
+      'Windows 跨 isolate 并发写不丢键',
+      () async {
+        const laneCount = 4;
+        const keysPerLane = 25;
+        final ports = List.generate(laneCount, (_) => ReceivePort());
+        final isolates = <Isolate>[];
+        try {
+          for (var lane = 0; lane < laneCount; lane++) {
+            isolates.add(
+              await Isolate.spawn(_writeKeysFromIsolate, [
+                dir.path,
+                lane,
+                keysPerLane,
+                ports[lane].sendPort,
+              ]),
+            );
+          }
+
+          final stores = List.generate(4, (_) => PortablePrefsStore(dir.path));
+          final parentWrites = Future.wait([
+            for (var i = 0; i < keysPerLane; i++)
+              stores[i % stores.length].setValue(
+                'String',
+                'flutter.cross.parent.$i',
+                'parent-$i',
+              ),
+          ]);
+          final isolateResults = await Future.wait([
+            for (final port in ports) port.first,
+          ]).timeout(const Duration(seconds: 45));
+
+          expect(
+            isolateResults,
+            everyElement(isTrue),
+            reason: 'isolate results: $isolateResults',
+          );
+          expect(
+            await parentWrites.timeout(const Duration(seconds: 45)),
+            everyElement(isTrue),
+          );
+
+          final raw = jsonDecode(await prefsFile().readAsString()) as Map;
+          expect(raw.length, (laneCount + 1) * keysPerLane);
+          for (var lane = 0; lane < laneCount; lane++) {
+            for (var i = 0; i < keysPerLane; i++) {
+              expect(raw['flutter.cross.$lane.$i'], 'isolate-$lane-$i');
+            }
+          }
+          for (var i = 0; i < keysPerLane; i++) {
+            expect(raw['flutter.cross.parent.$i'], 'parent-$i');
+          }
+          expect(tempFile().existsSync(), isFalse);
+        } finally {
+          for (final isolate in isolates) {
+            isolate.kill(priority: Isolate.immediate);
+          }
+          for (final port in ports) {
+            port.close();
+          }
+        }
+      },
+      skip: !Platform.isWindows,
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
   });
 
   group('基本读写', () {

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../app.dart';
 import '../../models/live.dart';
 import '../../models/site_config.dart';
+import '../../services/jar_spider/spider_failure.dart';
 import '../../services/live/epg.dart';
 import '../open_player.dart';
 import '../widgets/live_catchup_sheet.dart';
@@ -80,7 +81,7 @@ class _ImmersiveLivePageState extends State<ImmersiveLivePage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = '$e';
+        _error = classifySpiderFailure(e).message;
       });
     }
   }

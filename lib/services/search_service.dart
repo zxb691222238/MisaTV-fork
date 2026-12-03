@@ -150,6 +150,26 @@ class SearchService {
           : _copyItem(keep, pic: pic);
     }
 
+    List<VodItem> rankItems(List<VodItem> out) {
+      // 相关度优先：名称完全一致 > 前缀 > 包含 > 模糊相似；同级再按源类型。
+      final ranked = [
+        for (final item in out)
+          (item: item, score: searchTitleScore(query, item.name)),
+      ];
+      ranked.sort((a, b) {
+        final byScore = b.score.compareTo(a.score);
+        if (byScore != 0) return byScore;
+        final byTier = tierOf(a.item).compareTo(tierOf(b.item));
+        if (byTier != 0) return byTier;
+        final byName = a.item.name.compareTo(b.item.name);
+        if (byName != 0) return byName;
+        final bySource = a.item.sourceName.compareTo(b.item.sourceName);
+        if (bySource != 0) return bySource;
+        return a.item.id.compareTo(b.item.id);
+      });
+      return [for (final row in ranked) row.item];
+    }
+
     List<VodItem> snapshot() {
       final out = <VodItem>[];
       for (final entry in merged.entries) {
@@ -162,19 +182,25 @@ class SearchService {
               : _copyItem(item, sameFromOtherSources: same),
         );
       }
-      // 相关度优先：名称完全一致 > 前缀 > 包含 > 模糊相似；同级再按源类型。
-      final ranked = [
-        for (final item in out)
-          (item: item, score: searchTitleScore(query, item.name)),
-      ];
-      ranked.sort((a, b) {
-        final byScore = b.score.compareTo(a.score);
-        if (byScore != 0) return byScore;
-        final byTier = tierOf(a.item).compareTo(tierOf(b.item));
-        if (byTier != 0) return byTier;
-        return a.item.name.compareTo(b.item.name);
-      });
-      return [for (final row in ranked) row.item];
+      return rankItems(out);
+    }
+
+    /// 「全部」必须与各分类计数一致：保留每个源的原始条目，不做跨源同名去重。
+    /// 否则网盘/CMS 先返回的同名资源会把视频网站结果折叠掉。
+    List<VodItem> allSnapshot() {
+      final out = <VodItem>[];
+      for (final list in sourceItems.values) {
+        for (final item in list) {
+          final others = (counts[_dedupeKey(item)] ?? 1) - 1;
+          final same = others > 0 ? others : 0;
+          out.add(
+            same == item.sameFromOtherSources
+                ? item
+                : _copyItem(item, sameFromOtherSources: same),
+          );
+        }
+      }
+      return rankItems(out);
     }
 
     void emit({required bool finished, bool timedOut = false}) {
@@ -183,6 +209,7 @@ class SearchService {
       controller.add(
         SearchProgress(
           items: snapshot(),
+          allItems: allSnapshot(),
           perSource: List.of(perSource),
           sourceItems: Map<String, List<VodItem>>.from(sourceItems),
           done: done,

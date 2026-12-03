@@ -27,6 +27,7 @@ class UpdateDialog extends StatefulWidget {
 
 class _UpdateDialogState extends State<UpdateDialog> {
   bool _downloading = false;
+  bool _opening = false;
   bool _cancelRequested = false;
   int _received = 0;
   int _total = 0;
@@ -98,10 +99,21 @@ class _UpdateDialogState extends State<UpdateDialog> {
     }
   }
 
-  Future<void> _reveal() async {
+  Future<void> _openDownloaded() async {
     final path = _savedPath;
-    if (path == null) return;
-    await UpdateDownloader.revealDownload(path);
+    if (path == null || _opening) return;
+    setState(() {
+      _opening = true;
+      _error = null;
+    });
+    try {
+      await UpdateDownloader.openDownloaded(path);
+    } catch (e) {
+      AppLog.w('update', '打开更新包失败：$e');
+      if (mounted) setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _opening = false);
+    }
   }
 
   static String _formatBytes(int value) {
@@ -146,6 +158,8 @@ class _UpdateDialogState extends State<UpdateDialog> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final isAndroid =
+        !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
     final notes = _release.notes.isEmpty ? '本次发布没有填写更新说明。' : _release.notes;
     final savedPath = _savedPath;
     return AlertDialog(
@@ -189,7 +203,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
               Padding(
                 padding: const EdgeInsets.only(top: 12),
                 child: Text(
-                  '下载失败：${describeAppError(_error).message}\n'
+                  '${savedPath == null ? '下载失败' : '打开更新包失败'}：${describeAppError(_error).message}\n'
                   '可重试，或用「网盘下载」手动获取。',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: theme.colorScheme.error,
@@ -240,9 +254,16 @@ class _UpdateDialogState extends State<UpdateDialog> {
           ),
         if (savedPath != null)
           FilledButton.icon(
-            onPressed: _reveal,
-            icon: const Icon(Icons.folder_open_rounded, size: 18),
-            label: const Text('打开文件夹'),
+            onPressed: _opening ? null : _openDownloaded,
+            icon: Icon(
+              isAndroid
+                  ? Icons.install_mobile_rounded
+                  : Icons.folder_open_rounded,
+              size: 18,
+            ),
+            label: Text(
+              _opening ? '正在打开…' : UpdateDownloader.openDownloadedLabel,
+            ),
           )
         else if (_downloading)
           const FilledButton(onPressed: null, child: Text('下载中…'))

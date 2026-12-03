@@ -4,7 +4,6 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import '../../core/logging/app_log.dart';
-import '../party/party_room.dart';
 import '../sync/sync_bundle.dart';
 import 'flow_payload.dart';
 
@@ -41,7 +40,6 @@ class LanServer {
   final String Function() devicePlatform;
 
   /// 「一起看」房间（同一进程的房主直接读写这个对象）。
-  final PartyRoom party = PartyRoom();
 
   HttpServer? _server;
   int _port = 0;
@@ -77,7 +75,6 @@ class LanServer {
     final server = _server;
     _server = null;
     _port = 0;
-    party.clear();
     if (server != null) {
       await server.close(force: true);
       AppLog.i('lan', '局域网同步服务已停止');
@@ -117,9 +114,10 @@ class LanServer {
           'app': 'MisaTV',
           'name': deviceName(),
           'schemaVersion': SyncBundle.schemaVersion,
-          'party': party.open,
           // 设备流转：对端据此判断是否可推送。
           'flow': true,
+          // 一起看已改走 Syncplay（公网服务器），本机不再提供 /party。
+          'party': false,
           'platform': devicePlatform(),
         });
       }
@@ -178,13 +176,8 @@ class LanServer {
           'bundle': snapshot().toJson(),
         });
       }
-      if (path == '/party') {
-        final code = (request.uri.queryParameters['code'] ?? '').trim();
-        if (!party.open || code.isEmpty || code != party.code) {
-          return await _json(res, 403, {'error': '房间不存在或房间码不正确'});
-        }
-        return await _json(res, 200, party.toJson());
-      }
+      // 一起看已改走 Syncplay 公共服务器，本机不再提供 /party：
+      // 局域网房间模型（PartyRoom）随之删除，少一个暴露面。
       return await _json(res, 404, {'error': 'not found'});
     } catch (e) {
       AppLog.w('lan', '处理 ${request.method} $path 失败', e);
@@ -244,6 +237,21 @@ class LanServer {
 }
 
 /// 局域网客户端（观众 / 对端设备）。直连，不走系统代理。
+/// 归一对方设备地址：允许只填 `192.168.1.5:9979` 或带尾部斜杠。
+///
+/// 局域网同步与流转共用；一起看改走 Syncplay 后仍然需要它。
+String normalizeLanBase(String raw) {
+  var text = raw.trim();
+  if (text.isEmpty) return '';
+  if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(text)) {
+    text = 'http://$text';
+  }
+  while (text.endsWith('/')) {
+    text = text.substring(0, text.length - 1);
+  }
+  return text;
+}
+
 class LanClient {
   LanClient._();
 

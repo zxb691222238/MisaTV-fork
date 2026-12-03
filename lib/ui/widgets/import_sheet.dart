@@ -141,32 +141,72 @@ class _ImportSheetState extends State<_ImportSheet>
                 ),
               ),
               const SizedBox(height: 6),
-              Text(
-                '点播源 ${preview.siteCount} 个 · 直播源 ${preview.liveCount} 条',
-                style: theme.textTheme.bodySmall,
-              ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 10,
-                runSpacing: 8,
-                children: [
-                  _PreviewStat(
-                    label: '新增',
-                    value: preview.added,
-                    color: theme.colorScheme.primary,
+              if (preview.isDepot) ...[
+                Text(
+                  '多仓 · ${preview.depotEntries.length} 个子仓',
+                  style: theme.textTheme.bodySmall,
+                ),
+                const SizedBox(height: 12),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 220),
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final entry in preview.depotEntries)
+                        ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(
+                            entry.name.trim().isEmpty ? entry.url : entry.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            entry.url,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall,
+                          ),
+                        ),
+                    ],
                   ),
-                  _PreviewStat(
-                    label: '删除',
-                    value: preview.removed,
-                    color: theme.colorScheme.error,
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  '导入后仅加载第一个子仓；其余子仓切换时才拉取，不会合并全部站点。',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: theme.colorScheme.onSurface.withValues(alpha: 0.62),
+                    height: 1.5,
                   ),
-                  _PreviewStat(
-                    label: '修改',
-                    value: preview.changed,
-                    color: theme.colorScheme.tertiary,
-                  ),
-                ],
-              ),
+                ),
+              ] else ...[
+                Text(
+                  '点播源 ${preview.siteCount} 个 · 直播源 ${preview.liveCount} 条',
+                  style: theme.textTheme.bodySmall,
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    _PreviewStat(
+                      label: '新增',
+                      value: preview.added,
+                      color: theme.colorScheme.primary,
+                    ),
+                    _PreviewStat(
+                      label: '删除',
+                      value: preview.removed,
+                      color: theme.colorScheme.error,
+                    ),
+                    _PreviewStat(
+                      label: '修改',
+                      value: preview.changed,
+                      color: theme.colorScheme.tertiary,
+                    ),
+                  ],
+                ),
+              ],
               if (preview.warnings.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 Text(
@@ -178,7 +218,9 @@ class _ImportSheetState extends State<_ImportSheet>
               ],
               const SizedBox(height: 12),
               Text(
-                '变更数量以当前点播订阅为基准；确认后才写入本地，取消不会改动现有配置。',
+                preview.isDepot
+                    ? '确认后才写入本地，取消不会改动现有配置。'
+                    : '变更数量以当前点播订阅为基准；确认后才写入本地，取消不会改动现有配置。',
                 style: theme.textTheme.labelSmall?.copyWith(
                   color: theme.colorScheme.onSurface.withValues(alpha: 0.62),
                   height: 1.5,
@@ -220,7 +262,7 @@ class _ImportSheetState extends State<_ImportSheet>
           context,
           profiles: [
             for (final profile in app.profiles)
-              if (!profile.isLiveOnly) profile,
+              if (!profile.isLiveOnly && !profile.isLazy) profile,
           ],
           initialProfileId: app.activeProfile?.id,
           suggestedName: sites.length == 1
@@ -259,15 +301,15 @@ class _ImportSheetState extends State<_ImportSheet>
         return;
       }
 
-      final path = await FileDialogService.pickFile(
-        types: [FileDialogService.jsonType],
-      );
-      if (path == null) return;
+      final selection = await FileDialogService.pickJsonConfig();
+      if (selection == null) return;
       setState(() {
         _loading = true;
         _error = null;
       });
-      final payload = await LocalImportService.fromJsonFile(path);
+      final payload = selection.directory
+          ? await LocalImportService.fromPackage(selection.path)
+          : await LocalImportService.fromJsonFile(selection.path);
       final outcome = await app.importFromLocalText(
         payload.text,
         name: payload.name,
@@ -452,7 +494,13 @@ class _ImportSheetState extends State<_ImportSheet>
                                 Icons.file_open_outlined,
                                 size: 17,
                               ),
-                              label: const Text('导入本地 JSON'),
+                              label: Text(
+                                !kIsWeb &&
+                                        defaultTargetPlatform ==
+                                            TargetPlatform.android
+                                    ? '导入本地配置目录'
+                                    : '导入本地 JSON',
+                              ),
                             ),
                             TextButton.icon(
                               onPressed: _loading

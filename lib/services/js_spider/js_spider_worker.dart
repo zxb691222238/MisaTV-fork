@@ -527,9 +527,10 @@ class _JsWorker {
     required int timeoutMs,
     required bool redirect,
   }) {
-    // curl.exe 不会自动编码中文路径/参数（`虎牙.js` 会 404 或直接卡住），
+    // Windows 的 curl.exe 不会自动编码中文路径/参数（`虎牙.js` 会 404 或直接卡住），
     // 先交给 Dart 的 Uri 规范化；已存在的 %XX 转义不会被二次编码。
     final requestUrl = Uri.tryParse(url)?.toString() ?? url;
+    final curl = Platform.isWindows ? 'curl.exe' : '/usr/bin/curl';
     final temp = _ensureTempDir();
     final seq = ++_tempSeq;
     final headFile = File(p.join(temp.path, 'h$seq.txt'));
@@ -583,7 +584,7 @@ class _JsWorker {
     ProcessResult? result;
     try {
       result = Process.runSync(
-        'curl.exe',
+        curl,
         buildArgs(false),
         stdoutEncoding: null,
         stderrEncoding: null,
@@ -596,7 +597,7 @@ class _JsWorker {
           (stderrText.contains('SSL') || stderrText.contains('certificate'));
       if (sslFailed) {
         result = Process.runSync(
-          'curl.exe',
+          curl,
           buildArgs(true),
           stdoutEncoding: null,
           stderrEncoding: null,

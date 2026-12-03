@@ -4,203 +4,276 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 
 import '../../core/logging/app_log.dart';
-import '../lan/lan_server.dart';
-import 'party_room.dart';
+import 'party_media.dart';
+import 'syncplay_client.dart';
+import 'syncplay_endpoint.dart';
 
-/// 「一起看」：房主把播放状态发布到局域网，观众轮询跟随。
+/// 一起看：通过 Syncplay 公共服务器跨网同步播放进度。
 ///
-/// 房主权威：只有房主的进度会被广播，观众不会反向覆盖，避免多人拖动冲突。
+/// 与旧的局域网实现相比，这里没有「房主 / 观众」的协议差别 —— Syncplay 的
+/// 每个人都在同一个房间里互相广播 State，任何人的显式操作（播放 / 暂停 /
+/// 拖动）都会把其他人拉过来。hosting / joined 只表示「房间是谁建的」，
+/// 不改变同步行为。
+///
+/// **资源不共享**：房间只同步「进度 + 片名」，观众必须自己也有能播的同一部片。
+/// 网盘直链绑定房主的登录态，传过去放不了，UI 上会明确告知。
 class WatchPartyService extends ChangeNotifier {
-  WatchPartyService({required this.deviceName, required this.server});
+  WatchPartyService({required this.deviceName});
 
   final String Function() deviceName;
-  final LanServer Function() server;
+
+  SyncplayClient? _client;
+  StreamSubscription<SyncplayRoomEvent>? _roomSub;
+  StreamSubscription<SyncplayRemoteState>? _stateSub;
+  StreamSubscription<String>? _errorSub;
 
   bool hosting = false;
   bool joined = false;
 
   String roomCode = '';
-  String hostName = '';
-  String hostUrl = '';
-  List<String> hostAddresses = const [];
+  String endPointText = defaultSyncPlayEndpoint;
 
-  /// 房主最近发出的状态（展示「正在同步」用）。
-  PartyState? lastPublished;
-
-  /// 观众收到的房主状态。
-  PartyState? remote;
+  /// 最近一次从房间里收到的、来自别人的状态。
+  SyncplayRemoteState? remote;
 
   String lastError = '';
 
-  Timer? _poll;
-  int _pollFailures = 0;
-  int _lastPublishAt = 0;
+  /// 房间当前在放的片名（由任何成员上报）。
+  String currentFileName = '';
+
+  /// 房主分发过来的本集可播地址；null 表示还没有、或观众端解码失败。
+  ///
+  /// 这是「没有订阅也能跟着看」的唯一来源。注意它**可能播不了**
+  /// （网盘直链绑房主账号），播放失败时的处置在播放器侧。
+  PartyMedia? sharedMedia;
+
+  /// 收到新媒体的序号：播放器据此判断要不要重新起播，
+  /// 避免每次 notifyListeners 都重复打开播放器。
+  int sharedMediaSeq = 0;
+
+  /// 最近一次广播播放地址时是否成功装进协议字段。
+  /// false 表示地址过长，需要用户在界面上手动发给朋友。
+  bool mediaSharedAutomatically = true;
+
+  /// 房主自己分发的地址（回显用，避免房主也走「接收」路径）。
+  PartyMedia? _outgoingMedia;
+
+  /// 当前房间共享的播放地址（房主看自己发的，观众看收到的）。
+  PartyMedia? get activeMedia => hosting ? _outgoingMedia : sharedMedia;
+
+  String? _myName;
 
   bool get active => hosting || joined;
-  String get myName => deviceName();
+  String get myName => _myName ?? deviceName();
 
-  /// 创建房间（会顺带启动局域网服务）。
-  Future<String> startHost() async {
-    final lan = server();
-    final port = await lan.start();
-    final code = _newRoomCode();
-    lan.party
-      ..code = code
-      ..hostName = myName
-      ..revision = 0
-      ..state = null;
+  String get roomSummary => '$endPointText · 房间 $roomCode';
+
+  Future<void> startHost({
+    String? endPoint,
+    String? room,
+    String? nickname,
+  }) async {
+    if (active) await leave();
+    final target = _resolveEndPoint(endPoint);
+    final name = _pickName(nickname);
+    final roomName = (room ?? '').trim().isNotEmpty
+        ? room!.trim()
+        : generateRoomName();
+    await _connect(target: target, room: roomName, nickname: name);
     hosting = true;
     joined = false;
-    remote = null;
-    roomCode = code;
-    hostName = myName;
-    lastError = '';
-    final addresses = await lan.lanAddresses();
-    hostAddresses = [for (final ip in addresses) 'http://$ip:$port'];
-    hostUrl = hostAddresses.isEmpty
-        ? 'http://127.0.0.1:$port'
-        : hostAddresses.first;
-    _poll?.cancel();
-    _poll = null;
     notifyListeners();
-    AppLog.i('party', '创建一起看房间：$code @ $hostUrl');
-    return code;
   }
 
-  /// 加入房间；[baseUrl] 允许只填 `192.168.1.5:9979`。
-  Future<void> join({required String baseUrl, required String code}) async {
-    final base = normalizeLanBase(baseUrl);
-    final room = code.trim().toUpperCase();
-    if (base.isEmpty) throw const FormatException('请填写房主地址');
-    if (room.isEmpty) throw const FormatException('请填写房间码');
-    final url = '$base/party?code=${Uri.encodeQueryComponent(room)}';
-    final data = await LanClient.getJson(url);
-    if (data['ok'] != true) {
-      throw const FormatException('房间不存在或已经关闭');
+  Future<void> join({
+    String? endPoint,
+    required String room,
+    String? nickname,
+  }) async {
+    if (active) await leave();
+    final roomName = room.trim();
+    if (roomName.isEmpty) {
+      throw const FormatException('请填写房间名');
     }
-    final rawState = data['state'];
-    remote = rawState is Map
-        ? PartyState.fromJson(Map<String, dynamic>.from(rawState))
-        : null;
+    final target = _resolveEndPoint(endPoint);
+    final name = _pickName(nickname);
+    await _connect(target: target, room: roomName, nickname: name);
     hosting = false;
     joined = true;
-    roomCode = room;
-    hostName = (data['host'] ?? '').toString();
-    hostUrl = base;
-    hostAddresses = const [];
-    lastError = '';
-    _pollFailures = 0;
-    _poll?.cancel();
-    _poll = Timer.periodic(const Duration(seconds: 2), (_) {
-      unawaited(_pollOnce());
-    });
     notifyListeners();
-    AppLog.i('party', '加入一起看房间：$room @ $base');
   }
 
-  /// 房主发布状态（内部按 800ms 节流，位置变化小于 1.2 秒不重复发）。
-  void publish(PartyState state) {
-    if (!hosting) return;
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final previous = lastPublished;
-    final unchanged =
-        previous != null &&
-        previous.episodeIndex == state.episodeIndex &&
-        previous.episodeName == state.episodeName &&
-        previous.title == state.title &&
-        previous.playing == state.playing &&
-        (previous.positionMs - state.positionMs).abs() < 1200;
-    if (unchanged && now - _lastPublishAt < 4000) return;
-    if (now - _lastPublishAt < 800) return;
-    _lastPublishAt = now;
-    final next = state.copyWith(updatedAt: now, sender: myName);
-    lastPublished = next;
-    server().party.publish(next);
+  String _pickName(String? nickname) {
+    final trimmed = (nickname ?? '').trim();
+    return trimmed.isEmpty ? deviceName() : trimmed;
   }
 
-  /// 观众拉取房主状态。
-  Future<void> _pollOnce() async {
-    if (!joined || hostUrl.isEmpty || roomCode.isEmpty) return;
+  SyncPlayEndpoint _resolveEndPoint(String? raw) {
+    final text = (raw ?? '').trim().isEmpty
+        ? defaultSyncPlayEndpoint
+        : raw!.trim();
+    final parsed = parseSyncPlayEndpoint(text);
+    if (parsed == null) {
+      throw const FormatException('服务器地址格式应为 host:port');
+    }
+    return parsed;
+  }
+
+  Future<void> _connect({
+    required SyncPlayEndpoint target,
+    required String room,
+    required String nickname,
+  }) async {
+    final client = SyncplayClient(host: target.host, port: target.port);
+    _myName = nickname;
+    lastError = '';
+    remote = null;
+    currentFileName = '';
     try {
-      final data = await LanClient.getJson(
-        '$hostUrl/party?code=${Uri.encodeQueryComponent(roomCode)}',
-        timeout: const Duration(seconds: 5),
-      );
-      _pollFailures = 0;
-      if (data['ok'] != true) {
-        lastError = '房间已关闭';
-        notifyListeners();
-        return;
-      }
-      if (lastError.isNotEmpty) {
-        lastError = '';
-        notifyListeners();
-      }
-      final raw = data['state'];
-      if (raw is! Map) return;
-      final next = PartyState.fromJson(Map<String, dynamic>.from(raw));
-      final current = remote;
-      if (current == null || next.updatedAt > current.updatedAt) {
-        remote = next;
-        lastError = '';
-        notifyListeners();
-      }
+      await client.connect(enableTls: target.isOfficial);
+      await client.joinRoom(room: room, username: nickname);
     } catch (e) {
-      _pollFailures++;
-      // 偶发丢包不打扰用户；连续失败才提示（房主可能已经关掉播放器）。
-      if (_pollFailures >= 3 && lastError.isEmpty) {
-        lastError = '与房主的连接中断，正在重试…';
-        notifyListeners();
+      await client.disconnect();
+      throw Exception('连接 Syncplay 服务器失败：$e');
+    }
+    _client = client;
+    roomCode = room;
+    endPointText = target.label;
+    _roomSub = client.roomEvents.listen(_onRoomEvent);
+    _stateSub = client.stateEvents.listen(_onState);
+    _errorSub = client.errors.listen((message) {
+      lastError = message;
+      AppLog.w('party', 'Syncplay 错误：$message');
+      notifyListeners();
+    });
+    AppLog.i('party', '已加入 Syncplay 房间 $room @ ${target.label}（$nickname）');
+  }
+
+  void _onRoomEvent(SyncplayRoomEvent event) {
+    if (event.kind == SyncplayRoomEventKind.fileChanged) {
+      // 文件名可能是「剧名 · 集名」，也可能承载着编码后的播放地址。
+      final media = PartyMedia.decode(event.fileName);
+      if (media != null) {
+        final changed = sharedMedia?.url != media.url;
+        sharedMedia = media;
+        currentFileName = media.episodeName.isEmpty
+            ? media.title
+            : '${media.title} · ${media.episodeName}';
+        if (changed) {
+          sharedMediaSeq++;
+          AppLog.i('party', '收到房间共享播放地址（${media.title} ${media.episodeName}）');
+        }
+      } else {
+        currentFileName = event.fileName;
       }
+    } else if (event.kind == SyncplayRoomEventKind.joined) {
+      if (event.room.isNotEmpty) roomCode = event.room;
+    }
+    notifyListeners();
+  }
+
+  void _onState(SyncplayRemoteState state) {
+    // 自己的状态会被服务端广播回来，按 setBy 过滤掉，避免自己跟自己对齐。
+    if (state.setBy.isNotEmpty && state.setBy == myName) return;
+    remote = state;
+    notifyListeners();
+  }
+
+  /// 上报本地播放状态。[force] 表示这是用户显式操作，其他端应直接对齐。
+  ///
+  /// [media] 非空时，把播放地址一并分发到房间（见 [PartyMedia]）。只在地址
+  /// 变化时发送，避免每 1.5 秒重复塞一次长字符串。
+  Future<void> publish({
+    required String title,
+    required String episodeName,
+    required double positionSeconds,
+    required bool paused,
+    bool force = false,
+    PartyMedia? media,
+  }) async {
+    final client = _client;
+    if (client == null || !active) return;
+    // 片名进房间：Syncplay 用文件名判断「大家看的是不是同一集」。
+    final label = episodeName.isEmpty ? title : '$title · $episodeName';
+    // 优先发「片名 + 播放地址」的编码载荷；装不下就退回纯片名，
+    // 并让 UI 提示用户可以手动发地址。
+    String? payload;
+    if (media != null) {
+      final candidate = media.encode();
+      if (candidate != null) {
+        payload = candidate;
+        mediaSharedAutomatically = true;
+        _outgoingMedia = media;
+      } else {
+        mediaSharedAutomatically = false;
+        AppLog.w('party', '播放地址过长，无法随房间自动分发（${media.url.length} 字符）');
+      }
+    }
+    final nextName = payload ?? label;
+    if (currentFileName != nextName || (media != null && payload == null)) {
+      currentFileName = payload == null ? label : nextName;
+      unawaited(client.setFile(name: nextName));
+    }
+    try {
+      await client.publish(
+        position: positionSeconds,
+        paused: paused,
+        force: force,
+      );
+    } catch (e) {
+      AppLog.w('party', '上报播放状态失败：$e');
     }
   }
 
-  void leave() {
-    if (hosting) server().party.clear();
+  Future<void> leave() async {
+    final client = _client;
+    _client = null;
+    await _cancelSubs();
+    if (client != null) await client.disconnect();
     hosting = false;
     joined = false;
     roomCode = '';
-    hostName = '';
-    hostUrl = '';
-    hostAddresses = const [];
     remote = null;
-    lastPublished = null;
+    currentFileName = '';
+    sharedMedia = null;
+    _outgoingMedia = null;
+    mediaSharedAutomatically = true;
     lastError = '';
-    _poll?.cancel();
-    _poll = null;
-    _pollFailures = 0;
-    AppLog.i('party', '退出一起看');
+    AppLog.i('party', '已退出一起看');
     notifyListeners();
+  }
+
+  Future<void> _cancelSubs() async {
+    await _roomSub?.cancel();
+    await _stateSub?.cancel();
+    await _errorSub?.cancel();
+    _roomSub = null;
+    _stateSub = null;
+    _errorSub = null;
   }
 
   @override
   void dispose() {
-    _poll?.cancel();
+    final client = _client;
+    _client = null;
+    unawaited(() async {
+      await _cancelSubs();
+      if (client != null) await client.disconnect();
+    }());
     super.dispose();
   }
 }
 
-/// 归一房主地址：允许省略协议与尾部斜杠。
-String normalizeLanBase(String raw) {
-  var text = raw.trim();
-  if (text.isEmpty) return '';
-  if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(text)) {
-    text = 'http://$text';
-  }
-  while (text.endsWith('/')) {
-    text = text.substring(0, text.length - 1);
-  }
-  return text;
-}
-
-/// 6 位房间码（去掉了 0/O/1/I 等容易读错的字符）。
-String _newRoomCode() {
+/// 生成一个不容易撞上的房间名。
+///
+/// Syncplay 的房间**没有密码**，知道名字就能进。用随机码而不是
+/// movie / test 这类可猜的名字，避免陌生人误入。
+String generateRoomName() {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   final random = Random.secure();
-  return String.fromCharCodes(
-    List.generate(
-      6,
-      (_) => alphabet.codeUnitAt(random.nextInt(alphabet.length)),
-    ),
+  final code = List.generate(
+    6,
+    (_) => alphabet.codeUnitAt(random.nextInt(alphabet.length)),
   );
+  return 'MisaTV-${String.fromCharCodes(code)}';
 }

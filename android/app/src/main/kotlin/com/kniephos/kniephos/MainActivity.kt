@@ -2,26 +2,55 @@ package com.kniephos.kniephos
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.DocumentsContract
 import android.provider.Settings
 import android.os.Environment
-import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
 import android.view.WindowManager
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.util.UUID
+import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
     private var loudnessEnhancer: LoudnessEnhancer? = null
     companion object {
         private const val SLEEP_CHANNEL = "com.kniephos.kniephos/sleep_inhibitor"
+        private const val UPDATE_CHANNEL = "com.kniephos.kniephos/update_install"
+        private const val IMPORT_CHANNEL = "com.kniephos.kniephos/file_import"
+        private const val OPEN_DOCUMENT_TREE_REQUEST = 0x4B4E
+        private const val MAX_IMPORT_ENTRIES = 20_000
+        private const val MAX_IMPORT_FILE_BYTES = 256L * 1024 * 1024
+        private const val MAX_IMPORT_TOTAL_BYTES = 1024L * 1024 * 1024
+        private const val MIN_FREE_IMPORT_BYTES = 1024L * 1024
         @Volatile
         private var spiderGuardInstalled = false
     }
+
+    private data class ImportDocument(
+        val documentId: String,
+        val displayName: String,
+        val mimeType: String,
+    )
+
+    private data class ImportBudget(var entries: Int = 0, var bytes: Long = 0)
+
+    private val importExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingDirectoryImport: MethodChannel.Result? = null
 
     private fun installSpiderThreadCrashGuard() {
         if (spiderGuardInstalled) return
@@ -78,6 +107,289 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun installApk(path: String): String {
+        val source = File(path)
+        if (!source.exists() || !source.isFile) {
+            throw IllegalArgumentException("更新包不存在：$path")
+        }
+        if (!source.extension.equals("apk", ignoreCase = true)) {
+            throw IllegalArgumentException("更新包不是 APK 文件")
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !packageManager.canRequestPackageInstalls()
+        ) {
+            val settings = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName"),
+            )
+            try {
+                startActivity(settings)
+            } catch (_: Throwable) {
+                startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
+            }
+            return "permission_required"
+        }
+
+        // 直接共享下载目录 / 应用目录里的原 APK，避免在主线程复制大文件。
+        val uri = FileProvider.getUriForFile(
+            this,
+            "$packageName.update_fileprovider",
+            source,
+        )
+
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            startActivity(intent)
+        } catch (t: Throwable) {
+            throw IllegalStateException("找不到可用的安卓安装器", t)
+        }
+        return "opened"
+    }
+
+    /// 通过 SAF 选择并递归复制目录。只使用系统授予的 Uri 读取权限，不依赖
+    /// MANAGE_EXTERNAL_STORAGE，因此主存储、SD 卡和第三方文档提供器都可导入。
+    private fun startDirectoryImport(parentPath: String?, result: MethodChannel.Result) {
+        if (pendingDirectoryImport != null) {
+            result.error("IMPORT_BUSY", "已有本地目录导入正在进行", null)
+            return
+        }
+        try {
+            val managedRoot = File(filesDir, "local_pkgs").canonicalFile
+            if (parentPath != null && File(parentPath).canonicalFile != managedRoot) {
+                result.error("IMPORT_PATH_INVALID", "本地包托管目录无效", null)
+                return
+            }
+            managedRoot.mkdirs()
+            pendingDirectoryImport = result
+            startActivityForResult(
+                Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),
+                OPEN_DOCUMENT_TREE_REQUEST,
+            )
+        } catch (t: Throwable) {
+            pendingDirectoryImport = null
+            result.error("IMPORT_FAILED", t.message ?: "无法打开目录选择器", null)
+        }
+    }
+
+    private fun readImportDocuments(uri: Uri, budget: ImportBudget): List<ImportDocument> {
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        val documents = mutableListOf<ImportDocument>()
+        contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+            val idColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            while (cursor.moveToNext()) {
+                budget.entries++
+                if (budget.entries > MAX_IMPORT_ENTRIES) {
+                    throw IOException("本地包文件数量过多（最多 $MAX_IMPORT_ENTRIES 项）")
+                }
+                documents.add(
+                    ImportDocument(
+                        documentId = cursor.getString(idColumn),
+                        displayName = cursor.getString(nameColumn) ?: "unnamed",
+                        mimeType = cursor.getString(mimeColumn) ?: "application/octet-stream",
+                    ),
+                )
+            }
+        } ?: throw IOException("目录提供器没有返回可读取的文件列表")
+        return documents
+    }
+
+    /// 只清理应用私有托管目录的名称；包内文件/目录必须保持原名，否则 JSON 中
+    /// 的相对引用会失效。安卓 ext4 允许冒号、问号等字符，不能按 Windows 规则改名。
+    private fun safeImportName(name: String): String {
+        val cleaned = name
+            .replace(Regex("[\\\\/\\u0000-\\u001F]"), "_")
+            .trim()
+            .trimEnd('.')
+        return when {
+            cleaned.isEmpty() -> "unnamed"
+            cleaned == "." || cleaned == ".." -> "unnamed"
+            else -> cleaned
+        }
+    }
+
+    private fun validateImportName(name: String): String {
+        if (
+            name.isEmpty() ||
+            name == "." ||
+            name == ".." ||
+            name.contains('/') ||
+            name.contains('\u0000') ||
+            name.any { Character.isISOControl(it) } ||
+            name.toByteArray(Charsets.UTF_8).size > 255
+        ) {
+            throw IOException("本地包包含无法保持原名的文件或目录")
+        }
+        return name
+    }
+
+    private fun importChild(parent: File, importRoot: File, name: String): File {
+        val candidate = File(parent, validateImportName(name))
+        if (candidate.exists()) {
+            throw IOException("本地包包含同名文件或目录，无法保持相对路径")
+        }
+        val rootPath = importRoot.canonicalPath + File.separator
+        if (!candidate.canonicalPath.startsWith(rootPath)) {
+            throw IOException("本地包包含不安全的文件路径")
+        }
+        return candidate
+    }
+
+    private fun copyImportFile(
+        uri: Uri,
+        destination: File,
+        budget: ImportBudget,
+    ) {
+        val input = contentResolver.openInputStream(uri)
+            ?: throw IOException("无法读取文件：${destination.name}")
+        val parent = destination.parentFile ?: throw IOException("无法创建本地包文件")
+        val buffer = ByteArray(64 * 1024)
+        var copiedBytes = 0L
+        input.use { source ->
+            FileOutputStream(destination).use { output ->
+                while (true) {
+                    val count = source.read(buffer)
+                    if (count < 0) break
+                    if (count == 0) continue
+                    copiedBytes += count
+                    val nextTotal = budget.bytes + count
+                    if (copiedBytes > MAX_IMPORT_FILE_BYTES || nextTotal > MAX_IMPORT_TOTAL_BYTES) {
+                        throw IOException("本地包超过导入大小限制")
+                    }
+                    // 在写入每块数据前预留空间，避免异常提供器或超大文件占满应用私有存储。
+                    if (parent.usableSpace < count.toLong() + MIN_FREE_IMPORT_BYTES) {
+                        throw IOException("设备存储空间不足")
+                    }
+                    output.write(buffer, 0, count)
+                    budget.bytes = nextTotal
+                }
+            }
+        }
+    }
+
+    private fun copyImportChildren(
+        treeUri: Uri,
+        parentId: String,
+        destination: File,
+        importRoot: File,
+        visitedDirectories: MutableSet<String>,
+        depth: Int,
+        budget: ImportBudget,
+    ) {
+        if (depth > 64) throw IOException("本地包目录层级过深")
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
+        for (document in readImportDocuments(childrenUri, budget)) {
+            val documentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, document.documentId)
+            if (document.mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
+                if (!visitedDirectories.add(document.documentId)) {
+                    throw IOException("本地包目录包含循环引用")
+                }
+                val child = importChild(destination, importRoot, document.displayName)
+                if (!child.mkdirs() && !child.isDirectory) {
+                    throw IOException("无法创建目录：${child.name}")
+                }
+                copyImportChildren(
+                    treeUri,
+                    document.documentId,
+                    child,
+                    importRoot,
+                    visitedDirectories,
+                    depth + 1,
+                    budget,
+                )
+            } else {
+                val child = importChild(destination, importRoot, document.displayName)
+                copyImportFile(documentUri, child, budget)
+            }
+        }
+    }
+
+    private fun copyDocumentTree(treeUri: Uri): String {
+        val treeId = DocumentsContract.getTreeDocumentId(treeUri)
+        val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeId)
+        val budget = ImportBudget()
+        val rootName = readImportDocuments(rootUri, budget).firstOrNull()?.displayName ?: "local_pkg"
+        val managedRoot = File(filesDir, "local_pkgs").apply { mkdirs() }
+        val target = File(
+            managedRoot,
+            // 显示名可能接近文件系统 255 字节上限；预留时间戳与随机后缀，避免长目录名导入失败。
+            "${safeImportName(rootName).take(48)}_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}",
+        )
+        val managedPath = managedRoot.canonicalPath + File.separator
+        if (!target.canonicalPath.startsWith(managedPath) || !target.mkdirs()) {
+            throw IOException("无法创建本地包托管目录")
+        }
+        try {
+            copyImportChildren(
+                treeUri,
+                treeId,
+                target,
+                target,
+                mutableSetOf(treeId),
+                0,
+                budget,
+            )
+            return target.absolutePath
+        } catch (t: Throwable) {
+            target.deleteRecursively()
+            throw t
+        }
+    }
+
+    private fun safeImportErrorMessage(t: Throwable): String {
+        val raw = t.message ?: return "无法导入本地目录"
+        // 文档提供器的异常可能带 content://，远程文件提供器也可能带签名 URL；
+        // 不把 Uri 查询参数或 userInfo 透传到 Dart 异常与界面。
+        val redacted = raw.replace(Regex("(?i)\\b(?:content|https?|file)://\\S+"), "[地址已隐藏]")
+        return redacted.take(300)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != OPEN_DOCUMENT_TREE_REQUEST) return
+        val pending = pendingDirectoryImport ?: return
+        pendingDirectoryImport = null
+        val treeUri = data?.data
+        if (resultCode != RESULT_OK || treeUri == null) {
+            pending.success(null)
+            return
+        }
+        // 内容会立即复制到应用私有目录，不需要永久保留文档 Uri 授权；避免长期
+        // 积累持久化授权并触发系统的每应用授权数量上限。
+        importExecutor.execute {
+            try {
+                val path = copyDocumentTree(treeUri)
+                mainHandler.post { pending.success(path) }
+            } catch (t: Throwable) {
+                val message = safeImportErrorMessage(t)
+                mainHandler.post { pending.error("IMPORT_FAILED", message, null) }
+            }
+        }
+    }
+
+    override fun onPostCreate(savedInstanceState: Bundle?) {
+        super.onPostCreate(savedInstanceState)
+        // 猫源 JAR 会直接往 android.R.id.content 添加推广跑马灯；保留其挂载路径，
+        // 仅在绘制前按明确广告语义隐藏，避免误伤 Flutter 内的正常订阅/直播名称。
+        AdViewFilter.install(this)
+    }
+
+    override fun onDestroy() {
+        pendingDirectoryImport = null
+        importExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         installSpiderThreadCrashGuard()
         // wex / *Guard 加固壳的 Init.init(Application) 必须拿到真实的 Application。
@@ -93,6 +405,8 @@ class MainActivity : FlutterActivity() {
 
         // .py 蜘蛛的 CPython 运行时（Chaquopy，随 APK 内置）。
         flutterEngine.plugins.add(PythonHostPlugin())
+        // 普通 Android 版的 Node 猫源运行时（仅 full flavor 打包原生库）。
+        flutterEngine.plugins.add(NodeHostPlugin())
         // TVBus（Go P2P 直播）宿主：Java 包装随包，Go .so 由直播源按需下载。
         flutterEngine.plugins.add(TvBusPlugin())
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, SLEEP_CHANNEL)
@@ -165,6 +479,29 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     else -> result.notImplemented()
+                }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, IMPORT_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                if (call.method != "pickDirectory") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                startDirectoryImport(call.argument<String>("parentPath"), result)
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, UPDATE_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                if (call.method != "installApk") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                val path = call.argument<String>("path") ?: ""
+                try {
+                    result.success(installApk(path))
+                } catch (t: Throwable) {
+                    result.error("INSTALL_FAILED", t.message ?: t.toString(), null)
                 }
             }
 

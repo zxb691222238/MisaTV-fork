@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../app.dart';
 import '../../models/site_config.dart';
 import '../../models/vod.dart';
+import '../../services/jar_spider/spider_failure.dart';
 import 'immersive_metrics.dart';
 import 'immersive_widgets.dart';
 
@@ -64,7 +65,7 @@ class _ImmersiveCategoryPageState extends State<ImmersiveCategoryPage> {
       if (!mounted || seq != _seq) return;
       setState(() {
         _loading = false;
-        _error = '$e';
+        _error = classifySpiderFailure(e).message;
       });
     }
   }

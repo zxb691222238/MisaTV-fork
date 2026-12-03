@@ -10,8 +10,15 @@ import '../widgets/empty_state.dart';
 import '../widgets/poster_card.dart';
 import 'detail_page.dart';
 
+/// 收藏：想看的片单，支持检查更新与编辑标题 / 备注。
+///
+/// 作为「追片」页的一个分页使用时传 [embedded] = true：此时不再绘制自己的
+/// 大标题，标题层级交给外层（追片 → 历史 / 收藏）。
 class FavoritesPage extends StatefulWidget {
-  const FavoritesPage({super.key});
+  const FavoritesPage({super.key, this.embedded = false});
+
+  /// 嵌入「追片」页时隐藏本页自己的标题区。
+  final bool embedded;
 
   @override
   State<FavoritesPage> createState() => _FavoritesPageState();
@@ -63,13 +70,15 @@ class _FavoritesPageState extends State<FavoritesPage> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                '我的片单',
-                                style: theme.textTheme.headlineSmall?.copyWith(
-                                  fontSize: 26,
+                              // 嵌入追片页时不画大标题，避免与外层层级重复。
+                              if (!widget.embedded) ...[
+                                Text(
+                                  '我的片单',
+                                  style: theme.textTheme.headlineSmall
+                                      ?.copyWith(fontSize: 26),
                                 ),
-                              ),
-                              const SizedBox(height: 3),
+                                const SizedBox(height: 3),
+                              ],
                               Text(
                                 '收藏 ${app.favorites.length} 部'
                                 '${updateCount > 0 ? ' · $updateCount 部有更新' : ''}',

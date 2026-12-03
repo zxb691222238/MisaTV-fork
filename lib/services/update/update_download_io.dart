@@ -1,6 +1,8 @@
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -14,8 +16,18 @@ class UpdateDownloadCancelled implements Exception {
   String toString() => '已取消下载';
 }
 
+/// 安卓尚未允许本应用安装未知来源应用；原生侧已打开系统设置。
+class UpdateInstallPermissionRequired implements Exception {
+  const UpdateInstallPermissionRequired();
+  @override
+  String toString() => '请允许 MisaTV 安装未知应用，然后返回重试';
+}
+
 /// 应用内更新下载：支持断点续传、大小与 SHA-256 校验。
 class UpdateDownloader {
+  static const _installChannel = MethodChannel(
+    'com.kniephos.kniephos/update_install',
+  );
   static Future<String> download(
     AppRelease release, {
     required void Function(int received, int total) onProgress,
@@ -89,6 +101,30 @@ class UpdateDownloader {
       return target.path;
     } finally {
       client.close(force: true);
+    }
+  }
+
+  /// 下载完成后的主操作：安卓调起系统安装器，桌面端打开发布包所在目录。
+  static String get openDownloadedLabel =>
+      defaultTargetPlatform == TargetPlatform.android ? '安装更新' : '打开文件夹';
+
+  static Future<void> openDownloaded(String path) async {
+    if (defaultTargetPlatform != TargetPlatform.android) {
+      await revealDownload(path);
+      return;
+    }
+    if (!path.toLowerCase().endsWith('.apk')) {
+      throw StateError('下载文件不是安卓安装包（APK）');
+    }
+    try {
+      final status = await _installChannel.invokeMethod<String>('installApk', {
+        'path': path,
+      });
+      if (status == 'permission_required') {
+        throw const UpdateInstallPermissionRequired();
+      }
+    } on PlatformException catch (e) {
+      throw StateError(e.message ?? '无法打开安卓安装器');
     }
   }
 

@@ -1,7 +1,10 @@
 # assets/aria2
 
-这个目录原本放 `aria2c.exe`（磁力 / BT 引擎）。它属于第三方产物（aria2 项目，GPLv2），
-**不随源码仓库分发**，所以克隆下来的仓库里这里是空的，磁力播放会提示引擎缺失。
+这个目录只放 Windows 专用 `aria2c.exe`（磁力 / BT 引擎）。它属于第三方产物（aria2 项目，GPLv2），
+**不随源码仓库分发**，所以克隆下来的仓库里这里是空的，Windows 磁力播放会提示引擎缺失。
+
+macOS 不使用此目录或 `aria2c.exe`：`tool/prepare_macos_runtimes.sh` 已支持在 arm64 上准备
+aria2 及其动态库，目标位置是 `kniephos.app/Contents/Resources/runtime/aria2/`；当前发布 CI 尚未执行该脚本。
 
 自行补齐（任选其一）：
 

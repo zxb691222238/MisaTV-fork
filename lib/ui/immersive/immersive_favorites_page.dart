@@ -6,8 +6,13 @@ import 'immersive_metrics.dart';
 import 'immersive_widgets.dart';
 
 /// 沉浸观影收藏页。
+///
+/// 作为「追片」页的一个分页使用时传 [embedded] = true：不再绘制自己的大标题。
 class ImmersiveFavoritesPage extends StatelessWidget {
-  const ImmersiveFavoritesPage({super.key});
+  const ImmersiveFavoritesPage({super.key, this.embedded = false});
+
+  /// 嵌入「追片」页时隐藏本页自己的标题区。
+  final bool embedded;
 
   @override
   Widget build(BuildContext context) {
@@ -16,29 +21,33 @@ class ImmersiveFavoritesPage extends StatelessWidget {
     final m = ImmersiveMetrics.of(context);
     final items = app.favorites;
 
+    // 嵌入追片页时外层已经加过 gutter / contentTop，这里不能再加一遍。
     return Padding(
-      padding: EdgeInsets.fromLTRB(m.gutter, m.contentTop, m.gutter, 24),
+      padding: embedded
+          ? EdgeInsets.zero
+          : EdgeInsets.fromLTRB(m.gutter, m.contentTop, m.gutter, 24),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              Text(
-                '我的收藏',
-                style: theme.textTheme.displaySmall?.copyWith(
-                  fontWeight: FontWeight.w900,
-                  letterSpacing: -1,
+          if (!embedded)
+            Row(
+              children: [
+                Text(
+                  '我的收藏',
+                  style: theme.textTheme.displaySmall?.copyWith(
+                    fontWeight: FontWeight.w900,
+                    letterSpacing: -1,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 14),
-              Text(
-                '${items.length} 部',
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: Colors.white.withValues(alpha: 0.42),
+                const SizedBox(width: 14),
+                Text(
+                  '${items.length} 部',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: Colors.white.withValues(alpha: 0.42),
+                  ),
                 ),
-              ),
-            ],
-          ),
+              ],
+            ),
           const SizedBox(height: 22),
           Expanded(
             child: items.isEmpty

@@ -1,6 +1,6 @@
 name: Build Android TV APK
 
-# TV 精简版：只发沉浸观影界面，砍掉常规 UI / 一起看 / DLNA / 外部播放器，
+# TV 精简版：只发沉浸观影界面，砍掉常规 UI / 一起看 / 外部播放器，
 # 并剔除安卓上无读取者的资源（assets/jvm、assets/aria2）与多余字体。
 #
 # 与 build-android.yml 的关系：
@@ -106,10 +106,17 @@ jobs:
         # 避免 workflow 里内联 heredoc 与 YAML 缩进互相干扰（已踩过一次）。
         run: python3 tool/trim_fonts_for_tv.py
 
+      - name: Trim JVM / aria2 assets for TV
+        # assets/jvm（桌面 shim jar）与 assets/aria2（Windows aria2c.exe）在安卓上
+        # 没有任何读取者。build.gradle.kts 的 resources.excludes 在 AGP 9.1 上实测
+        # 已不再生效（TV APK 里仍能列到这些文件），所以改在 pubspec 层剔除：
+        # Flutter 只把 pubspec 声明过的目录打进 APK。
+        run: python3 tool/trim_assets_for_tv.py
+
       - name: Build TV release APK
         # MISA_TV=true 让 Dart 侧走 TV 分支：
         #   · AppShell 强制 ImmersiveShell（不编译常规页面路径）
-        #   · 播放器不显示一起看 / DLNA 入口
+        #   · 播放器不显示一起看入口
         run: |
           # 上一步改过 pubspec（字体声明），先刷新依赖再构建。
           # flutter build 默认也会跑 pub get，这里显式写一次让意图更明确，
@@ -179,7 +186,8 @@ jobs:
         # 断言裁剪生效：安卓端不需要这些，打进去就是浪费。
         run: |
           apk=build/app/outputs/flutter-apk/app-tv-release.apk
-          bad=$(unzip -l "$apk" | awk '{print $4}' | grep -E '^assets/(jvm|aria2)/' || true)
+          # Flutter 把资源放在 assets/flutter_assets/assets/ 下；不能只匹配 APK 根部的 assets/。
+          bad=$(unzip -Z1 "$apk" | grep -E '(^|/)assets/(jvm|aria2)/' || true)
           if [ -n "$bad" ]; then
             echo "$bad"
             echo "::error::APK 里仍有 assets/jvm 或 assets/aria2"

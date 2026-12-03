@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kniephos/core/app_version.dart';
 import 'package:kniephos/services/update/update_service.dart';
@@ -90,7 +91,7 @@ void main() {
         asset('MisaTV-0.9.1-linux.zip'),
         asset('MisaTV-0.9.1-windows-x64.zip'),
       ],
-    });
+    }, platform: TargetPlatform.windows);
     expect(release.version, '0.9.1');
     expect(release.notes, contains('修好封面'));
     expect(release.assetName, 'MisaTV-0.9.1-windows-x64.zip');
@@ -107,21 +108,242 @@ void main() {
     expect(release.openUrl, contains('/releases/tag/0.9.2'));
   });
 
-  test('挑资产：Windows zip 优先，其次任意 zip / exe', () {
+  test('挑资产：Windows 只选 Windows 包，不跨平台回退', () {
     expect(
       UpdateService.pickAsset([
         asset('MisaTV.apk'),
         asset('MisaTV-0.9.1-linux.zip'),
         asset('MisaTV-0.9.1-windows-x64.zip'),
-      ])?.name,
+      ], platform: TargetPlatform.windows)?.name,
       'MisaTV-0.9.1-windows-x64.zip',
     );
     expect(
-      UpdateService.pickAsset([asset('a.dmg'), asset('b.zip')])?.name,
-      'b.zip',
+      UpdateService.pickAsset([
+        asset('a.dmg'),
+        asset('b.zip'),
+      ], platform: TargetPlatform.windows),
+      isNull,
     );
-    expect(UpdateService.pickAsset([asset('setup.exe')])?.name, 'setup.exe');
+    expect(
+      UpdateService.pickAsset([
+        asset('setup.exe'),
+      ], platform: TargetPlatform.windows)?.name,
+      'setup.exe',
+    );
+    expect(
+      UpdateService.pickAsset([
+        asset('setup.msi'),
+      ], platform: TargetPlatform.windows)?.name,
+      'setup.msi',
+    );
     expect(UpdateService.pickAsset(const []), isNull);
+  });
+
+  test('四类官方资产乱序时仍按平台精确选择', () {
+    final assets = [
+      asset('MisaTV-macos-arm64.zip'),
+      asset('MisaTV-TV-arm64.apk'),
+      asset('MisaTV-windows-x64.zip'),
+      asset('MisaTV-android-arm64.apk'),
+    ];
+
+    expect(
+      UpdateService.pickAsset(
+        assets,
+        platform: TargetPlatform.android,
+        isTv: false,
+      )?.name,
+      'MisaTV-android-arm64.apk',
+    );
+    expect(
+      UpdateService.pickAsset(
+        assets,
+        platform: TargetPlatform.android,
+        isTv: true,
+      )?.name,
+      'MisaTV-TV-arm64.apk',
+    );
+    expect(
+      UpdateService.pickAsset(assets, platform: TargetPlatform.windows)?.name,
+      'MisaTV-windows-x64.zip',
+    );
+    expect(
+      UpdateService.pickAsset(assets, platform: TargetPlatform.macOS)?.name,
+      'MisaTV-macos-arm64.zip',
+    );
+  });
+
+  test('macOS 选择 macOS 资产并直接下载对应 ZIP', () {
+    final release = UpdateService.parseGithubRelease({
+      'tag_name': 'v1.4.1',
+      'html_url': 'https://github.com/yagami-hue/MisaTV/releases/tag/v1.4.1',
+      'assets': [
+        asset('MisaTV-windows-x64.zip'),
+        asset('MisaTV-macos-arm64.zip', url: 'https://x/macos.zip'),
+        asset('MisaTV-TV-arm64.apk'),
+      ],
+    }, platform: TargetPlatform.macOS);
+
+    expect(release.assetName, 'MisaTV-macos-arm64.zip');
+    expect(release.downloadUrl, 'https://x/macos.zip');
+    expect(release.openUrl, 'https://x/macos.zip');
+  });
+
+  test('macOS 也支持 DMG / PKG 安装包', () {
+    expect(
+      UpdateService.pickAsset([
+        asset('MisaTV-windows-x64.zip'),
+        asset('MisaTV-arm64.dmg'),
+      ], platform: TargetPlatform.macOS)?.name,
+      'MisaTV-arm64.dmg',
+    );
+    expect(
+      UpdateService.pickAsset([
+        asset('MisaTV-windows-x64.zip'),
+        asset('MisaTV-arm64.pkg'),
+      ], platform: TargetPlatform.macOS)?.name,
+      'MisaTV-arm64.pkg',
+    );
+  });
+
+  test('macOS 缺少本平台资产时打开发布页，不下载 Windows 包', () {
+    final release = UpdateService.parseGithubRelease({
+      'tag_name': 'v1.4.1',
+      'html_url': 'https://github.com/yagami-hue/MisaTV/releases/tag/v1.4.1',
+      'assets': [asset('MisaTV-windows-x64.zip')],
+    }, platform: TargetPlatform.macOS);
+
+    expect(release.assetName, isEmpty);
+    expect(release.downloadUrl, isEmpty);
+    expect(release.openUrl, contains('/releases/tag/v1.4.1'));
+  });
+
+  test('Windows 缺少本平台资产时不会误下 macOS 包', () {
+    final release = UpdateService.parseGithubRelease({
+      'tag_name': 'v1.4.1',
+      'html_url': 'https://github.com/yagami-hue/MisaTV/releases/tag/v1.4.1',
+      'assets': [asset('MisaTV-macos-arm64.zip')],
+    }, platform: TargetPlatform.windows);
+
+    expect(release.assetName, isEmpty);
+    expect(release.downloadUrl, isEmpty);
+    expect(release.openUrl, contains('/releases/tag/v1.4.1'));
+  });
+
+  test('Linux 只选 Linux 包；没有时打开发布页', () {
+    expect(
+      UpdateService.pickAsset([
+        asset('MisaTV-windows-x64.zip'),
+        asset('MisaTV-linux-x64.AppImage'),
+      ], platform: TargetPlatform.linux)?.name,
+      'MisaTV-linux-x64.AppImage',
+    );
+    expect(
+      UpdateService.pickAsset([
+        asset('MisaTV-windows-x64.zip'),
+        asset('MisaTV-macos-arm64.zip'),
+        asset('MisaTV-android-arm64.apk'),
+      ], platform: TargetPlatform.linux),
+      isNull,
+    );
+  });
+
+  test('不支持直接更新的平台不返回其他平台资产', () {
+    expect(
+      UpdateService.pickAsset([
+        asset('MisaTV-windows-x64.zip'),
+        asset('MisaTV-macos-arm64.zip'),
+      ], platform: TargetPlatform.iOS),
+      isNull,
+    );
+  });
+
+  test('安卓全功能版只选全功能 APK，不选 TV 或 Windows 包', () {
+    final release = UpdateService.parseGithubRelease(
+      {
+        'tag_name': 'v1.4.1',
+        'assets': [
+          asset('MisaTV-windows-x64.zip'),
+          asset('MisaTV-TV-arm64.apk'),
+          asset('MisaTV-android-arm64.apk'),
+        ],
+      },
+      platform: TargetPlatform.android,
+      isTv: false,
+    );
+    expect(release.assetName, 'MisaTV-android-arm64.apk');
+    expect(release.downloadUrl, 'https://x/a.zip');
+  });
+
+  test('安卓 TV 版只选 TV APK', () {
+    final release = UpdateService.parseGithubRelease(
+      {
+        'tag_name': 'v1.4.1',
+        'assets': [
+          asset('MisaTV-android-arm64.apk'),
+          asset('MisaTV-windows-x64.zip'),
+          asset('MisaTV-TV-arm64.apk'),
+        ],
+      },
+      platform: TargetPlatform.android,
+      isTv: true,
+    );
+    expect(release.assetName, 'MisaTV-TV-arm64.apk');
+  });
+
+  test('安卓没有匹配 APK 时打开发布页，绝不退回 Windows 包', () {
+    final release = UpdateService.parseGithubRelease({
+      'tag_name': 'v1.4.1',
+      'html_url': 'https://github.com/yagami-hue/MisaTV/releases/tag/v1.4.1',
+      'assets': [asset('MisaTV-windows-x64.zip')],
+    }, platform: TargetPlatform.android);
+    expect(release.assetName, isEmpty);
+    expect(release.downloadUrl, isEmpty);
+    expect(release.openUrl, contains('/releases/tag/v1.4.1'));
+  });
+
+  test('TV 版不会误下包名不同的全功能 APK', () {
+    expect(
+      UpdateService.pickAsset(
+        [asset('MisaTV-android-arm64.apk')],
+        platform: TargetPlatform.android,
+        isTv: true,
+      ),
+      isNull,
+    );
+  });
+
+  test('全功能版不会误下包名不同的 TV APK', () {
+    expect(
+      UpdateService.pickAsset(
+        [asset('MisaTV-TV-arm64.apk')],
+        platform: TargetPlatform.android,
+        isTv: false,
+      ),
+      isNull,
+    );
+  });
+
+  test('安卓通用 APK 可作为未标注变体时的兜底', () {
+    expect(
+      UpdateService.pickAsset(
+        [asset('MisaTV-arm64.apk')],
+        platform: TargetPlatform.android,
+        isTv: true,
+      )?.name,
+      'MisaTV-arm64.apk',
+    );
+  });
+
+  test('同时有通用包和全功能包时优先明确标注的全功能 APK', () {
+    expect(
+      UpdateService.pickAsset(
+        [asset('MisaTV-arm64.apk'), asset('MisaTV-android-arm64.apk')],
+        platform: TargetPlatform.android,
+        isTv: false,
+      )?.name,
+      'MisaTV-android-arm64.apk',
+    );
   });
 
   test('应用版本号与 pubspec 一致', () {

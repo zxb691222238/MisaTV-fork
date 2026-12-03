@@ -366,9 +366,12 @@ class SearchProgress {
     required this.total,
     this.finished = false,
     this.sourceItems = const {},
+    this.allItems,
     this.filterSummary = '',
     this.timedOut = false,
   });
+
+  /// 跨源同名去重后的合并结果，保留每个片名的一条代表资源。
   final List<VodItem> items;
   final List<SearchPerSource> perSource;
   final int done;
@@ -380,6 +383,14 @@ class SearchProgress {
 
   /// 每个源自己的原始结果（未做跨源去重），供「只看某个源」切换。
   final Map<String, List<VodItem>> sourceItems;
+
+  /// 各源原始结果的汇总（不去重），供搜索页「全部」展示。
+  ///
+  /// [items] 仍保留跨源同名去重后的合并结果，供需要单条代表资源的逻辑使用。
+  final List<VodItem>? allItems;
+
+  /// 搜索页实际应展示的全部结果；旧快照没有 [allItems] 时回退到 [items]。
+  List<VodItem> get aggregatedItems => allItems ?? items;
 
   /// 结构化搜索语法的生效摘要（如 `2024 · 电影`）；空串表示没有过滤条件。
   final String filterSummary;

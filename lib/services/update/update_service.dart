@@ -1,5 +1,8 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
+
+import '../../core/app_variant.dart';
 import '../../core/app_version.dart';
 import '../../core/logging/app_log.dart';
 import '../../core/net/app_http.dart';
@@ -152,14 +155,22 @@ class UpdateService {
     return newer ? release : null;
   }
 
-  static AppRelease parseGithubRelease(Map<String, Object?> json) {
+  static AppRelease parseGithubRelease(
+    Map<String, Object?> json, {
+    TargetPlatform? platform,
+    bool? isTv,
+  }) {
     final tag = (json['tag_name'] ?? json['name'] ?? '').toString();
     final assets = json['assets'];
     final picked = assets is List
-        ? pickAsset([
-            for (final item in assets)
-              if (item is Map) Map<String, Object?>.from(item),
-          ])
+        ? pickAsset(
+            [
+              for (final item in assets)
+                if (item is Map) Map<String, Object?>.from(item),
+            ],
+            platform: platform,
+            isTv: isTv,
+          )
         : null;
     return AppRelease(
       version: normalizeVersion(tag),
@@ -174,10 +185,15 @@ class UpdateService {
     );
   }
 
-  /// 挑下载资产：优先 Windows 的 zip（本项目就是桌面包），其次任意 zip、exe。
+  /// 挑下载资产：按当前平台与安卓变体精确匹配，绝不跨平台回退。
+  ///
+  /// 官方发布包共有四类：全功能安卓 APK、TV 安卓 APK、Windows ZIP、macOS ZIP。
+  /// 没有对应资产时返回 null，由调用方打开发布页，避免下载后装不上。
   static ({String name, String url, int size, String digest})? pickAsset(
-    List<Map<String, Object?>> assets,
-  ) {
+    List<Map<String, Object?>> assets, {
+    TargetPlatform? platform,
+    bool? isTv,
+  }) {
     final usable = [
       for (final item in assets)
         if ((item['browser_download_url'] ?? '').toString().isNotEmpty)
@@ -189,22 +205,153 @@ class UpdateService {
           ),
     ];
     if (usable.isEmpty) return null;
-    bool windowsZip(String name) {
-      final lower = name.toLowerCase();
-      return lower.endsWith('.zip') &&
-          (lower.contains('windows') || lower.contains('win'));
-    }
 
-    for (final asset in usable) {
-      if (windowsZip(asset.name)) return asset;
+    final target = platform ?? defaultTargetPlatform;
+    switch (target) {
+      case TargetPlatform.android:
+        return _pickAndroidAsset(usable, tv: isTv ?? kMisaTv);
+      case TargetPlatform.windows:
+        return _pickWindowsAsset(usable);
+      case TargetPlatform.macOS:
+        return _pickMacAsset(usable);
+      case TargetPlatform.linux:
+        return _pickLinuxAsset(usable);
+      default:
+        return null;
     }
-    for (final asset in usable) {
+  }
+
+  static bool _hasPlatformToken(String name, List<String> tokens) {
+    final lower = name.toLowerCase();
+    for (final token in tokens) {
+      if (RegExp(
+        '(^|[-_.])${RegExp.escape(token)}([-_.]|\$)',
+        caseSensitive: false,
+      ).hasMatch(lower)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static ({String name, String url, int size, String digest})?
+  _pickWindowsAsset(
+    List<({String name, String url, int size, String digest})> assets,
+  ) {
+    final matches = [
+      for (final asset in assets)
+        if (asset.name.toLowerCase().endsWith('.exe') ||
+            asset.name.toLowerCase().endsWith('.msi') ||
+            (asset.name.toLowerCase().endsWith('.zip') &&
+                _hasPlatformToken(asset.name, [
+                  'windows',
+                  'win',
+                  'win32',
+                  'win64',
+                ])))
+          asset,
+    ];
+    for (final asset in matches) {
       if (asset.name.toLowerCase().endsWith('.zip')) return asset;
     }
-    for (final asset in usable) {
-      if (asset.name.toLowerCase().endsWith('.exe')) return asset;
+    for (final asset in matches) {
+      if (asset.name.toLowerCase().endsWith('.exe') ||
+          asset.name.toLowerCase().endsWith('.msi')) {
+        return asset;
+      }
     }
-    return usable.first;
+    return null;
+  }
+
+  static ({String name, String url, int size, String digest})? _pickMacAsset(
+    List<({String name, String url, int size, String digest})> assets,
+  ) {
+    final matches = [
+      for (final asset in assets)
+        if (asset.name.toLowerCase().endsWith('.dmg') ||
+            asset.name.toLowerCase().endsWith('.pkg') ||
+            (asset.name.toLowerCase().endsWith('.zip') &&
+                _hasPlatformToken(asset.name, [
+                  'mac',
+                  'macos',
+                  'osx',
+                  'darwin',
+                ])))
+          asset,
+    ];
+    for (final asset in matches) {
+      if (asset.name.toLowerCase().endsWith('.dmg') ||
+          asset.name.toLowerCase().endsWith('.pkg')) {
+        return asset;
+      }
+    }
+    return matches.isEmpty ? null : matches.first;
+  }
+
+  static ({String name, String url, int size, String digest})? _pickLinuxAsset(
+    List<({String name, String url, int size, String digest})> assets,
+  ) {
+    final matches = [
+      for (final asset in assets)
+        if (asset.name.toLowerCase().endsWith('.appimage') ||
+            asset.name.toLowerCase().endsWith('.deb') ||
+            asset.name.toLowerCase().endsWith('.rpm') ||
+            (_hasPlatformToken(asset.name, ['linux']) &&
+                (asset.name.toLowerCase().endsWith('.zip') ||
+                    asset.name.toLowerCase().endsWith('.tar.gz') ||
+                    asset.name.toLowerCase().endsWith('.tar.xz') ||
+                    asset.name.toLowerCase().endsWith('.tgz'))))
+          asset,
+    ];
+    for (final asset in matches) {
+      if (asset.name.toLowerCase().endsWith('.appimage')) return asset;
+    }
+    return matches.isEmpty ? null : matches.first;
+  }
+
+  static ({String name, String url, int size, String digest})?
+  _pickAndroidAsset(
+    List<({String name, String url, int size, String digest})> assets, {
+    required bool tv,
+  }) {
+    final apks = [
+      for (final asset in assets)
+        if (asset.name.toLowerCase().endsWith('.apk')) asset,
+    ];
+    if (apks.isEmpty) return null;
+
+    bool isTvAsset(String name) =>
+        RegExp(r'(^|[-_.])tv([-_.]|$)', caseSensitive: false).hasMatch(name);
+    bool isExplicitFullAsset(String name) {
+      final lower = name.toLowerCase();
+      return lower.contains('android') ||
+          RegExp(
+            r'(^|[-_.])full([-_.]|$)',
+            caseSensitive: false,
+          ).hasMatch(name);
+    }
+
+    if (tv) {
+      for (final asset in apks) {
+        if (isTvAsset(asset.name)) return asset;
+      }
+      // 未标注版本的通用 APK 可用；明确标注为全功能版的 APK 包名不同，不能给 TV 版升级。
+      for (final asset in apks) {
+        if (!isExplicitFullAsset(asset.name)) return asset;
+      }
+      return null;
+    }
+
+    for (final asset in apks) {
+      if (!isTvAsset(asset.name) && isExplicitFullAsset(asset.name)) {
+        return asset;
+      }
+    }
+    for (final asset in apks) {
+      if (!isTvAsset(asset.name)) return asset;
+    }
+    // 只有 TV 包时不能误装：两个变体的 applicationId 不同。
+    return null;
   }
 
   /// tag 是否长得像版本号：`v0.9.1` / `0.9` / `1.2.3.4` / `v1.0.0-beta.1`。

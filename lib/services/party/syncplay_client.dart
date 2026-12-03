@@ -1,0 +1,470 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+/// Syncplay 客户端：连公共服务器、进房间、收发播放状态。
+///
+/// 协议：https://syncplay.pl/about/protocol/
+///
+/// 只实现一起看需要的子集：Hello / State / Set。
+///
+/// **必须用 RawSocket，不能用 Socket。** STARTTLS 要求把已连接的 socket
+/// 连同它的订阅一起交给 RawSecureSocket.secure（见 _upgradeTls 注释）；
+/// 高层 Socket 没有暴露订阅，secure() 内部会 detach，握手期间无人消费字节，
+/// 服务器发完 ServerHello 等不到回应就断连。
+class SyncplayException implements Exception {
+  const SyncplayException(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+class SyncplayClient {
+  SyncplayClient({required this.host, required this.port});
+
+  final String host;
+  final int port;
+
+  static const double _rttWeight = 0.85;
+  static const Duration _tlsTimeout = Duration(seconds: 15);
+
+  RawSocket? _socket;
+  RawSocket? _transport;
+  StreamSubscription<RawSocketEvent>? _sub;
+  bool _closed = false;
+  String _buffer = '';
+  Completer<void>? _tlsWaiter;
+
+  String? _username;
+  String? _room;
+  String? _fileName;
+  final List<int> _writeQueue = [];
+
+  double _clientRtt = 0;
+  double _serverRtt = 0;
+  double _avgRtt = 0;
+  double _forwardDelay = 0;
+
+  final _roomEvents = StreamController<SyncplayRoomEvent>.broadcast();
+  final _stateEvents = StreamController<SyncplayRemoteState>.broadcast();
+  final _errors = StreamController<String>.broadcast();
+
+  Stream<SyncplayRoomEvent> get roomEvents => _roomEvents.stream;
+  Stream<SyncplayRemoteState> get stateEvents => _stateEvents.stream;
+  Stream<String> get errors => _errors.stream;
+
+  bool get connected => !_closed && _socket != null;
+  String? get username => _username;
+  String? get room => _room;
+  String? get fileName => _fileName;
+  double get averageRtt => _avgRtt;
+
+  Future<void> connect({required bool enableTls}) async {
+    if (_closed) throw const SyncplayException('连接已关闭，请重新创建客户端');
+    final RawSocket socket;
+    try {
+      socket = await RawSocket.connect(host, port, timeout: _tlsTimeout);
+    } catch (e) {
+      throw SyncplayException('连不上服务器：$e');
+    }
+    if (_closed) {
+      _forceClose(socket);
+      throw const SyncplayException('连接已被取消');
+    }
+    _socket = socket;
+    _transport = socket;
+    _installHandlers(socket);
+    if (!enableTls) return;
+
+    // STARTTLS：先明文请求，服务器回 {"TLS":{"startTLS":"true"}}
+    // 后整条连接升级。实测官方端点回的是 "true"（不是文档易误会的 "ok"）。
+    final waiter = Completer<void>();
+    _tlsWaiter = waiter;
+    await _sendRaw(socket, '{"TLS":{"startTLS":"send"}}');
+    try {
+      await waiter.future.timeout(_tlsTimeout);
+    } on TimeoutException {
+      _tlsWaiter = null;
+      throw const SyncplayException('STARTTLS 超时，服务器可能不支持加密连接');
+    }
+    _tlsWaiter = null;
+    if (_closed || _socket == null) {
+      throw const SyncplayException('STARTTLS 期间连接被关闭');
+    }
+  }
+
+  Future<void> joinRoom({
+    required String room,
+    required String username,
+  }) async {
+    _username = username;
+    _room = room;
+    await _send({
+      'Hello': {
+        'username': username,
+        'room': {'name': room},
+        'version': '1.7.0',
+        'features': {
+          'sharedPlaylists': false,
+          'chat': false,
+          'featureList': true,
+          'readiness': true,
+          'managedRooms': false,
+        },
+      },
+    });
+  }
+
+  /// 声明本房间当前放的文件。
+  ///
+  /// [name] 可能承载 PartyMedia 编码后的播放地址：协议没有 URL 字段，
+  /// Set.file.name 是唯一会被原样转发给全房间的自由字符串。
+  Future<void> setFile({
+    required String name,
+    double duration = 0,
+    int size = 0,
+  }) async {
+    if (_room == null) return;
+    if (_fileName == name) return;
+    _fileName = name;
+    await _send({
+      'Set': {
+        'file': {'name': name, 'duration': duration, 'size': size},
+      },
+    });
+  }
+
+  Future<void> publish({
+    required double position,
+    required bool paused,
+    bool force = false,
+  }) async {
+    if (!connected) return;
+    final stamp = DateTime.now().millisecondsSinceEpoch / 1000.0;
+    await _send({
+      'State': {
+        'ping': {'clientLatencyCalculation': stamp, 'clientRtt': _clientRtt},
+        'playstate': {
+          'position': position,
+          'paused': paused,
+          if (force) 'doSeek': true,
+        },
+      },
+    });
+  }
+
+  Future<void> disconnect() async {
+    if (_closed) return;
+    _closed = true;
+    final s = _socket;
+    _socket = null;
+    await _sub?.cancel();
+    _sub = null;
+    if (s != null) _forceClose(s);
+    await _roomEvents.close();
+    await _stateEvents.close();
+    await _errors.close();
+  }
+
+  void _installHandlers(RawSocket socket) {
+    _sub = socket.listen(
+      (event) {
+        if (!identical(socket, _socket)) return;
+        if (event == RawSocketEvent.write) {
+          _flush(socket);
+          return;
+        }
+        if (event == RawSocketEvent.readClosed ||
+            event == RawSocketEvent.closed) {
+          _fail('服务器断开了连接');
+          return;
+        }
+        if (event != RawSocketEvent.read) return;
+        while (true) {
+          final data = socket.read();
+          if (data == null || data.isEmpty) break;
+          _buffer += utf8.decode(data, allowMalformed: true);
+          _drainLines();
+        }
+      },
+      onError: (Object e, StackTrace _) => _fail('连接出错：$e'),
+      onDone: () => _fail('服务器断开了连接'),
+    );
+    socket.readEventsEnabled = true;
+    _flush(socket);
+  }
+
+  void _flush(RawSocket socket) {
+    if (!identical(socket, _socket)) return;
+    while (_writeQueue.isNotEmpty) {
+      final n = socket.write(_writeQueue);
+      if (n <= 0) {
+        socket.writeEventsEnabled = true;
+        return;
+      }
+      _writeQueue.removeRange(0, n);
+    }
+    socket.writeEventsEnabled = false;
+  }
+
+  /// 协议用 CRLF 分行，跟着协议走比猜 JSON 大括号边界可靠。
+  void _drainLines() {
+    while (true) {
+      final i = _buffer.indexOf('\r\n');
+      if (i < 0) return;
+      final line = _buffer.substring(0, i).trim();
+      _buffer = _buffer.substring(i + 2);
+      if (line.isEmpty) continue;
+      try {
+        final decoded = jsonDecode(line);
+        if (decoded is Map<String, dynamic>) _handle(decoded);
+      } catch (e) {
+        if (!_errors.isClosed) _errors.add('收到无法解析的消息：$e');
+      }
+    }
+  }
+
+  void _handle(Map<String, dynamic> json) {
+    if (json.containsKey('TLS')) {
+      final tls = json['TLS'];
+      final verdict = tls is Map
+          ? tls['startTLS']?.toString().toLowerCase()
+          : null;
+      final accepted = verdict == 'true' || verdict == 'ok' || verdict == 'yes';
+      if (!accepted) {
+        final w = _tlsWaiter;
+        if (w != null && !w.isCompleted) {
+          w.completeError(SyncplayException('服务器拒绝了 STARTTLS（回复：$verdict）'));
+        }
+        return;
+      }
+      unawaited(_upgradeTls());
+      return;
+    }
+
+    if (json.containsKey('Hello')) {
+      final hello = json['Hello'];
+      if (hello is Map) {
+        final roomMap = hello['room'];
+        if (roomMap is Map && roomMap['name'] != null) {
+          _room = roomMap['name'].toString();
+        }
+      }
+      if (!_roomEvents.isClosed) {
+        _roomEvents.add(
+          SyncplayRoomEvent(
+            kind: SyncplayRoomEventKind.joined,
+            room: _room ?? '',
+          ),
+        );
+      }
+      unawaited(_setReady());
+      return;
+    }
+
+    if (json.containsKey('State')) {
+      final state = json['State'];
+      if (state is! Map) return;
+      _updateRtt(state['ping']);
+      final playstate = state['playstate'];
+      if (playstate is Map && !_stateEvents.isClosed) {
+        final raw = (playstate['position'] as num?)?.toDouble() ?? 0;
+        final paused = playstate['paused'] == true;
+        // 未暂停时把位置外推到「现在」：服务端时间戳到本地收到已经过去
+        // 了一个前向延迟，不补会让观众一直慢半拍。
+        _stateEvents.add(
+          SyncplayRemoteState(
+            position: paused ? raw : raw + _forwardDelay,
+            paused: paused,
+            doSeek: playstate['doSeek'] == true,
+            setBy: (playstate['setBy'] ?? '').toString(),
+            forwardDelay: _forwardDelay,
+            rtt: _avgRtt,
+          ),
+        );
+      }
+      return;
+    }
+
+    if (json.containsKey('Set')) {
+      final set = json['Set'];
+      if (set is! Map) return;
+      final users = set['user'];
+      if (users is! Map) return;
+      for (final entry in users.entries) {
+        final detail = entry.value;
+        if (detail is! Map) continue;
+        final event = detail['event'];
+        if (event is Map && event.isNotEmpty && !_roomEvents.isClosed) {
+          _roomEvents.add(
+            SyncplayRoomEvent(
+              kind: event.keys.first == 'joined'
+                  ? SyncplayRoomEventKind.userJoined
+                  : SyncplayRoomEventKind.userLeft,
+              username: entry.key.toString(),
+            ),
+          );
+        }
+        final file = detail['file'];
+        if (file is Map) {
+          final name = (file['name'] ?? '').toString();
+          if (name.isNotEmpty && name != _fileName && !_roomEvents.isClosed) {
+            _fileName = name;
+            _roomEvents.add(
+              SyncplayRoomEvent(
+                kind: SyncplayRoomEventKind.fileChanged,
+                fileName: name,
+                username: entry.key.toString(),
+              ),
+            );
+          }
+        }
+      }
+      return;
+    }
+
+    if (json.containsKey('Error') && !_errors.isClosed) {
+      final err = json['Error'];
+      _errors.add(
+        err is Map ? (err['message'] ?? '服务器返回错误').toString() : '服务器返回错误',
+      );
+    }
+  }
+
+  void _updateRtt(dynamic ping) {
+    if (ping is! Map) return;
+    final serverRtt = (ping['serverRtt'] as num?)?.toDouble() ?? 0;
+    if (serverRtt >= 0) _serverRtt = serverRtt;
+    final stamp = (ping['latencyCalculation'] as num?)?.toDouble();
+    if (stamp == null) return;
+    final now = DateTime.now().millisecondsSinceEpoch / 1000.0;
+    final rtt = now - stamp;
+    if (rtt < 0) return;
+    _clientRtt = rtt;
+    if (_avgRtt == 0) _avgRtt = rtt;
+    _avgRtt = _avgRtt * _rttWeight + rtt * (1 - _rttWeight);
+    _forwardDelay = _serverRtt < _clientRtt
+        ? _avgRtt / 2 + (_clientRtt - _serverRtt)
+        : _avgRtt / 2;
+  }
+
+  Future<void> _setReady() async {
+    if (_room == null || _username == null) return;
+    await _send({
+      'Set': {
+        'ready': {'isReady': true, 'manuallyInitiated': false},
+      },
+    });
+  }
+
+  /// 明文连接升级为 TLS。
+  ///
+  /// **订阅必须原样交给 RawSecureSocket.secure**：它接管同一个 socket 继续读
+  /// 握手字节。先 cancel 会让 socket 停在无人消费的状态，服务器发完
+  /// ServerHello 收不到回应就断连（实测 `Connection terminated during
+  /// handshake`）；而高层 Socket 根本拿不到订阅，也只能走这条 RawSocket 路径。
+  Future<void> _upgradeTls() async {
+    final plain = _socket;
+    final sub = _sub;
+    if (plain == null || sub == null) return;
+    _sub = null;
+    _socket = null;
+    try {
+      final secure = await RawSecureSocket.secure(
+        plain,
+        subscription: sub,
+        host: host,
+      );
+      if (!identical(plain, _transport)) {
+        _forceClose(secure);
+        return;
+      }
+      _socket = secure;
+      _buffer = '';
+      _installHandlers(secure);
+      final w = _tlsWaiter;
+      if (w != null && !w.isCompleted) w.complete();
+    } catch (e) {
+      _forceClose(plain);
+      final w = _tlsWaiter;
+      if (w != null && !w.isCompleted) {
+        w.completeError(SyncplayException('TLS 握手失败：$e'));
+      }
+    }
+  }
+
+  Future<void> _send(Map<String, dynamic> message) async {
+    final socket = _socket;
+    if (socket == null || _closed) {
+      throw const SyncplayException('尚未连接到服务器');
+    }
+    await _sendRaw(socket, jsonEncode(message));
+  }
+
+  Future<void> _sendRaw(RawSocket socket, String line) async {
+    _writeQueue.addAll(utf8.encode('$line\r\n'));
+    _flush(socket);
+    // RawSocket 没有 flush()：写队列排空即视为已交给内核。
+    if (_writeQueue.isNotEmpty) {
+      socket.writeEventsEnabled = true;
+    }
+  }
+
+  void _forceClose(RawSocket socket) {
+    try {
+      socket.shutdown(SocketDirection.both);
+    } catch (_) {}
+    try {
+      socket.close();
+    } catch (_) {}
+  }
+
+  void _fail(String reason) {
+    if (_closed) return;
+    _closed = true;
+    if (!_errors.isClosed) _errors.add(reason);
+    final s = _socket;
+    _socket = null;
+    if (s != null) _forceClose(s);
+    unawaited(_roomEvents.close());
+    unawaited(_stateEvents.close());
+    unawaited(_errors.close());
+  }
+}
+
+enum SyncplayRoomEventKind { joined, userJoined, userLeft, fileChanged }
+
+class SyncplayRoomEvent {
+  const SyncplayRoomEvent({
+    required this.kind,
+    this.room = '',
+    this.username = '',
+    this.fileName = '',
+  });
+
+  final SyncplayRoomEventKind kind;
+  final String room;
+  final String username;
+  final String fileName;
+}
+
+class SyncplayRemoteState {
+  const SyncplayRemoteState({
+    required this.position,
+    required this.paused,
+    this.doSeek = false,
+    this.setBy = '',
+    this.forwardDelay = 0,
+    this.rtt = 0,
+  });
+
+  final double position;
+  final bool paused;
+  final bool doSeek;
+  final String setBy;
+  final double forwardDelay;
+  final double rtt;
+
+  Duration get positionDuration =>
+      Duration(milliseconds: (position * 1000).round());
+}

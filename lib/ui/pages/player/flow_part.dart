@@ -172,8 +172,8 @@ class _FlowDeviceSheetState extends State<_FlowDeviceSheet> {
                     Text('正在查找局域网里的 MisaTV…', style: theme.textTheme.bodySmall),
                     const SizedBox(height: 6),
                     Text(
-                      '目标设备也需要打开播放器并进入本面板一次，'
-                      '或者已开启过设备流转。\n'
+                      '目标设备只要在「功能 → 接收设备流转」里开启接收即可，'
+                      '不需要打开播放器。\n'
                       '若一直找不到，检查两台设备是否在同一网段、'
                       '防火墙是否拦截了 UDP $LanDiscovery.discoveryPort。',
                       textAlign: TextAlign.center,

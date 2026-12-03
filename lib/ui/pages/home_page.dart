@@ -7,8 +7,10 @@ import 'package:flutter/material.dart';
 import '../../app.dart';
 import '../../models/site_config.dart';
 import '../../models/vod.dart';
+import '../../services/jar_spider/spider_failure.dart';
 import '../../services/quotes/movie_quotes.dart';
 import '../../state/app_state.dart';
+import '../detail_opener.dart';
 import '../pages/detail_page.dart';
 import '../widgets/drive_config_sheet.dart';
 import '../widgets/empty_state.dart';
@@ -282,7 +284,7 @@ class _HomePageState extends State<HomePage> {
       setState(() {
         _loading = false;
         _slowLoading = false;
-        _error = e.toString();
+        _error = classifySpiderFailure(e).message;
       });
     }
   }
@@ -393,7 +395,7 @@ class _HomePageState extends State<HomePage> {
       if (!mounted || seq != _loadSeq) return;
       if (append) {
         setState(() => _loadingMore = false);
-        _toast('加载更多失败：$e');
+        _toast('加载更多失败：${classifySpiderFailure(e).message}');
         return;
       }
       _stopSlowHint();
@@ -401,7 +403,7 @@ class _HomePageState extends State<HomePage> {
         _loading = false;
         _loadingMore = false;
         _slowLoading = false;
-        _error = e.toString();
+        _error = classifySpiderFailure(e).message;
       });
     }
   }
@@ -886,12 +888,13 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     // 豆瓣/豆豆片单这类推荐源只有推荐数据（详情为空、没有可播线路），
-    // 点击直接全源搜索片名。部分推荐卡片还会把片名本身当作 id。
-    final titleOnly =
-        item.id.trim().isNotEmpty && item.id.trim() == item.name.trim();
-    if (app.activeSiteIsDouban ||
-        app.isDoubanSourceKey(item.sourceKey) ||
-        titleOnly) {
+    // 点击直接全源搜索片名。普通源即使漏返 vod_id、退化成 id==name，
+    // 也必须打开详情，不能仅凭片名与 ID 相同就改成搜索。
+    if (shouldSearchInsteadOfDetail(
+      item,
+      isDoubanSource:
+          app.activeSiteIsDouban || app.isDoubanSourceKey(item.sourceKey),
+    )) {
       app.requestSearch(item.name);
       return;
     }
@@ -915,8 +918,11 @@ class _HomePageState extends State<HomePage> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          '已导入 ${outcome.profile.name} · ${outcome.report.ok} 个可用站点'
-          '${outcome.report.degraded > 0 ? '，${outcome.report.degraded} 个降级' : ''}',
+          outcome.depotChildCount > 0
+              ? '已导入多仓「${outcome.profile.depotName}」· '
+                    '${outcome.depotChildCount} 个子仓，当前「${outcome.profile.name}」'
+              : '已导入 ${outcome.profile.name} · ${outcome.report.ok} 个可用站点'
+                    '${outcome.report.degraded > 0 ? '，${outcome.report.degraded} 个降级' : ''}',
         ),
       ),
     );

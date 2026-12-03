@@ -6,8 +6,8 @@ import 'ui/shell/tv_shell.dart';
 ///
 /// 构建命令：
 /// ```bash
-/// flutter build apk --release --flavor tv --target main_tv.dart \
-///   --target-platform android-arm64
+/// flutter build apk --release --flavor tv --target lib/main_tv.dart \
+///   --target-platform android-arm64 --dart-define=MISA_TV=true
 /// ```
 ///
 /// 与 `main.dart` 共用全部初始化逻辑（`runKniephosTv` 内部就是同一个

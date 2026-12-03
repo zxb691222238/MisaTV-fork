@@ -1,0 +1,23 @@
+MisaTV Android Node.js runtime notice
+=====================================
+
+Node.js: v24.22.1
+Copyright Node.js contributors. All rights reserved.
+License: NODE_LICENSE (includes the externally maintained dependency licenses).
+
+Android ARM64 build and executable launcher:
+DSH-Android, native release native-node24.22.1-c5b68634a6
+https://github.com/jackwener/DSH-Android
+License: Apache License 2.0 (DSH_ANDROID_LICENSE).
+Archive SHA-256:
+0296ea617f56333bde16bf152806ac624605dd18142fb92b94f7f196723cde76
+
+The Android libnode.so is a modified Node.js build. DSH-Android applies
+Termux-derived Android/libuv compatibility fixes and Android-specific V8,
+OpenSSL, zlib and symbol-visibility patches. MisaTV renames upstream's
+libdshnode.so to libnode_launcher.so for packaging; the binary is otherwise
+unchanged. The corresponding source and patches are available at:
+https://github.com/jackwener/DSH-Android/tree/main/native
+
+The launcher is an executable packaged as lib*.so so Android extracts it into
+nativeLibraryDir. MisaTV does not execute downloaded runtimes from app data.

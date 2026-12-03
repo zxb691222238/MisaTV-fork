@@ -4,6 +4,7 @@ import '../../app.dart';
 import '../../models/site_config.dart';
 import 'empty_state.dart';
 import 'glass.dart';
+import 'repo_picker.dart';
 
 Future<void> showSourcePicker(BuildContext context) async {
   await showModalBottomSheet(
@@ -78,13 +79,28 @@ class _SourcePickerSheetState extends State<_SourcePickerSheet> {
               ],
             ),
             const SizedBox(height: 12),
-            // 快捷切换**点播订阅**：不用再绕去设置页。
-            if (app.vodProfiles.isNotEmpty) ...[
+            // 快捷切换订阅：单仓用芯片；多仓只露仓库名，点开再选子仓，
+            // 避免几十个子仓铺满弹层。
+            if (app.standaloneVodProfiles.isNotEmpty) ...[
               _PickerChips(
                 label: '点播订阅',
                 activeId: app.activeProfileId ?? '',
-                options: [for (final p in app.vodProfiles) (p.id, p.name)],
-                onTap: app.activateProfile,
+                options: [
+                  for (final p in app.standaloneVodProfiles) (p.id, p.name),
+                ],
+                onTap: (id) => activateProfileWithFeedback(context, id),
+              ),
+              const SizedBox(height: 10),
+            ],
+            if (app.depotGroups.isNotEmpty) ...[
+              _PickerChips(
+                label: '多仓',
+                activeId: app.activeProfile?.depotId ?? '',
+                options: [
+                  for (final g in app.depotGroups)
+                    (g.id, '${g.name}（${g.children.length}）'),
+                ],
+                onTap: (id) => showRepoPicker(context, initialDepotId: id),
               ),
               const SizedBox(height: 10),
             ],

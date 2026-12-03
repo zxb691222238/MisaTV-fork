@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- path_provider 的 Downloads 目录。 -->
+    <external-path name="downloads" path="Download/" />
+    <!-- 应用专属外部目录与内部目录，覆盖不同 ROM 的下载目录回落。 -->
+    <external-files-path name="external_files" path="." />
+    <files-path name="internal_files" path="." />
+    <cache-path name="cache" path="." />
+</paths>

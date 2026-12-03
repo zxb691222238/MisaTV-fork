@@ -93,14 +93,27 @@ class LocalImportService {
   static Future<LocalImportPayload> fromPackage(String dirPath) async {
     final source = Directory(dirPath);
     if (!source.existsSync()) throw Exception('文件夹不存在：$dirPath');
-    final name = _safeName(p.basename(source.path));
     final root = await _managedDir('local_pkgs');
-    final target = Directory(
-      p.join(root.path, '${name}_${DateTime.now().millisecondsSinceEpoch}'),
-    );
-    await _copyDirectory(source, target);
+    final sourcePath = source.resolveSymbolicLinksSync();
+    final rootPath = root.resolveSymbolicLinksSync();
+    // 安卓 SAF 已经把目录复制到 local_pkgs；再次复制既浪费空间，也会让
+    // file:// 地址指向一层无意义的副本。只接管确实位于托管根目录内的来源。
+    final alreadyManaged = p.isWithin(rootPath, sourcePath);
+    final name = _safeName(p.basename(sourcePath));
+    final target = alreadyManaged
+        ? Directory(sourcePath)
+        : Directory(
+            p.join(
+              root.path,
+              '${name}_${DateTime.now().millisecondsSinceEpoch}',
+            ),
+          );
+    if (!alreadyManaged) await _copyDirectory(source, target);
     return _payloadFromDirectory(target, name);
   }
+
+  /// 本地包托管根目录。安卓 SAF 导入也把系统目录树直接复制到这里。
+  static Future<Directory> managedPackageRoot() => _managedDir('local_pkgs');
 
   /// 导入 ZIP 形式本地包（常见于 CatVod / TVBox 离线包）。
   static Future<LocalImportPayload> fromPackageArchive(String zipPath) async {
@@ -176,11 +189,12 @@ class LocalImportService {
     );
   }
 
-  /// 本地包里的订阅 JSON：优先 `config.json` / `api.json` / `index.json`，
+  /// 本地包里的订阅配置：优先 `config.json` / `api.json` / `index.json`，
   /// 再按目录层级由浅到深找包含 `sites` / `urls` / `lives` 的那份。
   ///
   /// CatVod 离线包经常把配置放在一级子目录（如 `local/config.json`），
-  /// 不能只看包根。
+  /// 不能只看包根。安卓“选择配置所在目录”也保留桌面单文件选择器对 `.txt`
+  /// 订阅的兼容，因此同样扫描 JSON 文本格式的 `.txt` 文件。
   static File? findSubscriptionJson(Directory root) {
     final candidates = _jsonFiles(root, maxDepth: 3);
     if (candidates.isEmpty) return null;
@@ -194,23 +208,31 @@ class LocalImportService {
       return a.path.compareTo(b.path);
     });
     for (final file in candidates) {
-      try {
-        final text = trimJsonObject(file.readAsStringSync());
-        if (text.contains('"sites"') || text.contains('"urls"')) return file;
-      } catch (_) {
-        // 坏文件跳过
+      final config = _subscriptionConfig(file);
+      if (_hasSubscriptionList(config, 'sites') ||
+          _hasSubscriptionList(config, 'urls')) {
+        return file;
       }
     }
     for (final file in candidates) {
-      try {
-        final text = trimJsonObject(file.readAsStringSync());
-        if (text.contains('"lives"')) return file;
-      } catch (_) {
-        // 坏文件跳过
-      }
+      final config = _subscriptionConfig(file);
+      if (_hasSubscriptionList(config, 'lives')) return file;
     }
     return null;
   }
+
+  static Map<String, dynamic>? _subscriptionConfig(File file) {
+    try {
+      final decoded = parseJsonLenient(file.readAsStringSync());
+      return decoded is Map ? Map<String, dynamic>.from(decoded) : null;
+    } catch (_) {
+      // 坏文件或普通说明文本跳过
+      return null;
+    }
+  }
+
+  static bool _hasSubscriptionList(Map<String, dynamic>? config, String key) =>
+      config?[key] is List;
 
   static List<File> _jsonFiles(
     Directory dir, {
@@ -223,7 +245,10 @@ class LocalImportService {
         final base = p.basename(entity.path);
         if (base.startsWith('.') || base == '__MACOSX') continue;
         if (entity is File) {
-          if (base.toLowerCase().endsWith('.json')) out.add(entity);
+          final lower = base.toLowerCase();
+          if (lower.endsWith('.json') || lower.endsWith('.txt')) {
+            out.add(entity);
+          }
         } else if (entity is Directory && depth < maxDepth) {
           out.addAll(_jsonFiles(entity, maxDepth: maxDepth, depth: depth + 1));
         }
@@ -236,9 +261,16 @@ class LocalImportService {
 
   static int _jsonPriority(File file) {
     final name = p.basename(file.path).toLowerCase();
-    if (name == 'config.json' || name == 'api.json') return 0;
-    if (name == 'index.json') return 1;
-    return 2;
+    if (name == 'config.json' ||
+        name == 'api.json' ||
+        name == 'config.txt' ||
+        name == 'api.txt') {
+      return 0;
+    }
+    if (name == 'index.json' || name == 'index.txt') return 1;
+    // 同优先级下 JSON 优先于 TXT，避免包内说明文本抢占订阅配置。
+    if (name.endsWith('.json')) return 2;
+    return 3;
   }
 
   /// 把订阅里指向包内的相对路径改写成 `file://`。
@@ -253,7 +285,7 @@ class LocalImportService {
     if (trimmed.isEmpty) return text;
     dynamic decoded;
     try {
-      decoded = jsonDecode(trimmed);
+      decoded = parseJsonLenient(trimmed);
     } catch (_) {
       return text;
     }

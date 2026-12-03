@@ -3,8 +3,8 @@
 // 现状问题：JAR / JS / PY 蜘蛛的失败都收敛成 `SourceException(message)`，
 // 界面上只有一段原始英文或堆栈。用户分不清这些情况：
 //
-//   · 没装 JVM 运行时   → 该去设置里安装，等多久都没用；
-//   · 运行时正在下载    → 等一会儿就好；
+//   · 随包运行时不可用   → 重新安装应用；
+//   · 运行时正在准备    → 等一会儿就好；
 //   · 源站脚本失效      → 换源；
 //   · 网络 / 代理问题   → 检查网络或代理；
 //   · 蜘蛛自己抛错      → 源的问题，与软件无关。
@@ -15,14 +15,17 @@
 
 /// 失败类别。
 enum SpiderFailureKind {
-  /// 缺少 JVM / Python / 加固壳运行时：需要在设置里安装。
+  /// 缺少 JVM / Python / 加固壳运行时：重新安装应用恢复随包组件。
   runtimeMissing,
 
-  /// 运行时正在下载 / 安装：等一会儿重试即可。
+  /// 运行时正在准备：等一会儿重试即可。
   runtimeInstalling,
 
   /// 蜘蛛脚本失效（404、内容过小、脚本语法错、蜘蛛抛错）。
   sourceBroken,
+
+  /// 源服务明确拒绝访问（HTTP 403），常见于签名/登录校验或出口 IP 风控。
+  accessDenied,
 
   /// 网络或代理问题（超时、连接失败、证书）。
   network,
@@ -55,7 +58,7 @@ class SpiderFailure {
   /// 原始错误摘要，排查时仍需要它。
   final String detail;
 
-  /// 用户自己动手能否解决（去设置安装 / 改配置 / 换源）。
+  /// 用户自己动手能否解决（重新安装 / 改配置 / 换源）。
   final bool actionable;
 
   @override
@@ -67,17 +70,19 @@ class SpiderFailure {
 
 const Map<SpiderFailureKind, String> _titles = {
   SpiderFailureKind.runtimeMissing: '缺少运行时',
-  SpiderFailureKind.runtimeInstalling: '运行时正在安装',
+  SpiderFailureKind.runtimeInstalling: '正在准备运行时',
   SpiderFailureKind.sourceBroken: '源脚本失效',
+  SpiderFailureKind.accessDenied: '源服务拒绝访问（HTTP 403）',
   SpiderFailureKind.network: '网络或代理异常',
   SpiderFailureKind.needsExt: '需要补充 ext 配置',
   SpiderFailureKind.unknown: '源调用失败',
 };
 
 const Map<SpiderFailureKind, String> _hints = {
-  SpiderFailureKind.runtimeMissing: '到设置 → 运行时组件里安装对应组件',
-  SpiderFailureKind.runtimeInstalling: '等下载完成后重试，无需其他操作',
+  SpiderFailureKind.runtimeMissing: '随包运行时不可用，请重新安装应用后重试',
+  SpiderFailureKind.runtimeInstalling: '正在准备随包运行时，稍后重试即可',
   SpiderFailureKind.sourceBroken: '建议换用其他源，或联系订阅提供者更新',
+  SpiderFailureKind.accessDenied: '检查代理出口、更新订阅或源；仍失败请联系订阅提供者',
   SpiderFailureKind.network: '检查网络与代理设置后重试',
   SpiderFailureKind.needsExt: '在站点编辑里补上 ext 参数',
   SpiderFailureKind.unknown: '可到「导入诊断」里对该源单独体检',
@@ -87,6 +92,7 @@ const Map<SpiderFailureKind, bool> _actionable = {
   SpiderFailureKind.runtimeMissing: true,
   SpiderFailureKind.runtimeInstalling: false,
   SpiderFailureKind.sourceBroken: true,
+  SpiderFailureKind.accessDenied: true,
   SpiderFailureKind.network: true,
   SpiderFailureKind.needsExt: true,
   SpiderFailureKind.unknown: false,
@@ -122,6 +128,9 @@ SpiderFailure classifySpiderFailure(Object error, {bool? runtimeInstalled}) {
     '缺少 ext',
   ])) {
     kind = SpiderFailureKind.needsExt;
+  } else if (_isHttp403(lower)) {
+    // 403 是远端明确拒绝，不是网络不通；盲目重试或换执行器都不能恢复。
+    kind = SpiderFailureKind.accessDenied;
   } else if (_matches(lower, const [
     'socketexception',
     'connection refused',
@@ -141,7 +150,6 @@ SpiderFailure classifySpiderFailure(Object error, {bool? runtimeInstalled}) {
     kind = SpiderFailureKind.network;
   } else if (_matches(lower, const [
     'http 404',
-    'http 403',
     'http 500',
     'http 502',
     'http 503',
@@ -165,19 +173,28 @@ SpiderFailure classifySpiderFailure(Object error, {bool? runtimeInstalled}) {
 
   // 已知运行时确实装了，却仍报「缺少运行时」：更可能是损坏，仍归缺失类，
   // 但把提示换成重装，避免用户以为点一下安装就好。
+  var title = _titles[kind]!;
   var hint = _hints[kind]!;
   if (kind == SpiderFailureKind.runtimeMissing && runtimeInstalled == true) {
-    hint = '运行时疑似损坏，到设置 → 运行时组件里重新安装';
+    hint = '运行时疑似损坏，请重新安装应用恢复随包组件';
+  }
+  if (kind == SpiderFailureKind.accessDenied &&
+      _matches(lower, const ['签名服务', 'sign service', 'signature service'])) {
+    title = '源签名服务拒绝请求';
+    hint = '签名或访问校验未通过；可检查代理出口、更新订阅或源，仍失败请联系提供者';
   }
 
   return SpiderFailure(
     kind: kind,
-    title: _titles[kind]!,
+    title: title,
     hint: hint,
     detail: detail,
     actionable: _actionable[kind]!,
   );
 }
+
+bool _isHttp403(String text) =>
+    RegExp(r'(?:http\s*|status(?:code)?\s*[:=]?\s*)403\b').hasMatch(text);
 
 bool _matches(String haystack, List<String> needles) =>
     needles.any(haystack.contains);

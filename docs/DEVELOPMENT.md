@@ -15,11 +15,12 @@
 ## 请求链路
 
 ```text
-AppState ──> SourceService ──> CmsSource      (type 0 / 1 / 4，MovieParser 解析 XML / JSON)
-                          ├──> JsSpiderService (type 3, .js  → QuickJS isolate)
-                          ├──> PySpiderService (type 3, .py  → 嵌入式 Python)
-                          ├──> JarSpiderService(type 3, jar  → JVM 反射调用)
-                          └──> KazumiSource    (type 5, 规则源)
+AppState ──> SourceService ──> CmsSource        (type 0 / 1 / 4，MovieParser 解析 XML / JSON)
+                          ├──> JsSpiderService   (type 3, .js → QuickJS isolate)
+                          ├──> NodeCatVodService (.js.md5 → Node 子进程 + NDJSON)
+                          ├──> PySpiderService   (type 3, .py → 桌面外置 / Android Chaquopy)
+                          ├──> JarSpiderService  (type 3, jar → 桌面 JVM / Android DexClassLoader)
+                          └──> KazumiSource      (type 5, 规则源)
 ```
 
 播放链路：`SourceService.resolvePlay` → `play_result_parser` 归一化 → `AppState.preparePlay`
@@ -261,14 +262,15 @@ JVM 里的 jar 蜘蛛（自带 OkHttp）与 JS 蜘蛛的 curl 子进程——这
 | 类型 | 实现要点 |
 | --- | --- |
 | `.js` | QuickJS 在独立 isolate 执行，`req()` 由 curl 子进程提供同步语义；脚本落盘缓存 6 小时，断网回退旧缓存。超时**不能**用 `Isolate.immediate` 强杀（会把原生 runtime 拆掉，之后 native 代码访问已释放内存 → `quickjs_c_bridge.dll` 里 c0000409 闪退），要用 `beforeNextEvent` 等当前原生调用回到事件循环后再终止 |
-| `.py` | Windows：首次使用按需下载 Python 3.11 嵌入式运行时，`assets/python_runner/runner.py` 是桥；Android：Chaquopy 内置 CPython 3.12，进程内跑同一份 runner（见下） |
-| `jar` / DEX | 下载 jar → 若含 `classes.dex` 用 dex2jar 转换 → 反射调用 `stubs.jar` 里的 `SpiderRunner`；dex2jar 对 R8「去掉构造器」的 `NEW` 误译由 `DexJarRepair` 修正 |
-| 加固壳 | 首次用 unidbg ARM 桥解包，缓存到 `jvm_cache/payloads/<jar>/`；之后用 shell-shim（纯 Java 影子 `DexNative`）加载缓存，不再启动模拟器 |
+| `.js.md5` 猫源 | 不是 QuickJS 脚本，而是 CatVodOpen 的 Node 服务包；先校验 32 位 MD5，再启动 Node，通过 stdio NDJSON 调用 bundle 内的 Fastify `inject()`。Windows 使用随包 Node，macOS 已接入准备脚本但发布 CI 未启用，普通 Android 使用 APK 内 arm64 Node，TV 版不包含 |
+| `.py` | Windows / macOS：发布包内置 Python 3.11 与 requests/lxml 等依赖，安装目录可写时直连随包目录、否则复制到用户目录，`assets/python_runner/runner.py` 是桥；Android：Chaquopy 内置 CPython 3.12，进程内跑同一份 runner（见下） |
+| `jar` / DEX | 桌面：随包 JRE 17 + dex2jar，若含 `classes.dex` 先转换，再反射调用 `stubs.jar` 里的 `SpiderRunner`；Android：ART / DexClassLoader，不需要 JRE。dex2jar 对 R8「去掉构造器」的 `NEW` 误译由 `DexJarRepair` 修正 |
+| 加固壳 | Windows / macOS：首次用 unidbg ARM 桥解包，缓存到 `jvm_cache/payloads/<jar>/`；之后用 shell-shim（纯 Java 影子 `DexNative`）加载缓存，不再启动模拟器 |
 
 ### Android 的 Python 运行时（Chaquopy）
 
 Android 10（API 29）起，targetSdk ≥ 29 的应用不能 `exec()` 应用数据目录里的文件
-（Termux 为此长期停在 targetSdk 28），所以 Windows 的「下载 python.exe 再
+（Termux 为此长期停在 targetSdk 28），所以 Windows 的「复制内置 python.exe 再
 `Process.run`」在 Android 上必然失败。Android 端改为 Chaquopy：
 
 - CPython 3.12 与 pip 依赖在构建期打进 APK（`android/app/build.gradle.kts` 的
@@ -310,6 +312,118 @@ jar 系蜘蛛**不读 `ext` 里的网盘凭据**，必须由应用主动落盘�
 3. **`115` 与 `quark` / `uc` / `baidu` 一样是硬门槛**：确认访客态后要从 `driveTokens` 里过滤掉，
    否则蜘蛛拿半个会话去取流只回空数据。
 
+## 底部导航与「功能」页
+
+常规外壳（`AppShell`）与沉浸外壳（`ImmersiveShell`，TV 版也走它）共用同一组
+底部 / 顶部 Tab，**两处必须同步改**：
+
+```
+首页 / 搜索 / 直播 / 追片 / 功能 / 设置
+```
+
+| Tab | 说明 |
+| --- | --- |
+| 追片 | 由原来的「历史」与「收藏」两个 Tab 合并而成，页内用 `LibraryTab` 分两页（见下） |
+| 功能 | 一次设置、长期生效、**状态需要一眼看到**的开关。目前是：一起看（Syncplay）、接收设备流转、内容过滤 |
+
+### 为什么要有「功能」页
+
+设置页收纳的是**配置**（订阅、外观、网盘、快捷键），入口深、默认折叠；而内容过滤、
+一起看这类功能是日常会用到、且「到底开没开」必须一眼确认的。放进设置第三层折叠里
+既不好找，也无法确认状态。所以单独一页，卡片式平铺。
+
+新增同类功能直接往 `FeaturesPage` 的 `ListView` 里加 `_FeatureCard` 即可。
+
+### 追片（历史 + 收藏）
+
+两者本来就是同一件事的两面（看过的 / 想看的），拆成两个 Tab 只是让底部横条多一格。
+合并后：
+
+- `lib/ui/widgets/library_tabs.dart` 的 `LibraryTab` 枚举统一两个分页的顺序与文案，
+  **两套外壳不要各写一份下标映射**，否则迟早失调；
+- 常规版 `LibraryPage` 用自绘分段条 `LibrarySegmentedTabs`（带数量）；
+- 沉浸 / TV 版 `ImmersiveLibraryPage` 用可聚焦胶囊，遥控器方向键 + 确定键切页；
+- 四个原页面（常规 / 沉浸的 history 与 favorites）都有 `embedded` 参数：作为分页
+  嵌入时**不再画自己的大标题**，也**不再加自己的 gutter / contentTop** —— 外层已经
+  加过一次，重复会把窄屏内容挤出边界（实测 390px 宽溢出 8~9px）；
+- 窄屏（< 720）标题与胶囊分两行，胶囊区可横向滚动；宽屏同一行且胶囊区用
+  `Expanded` 兜底，窗口被拖窄也不会溢出。
+
+### 一起看（Syncplay）
+
+**跨网同步，不需要内网穿透。** 走 [Syncplay 协议](https://syncplay.pl/about/protocol/)：
+房主与观众连同一个公共服务器、进同一个房间即可。作者不承担服务器成本，
+用户也不用装额外软件；代价是依赖社区免费服务器的可用性（没有 SLA）。
+
+为什么放弃局域网实现：
+
+- 局域网只能在同网段用，跨网要穿透，而穿透要么加二进制（cloudflared）、
+  要么自建中继（作者能看到用户在看什么，与「无遥测」冲突）；
+- 自建的 2 秒轮询没有延迟补偿，容差只能给到 4~8 秒，跨网会更糟。
+
+边界：
+
+| 位置 | 负责 |
+| --- | --- |
+| `services/party/syncplay_client.dart` | 协议子集：`Hello` / `State` / `Set`，STARTTLS，RTT 与前向延迟 |
+| `services/party/watch_party.dart` | 房间生命周期（建房 / 加入 / 退出）、把远端状态翻译成 UI 可用的事件 |
+| `ui/widgets/watch_party_panel.dart`（功能页） | 建房、加入、展示房间与对方进度、退出 |
+| `ui/pages/player/party_part.dart`（播放器） | **只做跟随**：上报本地进度、收到别人状态时校正 |
+
+几条不能退回的约束：
+
+1. **房间会分发本集播放地址**（`PartyMedia`），观众没有订阅也能直接看。
+   没有它这个功能等于废掉：房里没装同样源的人根本没法跟房主看同一部。
+   两个必须知道的点：
+   - **网盘源照发，不要拦。** 取链要 Cookie，但拿到的是 CDN 签名直链，
+     签名在 URL 自己身上，播放阶段通常不再校验账号 Cookie。真正失效的是
+     **时效**（几十分钟到几小时）与会话刷新 —— 那是「可能过期」不是
+     「一定播不了」。拦掉会把能用的场景一起砍掉；正确做法是发出去 +
+     提示「打不开就让房主重新播放一次」。
+   - **必须剔除 Cookie / Authorization**（`PartyMedia.sanitizeHeaders`）。
+     房间在公网上，把房主登录凭据发出去等于泄露账号。
+2. **官方端点强制 STARTTLS。** `syncplay.pl:8995-8999` 在
+   `officialSyncPlayEndpoints` 白名单里，只有它们强制加密；自建服务器由用户决定。
+   新增官方端点必须同时加进白名单，否则会明文连接。
+3. **房间名是唯一凭证。** Syncplay 房间**没有密码**，知道名字就能进。所以用
+   `generateRoomName()` 生成 `MisaTV-XXXXXX` 随机码，不要改回可猜的名字
+   （`movie` / `test` 这类会让陌生人误入）。
+4. **位置上要外推。** 服务端给的是「发送时刻的位置 + 时间戳」，收到时已经过去了
+   一个前向延迟，不补会让观众一直比房主慢半拍。`SyncplayClient` 里未暂停时会
+   `position + _forwardDelay`，播放器侧因此可以只留 1.5 秒容差（显式操作 400ms），
+   而不是旧实现的 4 / 8 秒。
+5. **自己的状态要按 `setBy` 过滤掉**，否则服务端广播回来的自己的状态会和自己打架。
+6. **关掉播放器不解散房间**：房间生命周期归功能页，`PlayerPage.dispose` 只解绑监听。
+7. **地址借道 `Set.file.name`，长度不可控。** Syncplay 协议没有 URL 字段
+   （`Chat` 有上限，`State` / `Set` 没有承载任意数据的空间），唯一会被服务器
+   原样转发给全房间的自由字符串是 `Set.file.name`，所以把 `PartyMedia`
+   base64url 编码进去（`MISAURL1:` 前缀）。超过 `maxEncodedLength`（900）
+   就放弃自动分发并提示房主手动发，绝不截断。**这是有意借道，不是协议用法**，
+   服务端若限制该字段长度需改用带外传递。
+
+局域网一侧的清理：`PartyRoom` 与 `LanServer` 的 `/party` 端点已删除，
+`/ping` 的 `party` 字段固定为 `false`。不要为了「兼容旧版本」把它加回来 ——
+那等于留了第二个一起看实现，两边都会腐化。
+
+### 接收设备流转
+
+与播放器里的「流转」方向相反：那个是**推送**（要有正在播的那一集，所以在播放器里），
+这里是**接收**（只需要一个局域网端点）。在「功能」页显式开关，默认关闭。
+
+```
+FlowReceiver（启动时全局安装，走 appNavigatorKey）
+  ← LanServer 的 /flow 端点（常驻）
+  ← LanDiscovery 被动应答 probe（只应答，不广播）
+```
+
+两个坑：
+
+1. **`LanDiscovery.listenOnly()` 不能顺手起 probeNow 定时器**。那样会把「被动就绪」
+   变成应用一启动就每 5 秒往 255.255.255.255 常驻广播，与「本机点流转前不会有任何
+   外发流量」直接矛盾。
+2. **`stopLanSyncServer()` 必须一并 `lanDiscovery.close()`**。只停 HTTP 不停 UDP 时，
+   本机会继续应答别人的 probe 并报出一个已关闭的端口，推送方连过来必然超时。
+
 ## 设置页折叠规范
 
 设置页里的**每个父分类都必须可折叠**：一律用 `_Section(collapsible: true, initiallyExpanded: false, summary: ...)`
@@ -325,21 +439,35 @@ jar 系蜘蛛**不读 `ext` 里的网盘凭据**，必须由应用主动落盘�
 | 内容与订阅 | 订阅配置 / 站点 / Kazumi 规则 / 直播源 / 导入诊断 |
 | 播放与外观 | 外观 / 界面与首页 / 播放行为 / 缓冲与缓存 / 画面与播放器 / 下载与网盘 / 网络 / 字幕与弹幕 / 运行时组件 / 性能 |
 | 网盘与数据 | 网盘账户 / WebDAV / 数据（备份、清理、运行日志） |
-| 安全与关于 | 内容过滤 / 隐私与快捷键（老板键） / 关于 |
+| 安全与关于 | 隐私与快捷键（老板键） / 关于 |
+
+> 内容过滤**不在设置页**：它是「一次设置、长期生效、状态要一眼可见」的功能，
+> 已移到独立的「功能」页（见下面「功能页」一节）。
 
 ### 检查更新
 
 启动后 `UpdateGate` 会请求 GitHub 的 `/releases/latest`，只有远端版本高于
 `kAppVersion`（`lib/core/app_version.dart`，与 `pubspec.yaml` 的 `version` 保持一致，
-有测试守护）才弹窗，三个按钮分别是【下载】（打开 release 里的 Windows zip 资产，
-没有资产就打开 release 页面）、【网盘下载】（123 云盘固定地址）、【稍后提醒】
-（什么都不持久化，所以下次启动还会再弹）。仓库没有 release 时会退回 release 列表、
-再退回 tag，且只认版本形状的 tag（`v0.9.1`）。
+有测试守护）才弹窗，三个按钮分别是【下载】（按当前平台精确挑选 Release 资产：安卓全功能版
+选 `MisaTV-android-arm64.apk`，TV 版选 `MisaTV-TV-arm64.apk`，Windows 选
+`MisaTV-windows-x64.zip`，macOS 选 `MisaTV-macos-arm64.zip`；Linux 仅选择明确标注
+Linux 的资产。没有匹配资产就打开发布页，绝不回退下载其他平台的包）、【网盘下载】
+（123 云盘固定地址）、【稍后提醒】（什么都不持久化，所以下次启动还会再弹）。安卓下载完成后
+按钮变为【安装更新】，通过 `FileProvider` 调起系统安装器；首次安装未知来源应用时会先打开
+系统授权页。
+仓库没有 release 时会退回 release 列表、再退回 tag，且只认版本形状的 tag（`v0.9.1`）。
 
 要真正触发提示：在 GitHub 上发布一个 tag 高于当前版本的 release（例如 `v0.9.1`）
 并填好更新说明即可。调试弹窗可以用
 `flutter build windows --release --dart-define=MISA_UPDATE_REPO=microsoft/vscode`
 把检查指向别的仓库，不传时用本仓库（常量会被 tree-shake）。
+
+## 窗口行为与平台边界
+
+- Windows 使用自绘无边框标题栏，提供最小化、最大化/还原和关闭；详情页与播放器的最小化按钮只在 Windows 常规模式显示，全屏播放器不显示。
+- macOS 保留系统标题栏，不绘制 Flutter 的最小化/最大化/关闭按钮；窗口关闭仍由 `window_manager` 拦截并走统一退出清理。
+- 沉浸观影使用独占全屏，退出时还原窗口尺寸与位置；TV 根页面返回只回首页或提示，不伪装成桌面退出。
+- 播放器睡眠定时只在 Android 全功能版显示，Windows、macOS 与 TV 均无入口。
 
 ## Windows 渲染与内存
 
@@ -358,8 +486,8 @@ Flutter 3.47 在 Windows 默认走 Impeller OpenGLESSDF 后端，本项目的圆
 
 | 变体 | 命令 | applicationId | 界面 |
 | --- | --- | --- | --- |
-| 全功能 | `flutter build apk --release --target-platform android-arm64` | `com.kniephos.kniephos` | 沉浸 + 常规 |
-| TV 精简 | 同上追加 `--dart-define=MISA_TV=true` | `com.kniephos.kniephos.tv` | **只有沉浸** |
+| 全功能 | `flutter build apk --release --flavor full --target-platform android-arm64` | `com.kniephos.kniephos` | 沉浸 + 常规 |
+| TV 精简 | `flutter build apk --release --flavor tv --target lib/main_tv.dart --target-platform android-arm64 --dart-define=MISA_TV=true` | `com.kniephos.kniephos.tv` | **只有沉浸** |
 
 两个包**独立 applicationId**，可并存安装；签名用同一个 keystore（以后要合并
 包名也不会出现签名冲突）。
@@ -381,9 +509,9 @@ const bool kMisaTv = bool.fromEnvironment('MISA_TV');
 | --- | --- | --- |
 | 常规 UI 页面（`lib/ui/pages/`） | `AppShell` 强制走 `ImmersiveShell` | 电视只用遥控器，鼠标界面没意义 |
 | 常规详情页 | 换 `lib/ui/tv_detail_page.dart`（海报 + 简介 + 选集 + 播放） | `DetailPage` 两千多行，含剧照墙 / 演职员 / 影评，都要额外请求 |
-| 一起看 | 播放器入口加 `!kMisaTv` | 单台电视没有这个场景 |
-| DLNA 投屏 | 同上 | 电视自己就是被投屏目标，且已有「流转」 |
+| 一起看 | 入口在「功能」页，走 Syncplay 公网服务器（不在局域网内建服务） | 跨网同步不需要穿透；TV 版同样可用 |
 | 外部播放器管理 | 同上（TV 上没有 PotPlayer / MPV 可调起） | — |
+| Node 猫源运行时 | 不 stage `src/full/jniLibs`，`NodeHostPlugin` 在 TV 包直接报不可用 | TV  flavor 不包含 Node `.so` 与授权文件 |
 | `assets/jvm/**` | Gradle `resources.excludes`（**安卓全平台都不需要**） | 安卓走 ART / DexClassLoader，`JvmRuntime.jarSpiderReady()` 对 Android 直接返回 true |
 | `assets/aria2/**` | 同上 | Windows 的 aria2c.exe，安卓用内置 BT 实现 |
 | 多余字体 | CI 构建前删除 4 个字重 | TV 远看分辨不出字重，省约 32 MB |
@@ -398,7 +526,8 @@ WebDAV、弹幕、设备流转。
 
 ```bash
 # 本地
-flutter build apk --release --target-platform android-arm64 --dart-define=MISA_TV=true
+flutter build apk --release --flavor tv --target lib/main_tv.dart \
+  --target-platform android-arm64 --dart-define=MISA_TV=true
 
 # CI
 .github/workflows/build-android-tv.yml（手动触发或发布 release 时自动出包）
@@ -451,11 +580,47 @@ versionCode，并校验 ABI、SHA-256 与签名。
 
 GitHub 资产统一走 `https://gh-proxy.com/`（`ghProxyUrl` / `ghProxyCandidates`），
 直连只作最后兜底；非 GitHub 镜像（华为云 / 清华 / PyPI / Maven）保持原样。
-覆盖 MPV 整合包、JRE / dex2jar、沉浸标题字体、GitHub API 更新检查与更新包下载。
+覆盖 MPV 整合包、沉浸标题字体、GitHub API 更新检查与更新包下载。
+Windows 发布包的 JRE / dex2jar / Maven 宿主库 / Python 依赖 / Node / unidbg 均由
+`tool/prepare_windows_runtimes.ps1` 在构建期放入 `runtime/`。安装目录可写时应用
+直连 `runtime/`（shims / runner / 依赖也写在那里），准备完成后清理 userdata 旧副本；
+安装目录只读时回落复制到 userdata。两条路都不测速、不联网；下载逻辑仅保留给损坏包
+或旧版本安装。macOS 的
+`tool/prepare_macos_runtimes.sh` 已实现，但发布 CI 尚未执行，详见下节。
 
 Yaozhi MPV：设置项初始化时静默请求 latest release，只有已安装且远端数字版本更高
 时才显示「更新」按钮；不弹窗、不强制、不在启动时提醒。更新先下载/解压到
 `mpv-yaozhi.new`，全部成功后才替换旧目录，失败保留旧版本。
+
+## macOS arm64 运行时支持（发布 CI 尚未接入）
+
+macOS 的运行时加载层和准备脚本已经接入，但 `.github/workflows/build-macos.yml` 当前仍只执行 Flutter 构建与压缩，**不会**准备或复制 `runtime/`。因此正式 macOS 包目前不保证 JRE、Python、Node.js、dex2jar、unidbg 与 aria2 随包，文档和发布说明不能宣称已内置。
+
+已实现的准备目标：
+
+| 组件 | macOS 产物 | 目标位置 |
+| --- | --- | --- |
+| JRE 17 | Temurin 17.0.21.1 aarch64 JRE，保留 `legal/` | `Contents/Resources/runtime/jre` |
+| dex2jar | 平台无关的 `dex-tools-v2.4.jar` 与依赖 jar | `Contents/Resources/runtime/d2j` |
+| JVM 宿主库 | 9 个 Maven jar | `Contents/Resources/runtime/libs` |
+| Python 3.11 | python-build-standalone 3.11.18 arm64 + 16 个依赖 | `Contents/Resources/runtime/python` |
+| Node.js 22 | 官方 darwin-arm64 `bin/node` 与 `LICENSE` | `Contents/Resources/runtime/node` |
+| unidbg | 18 个 Maven jar；native 库确认包含 `natives/osx_arm64` | `Contents/Resources/runtime/unidbg` |
+| aria2 | arm64 `aria2c` 与所需动态库、许可 | `Contents/Resources/runtime/aria2` |
+
+已实现约束：
+
+1. `tool/prepare_macos_runtimes.sh` 只在 Darwin + arm64 上运行，归档下载校验 SHA-256；Maven jar 校验镜像提供的 `.sha1`。
+2. `BundledRuntime` 在 macOS 同时查找 `<exe>/runtime` 与 `<app>/Contents/Resources/runtime`，复制时保留 Unix 可执行位。
+3. QuickJS 的同步 HTTP 在 Windows 用 `curl.exe`，macOS 用系统 `/usr/bin/curl`。
+4. Release 与 DebugProfile entitlements 已开启 `allow-jit` 与 `disable-library-validation`。
+
+发布 CI 仍需补齐：
+
+1. 在 arm64 runner 执行准备脚本，并把 `runtime/` 复制进 `.app`。
+2. 删除 Flutter 资源里的 `assets/aria2`（Windows exe）、`assets/node_runtime`（Android Node 授权）和 `assets/python_runner/windows-ca.pem`；`assets/jvm` 的 shim jar 保留。
+3. 对所有随包 Mach-O 断言 arm64，冒烟执行 `java -version`、Python import、`node --version`、`aria2c --version`，并确认 aria2 不再引用 `/opt/homebrew`。
+4. 修改嵌套二进制后重新 ad-hoc 签名并执行 `codesign --verify --deep --strict`；当前仓库没有 Developer ID / 公证 secret，不冒充已公证包。
 
 ## Windows 发布包的 VC++ 运行库
 
@@ -522,7 +687,7 @@ Windows 错误报告留下进程快照克隆，表现为任务管理器里一堆
 | `kniephos.favorites` / `history` / `searchHistory` / `skipSegments` | 收藏、历史、搜索历史、跳过片头片尾 |
 | `kniephos.historyTombstones` | 历史墓碑（见「历史墓碑」一节） |
 | `kniephos.sourceSpeed` | 源搜索耗时档案（见「搜索耗时档案」一节） |
-| `kniephos.playerSettings` / `danmakuSettings` / `contentFilter` | 播放、弹幕、内容过滤设置 |
+| `kniephos.playerSettings` / `danmakuSettings` / `contentFilter` | 播放、弹幕、内容过滤设置（键名不变；内容过滤的入口在「功能」页） |
 | `kniephos.driveAccounts` / `xunleiAccount` / `davServers` / `proxy` | 网盘 Cookie（DPAPI 加密）、迅雷、WebDAV 与代理 |
 | `kniephos.assrtToken` | assrt 字幕 token（DPAPI 加密） |
 | `kniephos.customSubtitleApis` / `liveUaPolicy` / `movieQuotes` / `eulaAccepted` / `windowSize` | 字幕 API、自定义直播 UA、台词缓存、协议标记、窗口尺寸 |
@@ -584,7 +749,7 @@ OkHttp、JS 蜘蛛的 `req()` 走 curl 子进程，这两条路径看不到。
 
 `lib/services/jar_spider/warmup_plan.dart` + `JarSpiderService.warmUpSite`。
 
-JAR 源的**首次**调用要下载 JRE、做 jar→dex 转换、起 JVM、蜘蛛 `init()` 解挑战，
+JAR 源的**首次**调用要复制随包 JRE、做 jar→dex 转换、起 JVM、蜘蛛 `init()` 解挑战，
 几十秒起步。用户点搜索才开始，第一批结果注定慢——这是「第一次搜索特别慢」的
 主因，耗时档案（见上节）也救不了，因为那时还没有档案。
 
@@ -594,7 +759,7 @@ JAR 源的**首次**调用要下载 JRE、做 jar→dex 转换、起 JVM、蜘�
 - **只预热参与搜索的源**：用户关掉的源不该占启动开销；
 - **按实测耗时升序**：先预热快的，收益最直接；
 - **串行**：同时拉多只 JVM 会互相抢 CPU 与磁盘，反而更慢；
-- **`runtimeReady == false` 时整段跳过**：不静默下载几十 MB 运行时。
+- **`runtimeReady == false` 时整段跳过**：不静默复制或下载几十 MB 运行时。
 
 `warmUpSite` 的三个契约：绝不抛错（失败让真正搜索时重试）、不写健康度（不代表
 用户可见的失败）、按 `key+jar+api` 幂等（同一源只预热一次，失败会解绑以便重试）。
@@ -608,8 +773,8 @@ JAR 源的**首次**调用要下载 JRE、做 jar→dex 转换、起 JVM、蜘�
 
 | 类别 | 典型原因 | 提示方向 |
 | --- | --- | --- |
-| `runtimeMissing` | 没装 JRE / Python / 加固壳支持 | 去设置安装（装了却报缺失 → 提示重装） |
-| `runtimeInstalling` | 运行时正在下载 | 等完成即可 |
+| `runtimeMissing` | 随包 JRE / Python / 加固壳支持不可用或损坏 | 重新安装应用恢复随包组件 |
+| `runtimeInstalling` | 正在复制 / 准备随包运行时 | 等完成即可 |
 | `sourceBroken` | HTTP 4xx/5xx、脚本语法错、蜘蛛抛错 | 换源 |
 | `network` | 超时、连接失败、证书 | 检查网络与代理 |
 | `needsExt` | 站点缺 ext | 补 ext |
@@ -648,12 +813,12 @@ JAR 源的**首次**调用要下载 JRE、做 jar→dex 转换、起 JVM、蜘�
 `GridNavigator` 只用于列数固定的纯网格场景（如分类页），并且明确「行首按左不换行」，
 避免遥控器上「按一下左键跳到上一行末尾」这种困惑手感。
 
-## 睡眠定时器
+## 睡眠定时器（仅 Android 全功能版）
 
 `lib/services/player/sleep_timer.dart` + `lib/ui/widgets/sleep_timer_sheet.dart`。
 
-Windows 端没有系统级「到点暂停」的可靠办法（`SetThreadExecutionState` 只能阻止
-休眠，不能暂停播放），所以自己实现。两种模式：
+播放器只在 Android 全功能版显示睡眠定时入口；Windows、macOS 与 TV 版均不显示。
+两种模式：
 
 | 模式 | 用途 |
 | --- | --- |
@@ -692,7 +857,7 @@ Windows 端没有系统级「到点暂停」的可靠办法（`SetThreadExecutio
 | 过滤 | 触发条件 |
 | --- | --- |
 | 结构化语法 | 用户在搜索框写了 `year:` / `type:` / `area:` / `-排除词` |
-| 内容过滤 | 用户在设置里开启的 R18 屏蔽 |
+| 内容过滤 | 用户在「功能」页开启的 R18 屏蔽 |
 
 如果以后确实需要「相关性过滤」，正确做法是**做成默认关闭的开关**，让用户自己
 决定承担误杀风险，而不是替用户决定。
@@ -829,14 +994,17 @@ JS / PY 也各有自己的执行器池。**不要把这两个层次混为一谈*
 （XML / JSON、多线路、选集、筛选）、直播解析、XMLTV 时间与匹配、直播导出、自定义直播 UA（规则匹配 / 优先级 / 设置页行为）、播放器画面比例与外部播放器探测、
 备份格式（原生 / 旧版 Win-Box / `user-config.json`）、合并导出、本地直播源、本地中继（含 WebDAV 鉴权与
 `/bt` Range 取流）、m3u8 去广告、VIP 解析、字幕与弹幕（屏蔽词、屏占、排轨）、豆瓣元数据与封面补全、
-WebDAV（PROPFIND 解析）、DLNA（SSDP / DIDL-SOAP / 投屏动作链）、磁力（magnet 解析 / 选片 / piece 位序）、
-内容过滤（关键词归一 / 多字段匹配 / 密码摘要）、影视台词、本地包路径改写、网盘 Cookie 四通道落盘。
+WebDAV（PROPFIND 解析）、磁力（magnet 解析 / 选片 / piece 位序）、
+内容过滤（关键词归一 / 多字段匹配 / 密码摘要）、影视台词、本地包路径改写、网盘 Cookie 四通道落盘、
+「追片」分页与「功能」页（卡片状态、窄屏不溢出）、Syncplay 端点解析与房间名生成、设备发现的被动就绪语义。
 
-不覆盖：UI 渲染、真实源站网络、JVM / Python 真实调用。
+不覆盖：真实源站网络、真实 QuickJS / Python / JVM / unidbg / TVBus / fvp 解码的端到端调用，以及跨平台视觉黄金图。仓库已有 widget 测试（沉浸 / TV、设置页等），Android 另有 JVM 单元测试覆盖广告文本匹配、存储权限声明和网盘登录闸门。
 
 ## 已知边界
 
 - 音频源码直通（SPDIF / HDMI 比特流）与超分辨率未实现：libmdk 没有对应接口，不做假开关。
 - PUSH 源不支持。
 - Web 版仅用于界面预览，播放能力受浏览器编解码与跨域策略限制。
+- Linux 没有 Flutter runner 或发布工作流；更新器只匹配明确标注 Linux 的资产。
+- macOS 当前只交付 arm64，并由 CI ad-hoc 签名；没有 Developer ID 公证，首次打开可能需要在“隐私与安全性”中允许运行。
 - 端口 9978 被占用时会换端口；壳内生成的地址若硬编码 9978 / `-1`，`SpiderHost` 会统一改写成本 JVM 实际端口。

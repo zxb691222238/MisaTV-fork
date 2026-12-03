@@ -207,7 +207,9 @@ class _SiteListState extends State<_SiteList> {
     if (_picked.isEmpty) return;
     final targets = [
       for (final profile in widget.app.profiles)
-        if (profile.id != widget.app.activeProfileId && !profile.isLiveOnly)
+        if (profile.id != widget.app.activeProfileId &&
+            !profile.isLiveOnly &&
+            !profile.isLazy)
           profile,
     ];
     if (targets.isEmpty) {
@@ -800,41 +802,6 @@ class _PlaySummary extends StatelessWidget {
   }
 }
 
-/// 内容过滤区块折叠时的摘要：开关状态与屏蔽词数量。
-class _ContentFilterSummary extends StatelessWidget {
-  const _ContentFilterSummary({required this.app});
-  final AppState app;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final hint = theme.textTheme.labelSmall?.copyWith(
-      color: theme.colorScheme.onSurface.withValues(alpha: 0.65),
-    );
-    final filter = app.contentFilter;
-    final lock = filter.hasPassword ? ' · 已设置关闭密码' : '';
-    return Row(
-      children: [
-        Text(
-          '${filter.enabled ? 'R18 过滤已开启' : 'R18 过滤已关闭'}$lock',
-          style: theme.textTheme.bodyMedium?.copyWith(
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        const SizedBox(width: 8),
-        Flexible(
-          child: Text(
-            '${filter.keywords.length} 个屏蔽词 · 点击展开管理',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: hint,
-          ),
-        ),
-      ],
-    );
-  }
-}
-
 /// 主题模式的中文名，设置页的标题栏与折叠摘要共用。
 String _themeModeLabel(ThemeMode mode) => switch (mode) {
   ThemeMode.light => '浅色',
@@ -861,7 +828,7 @@ class _ProfileSummary extends StatelessWidget {
         const SizedBox(width: 8),
         Flexible(
           child: Text(
-            profile.name,
+            profile.isLazy ? '${profile.name}（未加载）' : profile.name,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: theme.textTheme.bodyMedium?.copyWith(
@@ -1375,6 +1342,113 @@ class _RowIconButton extends StatelessWidget {
   }
 }
 
+class _DepotGroupTile extends StatelessWidget {
+  const _DepotGroupTile({required this.group, required this.app});
+
+  final ConfigDepotGroup group;
+  final AppState app;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final activeInside = app.activeProfile?.depotId == group.id;
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: activeInside
+              ? theme.colorScheme.primary.withValues(alpha: 0.4)
+              : theme.dividerColor,
+        ),
+      ),
+      child: ExpansionTile(
+        initiallyExpanded: activeInside,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        collapsedShape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+        ),
+        leading: Icon(
+          Icons.account_tree_rounded,
+          color: theme.colorScheme.primary,
+        ),
+        title: Row(
+          children: [
+            Expanded(
+              child: Text(
+                group.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            if (group.url.isNotEmpty)
+              _RowIconButton(
+                icon: Icons.refresh_rounded,
+                tooltip: '刷新仓库列表',
+                onPressed: () => _refresh(context),
+              ),
+            _RowIconButton(
+              icon: Icons.delete_outline_rounded,
+              tooltip: '删除多仓',
+              onPressed: () => _delete(context),
+            ),
+          ],
+        ),
+        subtitle: Text(
+          '${group.children.length} 个子仓 · ${group.loadedCount} 已加载'
+          '${activeInside ? ' · 当前子仓在此' : ''}',
+          style: theme.textTheme.labelSmall?.copyWith(
+            color: theme.colorScheme.onSurface.withValues(alpha: 0.66),
+          ),
+        ),
+        children: [
+          for (final child in group.children)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+              child: _ProfileTile(profile: child, app: app),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _refresh(BuildContext context) async {
+    try {
+      final outcome = await app.refreshDepot(group.id);
+      if (!context.mounted) return;
+      _settingsSnack(
+        context,
+        '已刷新多仓「${group.name}」：当前子仓 ${outcome.profile.name}',
+      );
+    } catch (e) {
+      if (context.mounted) _settingsSnack(context, '刷新多仓失败：$e');
+    }
+  }
+
+  Future<void> _delete(BuildContext context) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('删除多仓「${group.name}」？'),
+        content: Text('将删除本机保存的 ${group.children.length} 个子仓档案，不影响源站。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await app.removeDepot(group.id);
+  }
+}
+
 class _ProfileTile extends StatelessWidget {
   const _ProfileTile({
     required this.profile,
@@ -1398,7 +1472,7 @@ class _ProfileTile extends StatelessWidget {
       borderRadius: BorderRadius.circular(14),
       onTap: asLive
           ? () => app.setActiveLiveProfile(profile.id)
-          : () => app.activateProfile(profile.id),
+          : () => activateProfileWithFeedback(context, profile.id),
       child: Container(
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
@@ -1431,6 +1505,8 @@ class _ProfileTile extends StatelessWidget {
                   Text(
                     asLive
                         ? '${profile.liveCount} 个直播源 · 只切换直播，不影响点播'
+                        : profile.isLazy
+                        ? '未加载 · 切换时拉取，不会合并其它子仓'
                         : '${profile.siteCount} 站点 · ${profile.liveCount} 直播 · '
                               '${profile.report.ok} 可用${profile.report.degraded > 0 ? ' / ${profile.report.degraded} 降级' : ''}',
                     style: theme.textTheme.labelSmall?.copyWith(
@@ -1465,7 +1541,7 @@ class _ProfileTile extends StatelessWidget {
             if (profile.url.startsWith('http'))
               _RowIconButton(
                 icon: Icons.refresh_rounded,
-                tooltip: '刷新订阅',
+                tooltip: profile.isLazy ? '加载子仓' : '刷新订阅',
                 onPressed: () => _refresh(context),
               ),
             _RowIconButton(

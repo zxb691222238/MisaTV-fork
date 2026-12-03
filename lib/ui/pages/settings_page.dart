@@ -23,7 +23,7 @@ import '../../services/artwork/artwork_service.dart';
 import '../../services/artwork/tmdb_auth.dart';
 import '../../services/backup_data.dart';
 import '../../services/boss_key/boss_key_service.dart';
-import '../../services/content_filter.dart';
+import '../../services/bundled_runtime.dart';
 import '../../services/update/update_service.dart';
 import '../../services/danmaku/danmaku_endpoints.dart';
 import '../../services/danmaku/danmaku_models.dart';
@@ -41,7 +41,6 @@ import '../../services/mpv_extension.dart';
 import '../../services/player/external_players.dart';
 import '../../services/py_runtime_service.dart';
 import '../../services/relay/local_relay.dart';
-import '../../services/runtime_extension.dart';
 import '../../state/app_state.dart';
 import '../widgets/drive_cookie_dialog.dart';
 import '../widgets/drive_web_login_dialog.dart';
@@ -49,6 +48,7 @@ import '../widgets/empty_state.dart';
 import '../widgets/glass.dart';
 import '../widgets/import_sheet.dart';
 import '../widgets/name_input_dialog.dart';
+import '../widgets/repo_picker.dart';
 import '../widgets/uc_tv_login_dialog.dart';
 import '../widgets/update_dialog.dart';
 import '../widgets/xunlei_login_dialog.dart';
@@ -78,12 +78,6 @@ class SettingsPage extends StatefulWidget {
 class SettingsPageState extends State<SettingsPage> {
   final ScrollController _scroll = ScrollController();
   final GlobalKey<_SectionState> _playSectionKey = GlobalKey<_SectionState>();
-  final GlobalKey<_JvmRuntimeTileState> _jvmTileKey =
-      GlobalKey<_JvmRuntimeTileState>();
-  final GlobalKey<_ArmBridgeTileState> _guardTileKey =
-      GlobalKey<_ArmBridgeTileState>();
-  final GlobalKey<_PythonRuntimeTileState> _pythonTileKey =
-      GlobalKey<_PythonRuntimeTileState>();
 
   /// 当前父分类（分页）。原有分类都挂在下面四个父分类里。
   int _pageIndex = 0;
@@ -221,40 +215,6 @@ class SettingsPageState extends State<SettingsPage> {
     messenger.showSnackBar(
       SnackBar(content: Text(path == null ? '已取消导出' : '审计报告已保存：$path')),
     );
-  }
-
-  /// 展开「播放」并滚动到对应扩展卡片，然后开始下载。
-  Future<void> revealRuntime(RuntimeExtension kind) async {
-    if (_pageIndex != _playPage) {
-      _selectPage(_playPage);
-      await WidgetsBinding.instance.endOfFrame;
-      if (!mounted) return;
-    }
-    _playSectionKey.currentState?.expand();
-    await WidgetsBinding.instance.endOfFrame;
-    if (!mounted) return;
-    final target = switch (kind) {
-      RuntimeExtension.jvm => _jvmTileKey.currentContext,
-      RuntimeExtension.guard => _guardTileKey.currentContext,
-      RuntimeExtension.python => _pythonTileKey.currentContext,
-    };
-    if (target != null && target.mounted) {
-      await Scrollable.ensureVisible(
-        target,
-        alignment: 0.08,
-        duration: const Duration(milliseconds: 320),
-        curve: Curves.easeOutCubic,
-      );
-    }
-    if (!mounted) return;
-    switch (kind) {
-      case RuntimeExtension.jvm:
-        await _jvmTileKey.currentState?.startInstall();
-      case RuntimeExtension.guard:
-        await _guardTileKey.currentState?.startInstall();
-      case RuntimeExtension.python:
-        await _pythonTileKey.currentState?.startInstall();
-    }
   }
 
   /// 网盘登录/凭据集中弹窗：设置页只保留入口，避免主页区块被 Cookie 配置挤满。
@@ -423,7 +383,11 @@ class SettingsPageState extends State<SettingsPage> {
                                         Icons.file_open_outlined,
                                         size: 17,
                                       ),
-                                      label: const Text('本地 JSON'),
+                                      label: Text(
+                                        _androidSettingsUi
+                                            ? '本地配置目录'
+                                            : '本地 JSON',
+                                      ),
                                     ),
                                     TextButton.icon(
                                       onPressed: () =>
@@ -479,10 +443,14 @@ class SettingsPageState extends State<SettingsPage> {
                                 ],
                               ),
                               const SizedBox(height: 8),
-                              for (final profile in app.vodProfiles) ...[
+                              for (final profile
+                                  in app.standaloneVodProfiles) ...[
                                 _ProfileTile(profile: profile, app: app),
-                                if (profile != app.vodProfiles.last)
-                                  const SizedBox(height: 8),
+                                const SizedBox(height: 8),
+                              ],
+                              for (final group in app.depotGroups) ...[
+                                _DepotGroupTile(group: group, app: app),
+                                const SizedBox(height: 8),
                               ],
                             ],
                           ),
@@ -1921,13 +1889,13 @@ class SettingsPageState extends State<SettingsPage> {
                       initiallyExpanded: false,
                       trailing: Text(
                         isWindows
-                            ? 'MPV / Python / JVM / 加固壳 / 字体'
+                            ? 'MPV / 字体可选 · Python / JVM / 加固壳已内置'
                             : 'Python（内置）',
                         style: theme.textTheme.labelSmall,
                       ),
                       summary: Text(
                         isWindows
-                            ? '第三方播放器、蜘蛛运行时、加固壳与标题字体按需下载'
+                            ? 'Python / JVM / 加固壳随包内置；MPV 与标题字体仍可按需下载'
                             : 'Python 3.12 随 APK 内置，PY 蜘蛛源可直接使用',
                         style: theme.textTheme.labelSmall?.copyWith(
                           color: theme.colorScheme.onSurface.withValues(
@@ -1941,12 +1909,12 @@ class SettingsPageState extends State<SettingsPage> {
                             const _MpvExtensionTile(),
                             const Divider(height: 24),
                           ],
-                          _PythonRuntimeTile(key: _pythonTileKey),
+                          _PythonRuntimeTile(),
                           if (isWindows) ...[
                             const Divider(height: 24),
-                            _JvmRuntimeTile(key: _jvmTileKey),
+                            _JvmRuntimeTile(),
                             const Divider(height: 24),
-                            _ArmBridgeTile(key: _guardTileKey),
+                            _ArmBridgeTile(),
                             const Divider(height: 24),
                             AnimatedBuilder(
                               animation: HeroFontService.instance,
@@ -2048,54 +2016,6 @@ class SettingsPageState extends State<SettingsPage> {
                   ],
                 ],
                 if (_pageIndex == _safetyPage) ...[
-                  _Section(
-                    title: '内容过滤',
-                    icon: Icons.shield_outlined,
-                    collapsible: true,
-                    initiallyExpanded: false,
-                    trailing: Text(
-                      app.contentFilter.enabled ? '已开启' : '已关闭',
-                      style: theme.textTheme.labelSmall,
-                    ),
-                    summary: _ContentFilterSummary(app: app),
-                    child: Column(
-                      children: [
-                        SwitchListTile.adaptive(
-                          value: app.contentFilter.enabled,
-                          onChanged: (v) =>
-                              _toggleContentFilter(context, app, v),
-                          title: const Text('屏蔽 R18 / 成人内容'),
-                          subtitle: const Text(
-                            '开启时设置关闭密码，关闭过滤必须输入该密码，防止儿童误关；命中关键词的条目与分类会从首页、分类与搜索结果里隐藏',
-                          ),
-                          contentPadding: EdgeInsets.zero,
-                        ),
-                        _ActionRow(
-                          icon: Icons.rule_rounded,
-                          title: '屏蔽关键词',
-                          subtitle: app.contentFilter.keywords.isEmpty
-                              ? '未设置关键词（当前不会过滤任何内容）'
-                              : '${app.contentFilter.keywords.join(' · ')}'
-                                    '${app.contentFilter.enabled ? '' : '（过滤已关闭，暂不生效）'}',
-                          onTap: () => _editContentFilterKeywords(context),
-                        ),
-                        const Divider(height: 24),
-                        Text(
-                          '关键词不区分大小写，会匹配片名、备注、类型、地区、标签与来源名称；'
-                          '分类名（如「伦理片」）命中时会从分类栏隐藏，其内容也不会出现在搜索结果里。'
-                          '过滤只影响浏览与搜索，收藏和历史记录不会被删除；'
-                          '关闭过滤需要输入开启时设置的密码。',
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: theme.colorScheme.onSurface.withValues(
-                              alpha: 0.5,
-                            ),
-                            height: 1.5,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 16),
                   _Section(
                     title: '隐私与快捷键',
                     icon: Icons.keyboard_outlined,

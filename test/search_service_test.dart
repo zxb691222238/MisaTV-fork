@@ -104,6 +104,46 @@ void main() {
     expect(last.sourceItems['b']!.length, 1);
   });
 
+  test('全部结果保留各源原始条目，计数等于各分类之和', () async {
+    final cms = _FakeCms({
+      'a': [_siteItem('a', '同一部片')],
+      'b': [_siteItem('b', '同一部片'), _siteItem('b', '另一部片')],
+      'c': [_siteItem('c', '同一部片')],
+    });
+    final service = SearchService(_service(cms));
+    final sites = [
+      for (final key in ['a', 'b', 'c'])
+        SourceBean(
+          key: key,
+          name: key.toUpperCase(),
+          type: 0,
+          api: 'https://e.com/$key',
+        ),
+    ];
+
+    final events = await service.search('片', sites).toList();
+    final last = events.last;
+    final categoryTotal = last.perSource.fold<int>(
+      0,
+      (sum, source) => sum + source.count,
+    );
+
+    expect(last.items.length, 2, reason: '合并结果仍按片名去重');
+    expect(last.aggregatedItems.length, categoryTotal);
+    expect(last.aggregatedItems.length, 4);
+    expect(
+      last.aggregatedItems.map((item) => item.sourceKey),
+      containsAll(['a', 'b', 'c']),
+      reason: '全部结果不能把同名视频网站源折叠掉',
+    );
+    expect(
+      last.aggregatedItems
+          .where((item) => item.name == '同一部片')
+          .every((item) => item.sameFromOtherSources == 2),
+      isTrue,
+    );
+  });
+
   test('空关键词直接完成，不发起请求', () async {
     final cms = _FakeCms({});
     final service = SearchService(_service(cms));

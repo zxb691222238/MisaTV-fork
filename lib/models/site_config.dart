@@ -41,7 +41,10 @@ class SourceBean {
 
   bool get isCms => type == 0 || type == 1 || type == 4;
   bool get isJsSpider =>
-      type == 3 && (api.contains('.js') || api.contains('.js?'));
+      type == 3 &&
+      (api.startsWith('nodecat://') ||
+          api.contains('.js') ||
+          api.contains('.js?'));
   bool get isJarSpider => type == 3 && !isJsSpider && !isPySpider;
   bool get isPySpider => type == 3 && api.contains('.py');
 
@@ -72,7 +75,7 @@ class SourceBean {
   String get unsupportedReason {
     if (isCms || isJsSpider || isPySpider || isKazumi) return '';
     if (type == -1) return '推送源（PUSH）暂不支持';
-    if (isJarSpider) return 'JAR / DEX 源需要先下载 JVM 运行时（设置 → 播放 → JVM 运行时）';
+    if (isJarSpider) return 'JAR / DEX 源需要 JVM 运行时；Windows 首次调用会自动准备随包组件';
     return '未知源类型，无法使用';
   }
 
@@ -621,8 +624,12 @@ class ConfigProfile {
     this.liveCount = 0,
     this.lastRefreshAt,
     this.deletedSiteKeys = const [],
+    this.deletedLiveKeys = const [],
     this.addedSiteKeys = const [],
     this.addedLiveKeys = const [],
+    this.depotId = '',
+    this.depotName = '',
+    this.depotOrder = 0,
   });
 
   final String id;
@@ -654,6 +661,9 @@ class ConfigProfile {
   /// 用户手动删除过的源 key：订阅刷新时按它过滤，避免删掉的源又回来。
   final List<String> deletedSiteKeys;
 
+  /// 用户手动删除过的直播线路 key（`name|url`）：订阅刷新时过滤，避免复活。
+  final List<String> deletedLiveKeys;
+
   /// 用户手动导入 / 移动到该订阅的源 key：刷新时保留这些本地条目。
   final List<String> addedSiteKeys;
 
@@ -663,6 +673,20 @@ class ConfigProfile {
   /// 某个线上订阅后，若不带这层标记，下次刷新会用远端内容覆盖 rawJson，
   /// 用户加进来的线路就消失了。
   final List<String> addedLiveKeys;
+
+  /// 多仓分组标识：在线多仓用仓库地址，本地多仓用生成的 id；单仓为空。
+  final String depotId;
+
+  /// 多仓显示名（仓库名，不是子仓名）。
+  final String depotName;
+
+  /// 子仓在多仓列表里的顺序，用于 UI 分组排序。
+  final int depotOrder;
+
+  bool get isDepotChild => depotId.isNotEmpty;
+
+  /// 多仓子仓尚未拉取正文：只保存元数据，切换时才加载，避免合并全部站点。
+  bool get isLazy => isDepotChild && rawJson.trim().isEmpty;
 
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -677,8 +701,12 @@ class ConfigProfile {
     if (lastRefreshAt != null)
       'lastRefreshAt': lastRefreshAt!.toIso8601String(),
     if (deletedSiteKeys.isNotEmpty) 'deletedSiteKeys': deletedSiteKeys,
+    if (deletedLiveKeys.isNotEmpty) 'deletedLiveKeys': deletedLiveKeys,
     if (addedSiteKeys.isNotEmpty) 'addedSiteKeys': addedSiteKeys,
     if (addedLiveKeys.isNotEmpty) 'addedLiveKeys': addedLiveKeys,
+    if (depotId.isNotEmpty) 'depotId': depotId,
+    if (depotName.isNotEmpty) 'depotName': depotName,
+    if (depotOrder != 0) 'depotOrder': depotOrder,
   };
 
   factory ConfigProfile.fromJson(Map<String, dynamic> j) => ConfigProfile(
@@ -698,13 +726,37 @@ class ConfigProfile {
     deletedSiteKeys:
         (j['deletedSiteKeys'] as List?)?.map((e) => e.toString()).toList() ??
         const [],
+    deletedLiveKeys:
+        (j['deletedLiveKeys'] as List?)?.map((e) => e.toString()).toList() ??
+        const [],
     addedSiteKeys:
         (j['addedSiteKeys'] as List?)?.map((e) => e.toString()).toList() ??
         const [],
     addedLiveKeys:
         (j['addedLiveKeys'] as List?)?.map((e) => e.toString()).toList() ??
         const [],
+    depotId: (j['depotId'] ?? '').toString(),
+    depotName: (j['depotName'] ?? '').toString(),
+    depotOrder: (j['depotOrder'] as num?)?.toInt() ?? 0,
   );
+}
+
+/// 多仓分组（由档案的 depotId 聚合而来，不单独持久化）。
+class ConfigDepotGroup {
+  const ConfigDepotGroup({
+    required this.id,
+    required this.name,
+    required this.children,
+  });
+
+  final String id;
+  final String name;
+  final List<ConfigProfile> children;
+
+  /// 在线多仓的仓库地址；本地多仓为空。
+  String get url => id.startsWith('http') ? id : '';
+
+  int get loadedCount => children.where((child) => !child.isLazy).length;
 }
 
 /// 订阅里的 `ext` 可能是字符串，也可能是 JSON 对象 / 数组。

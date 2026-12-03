@@ -8,6 +8,8 @@
 -keepnames class com.kniephos.kniephos.SpiderHostPlugin
 -keep class com.kniephos.kniephos.PythonHostPlugin { *; }
 -keepnames class com.kniephos.kniephos.PythonHostPlugin
+-keep class com.kniephos.kniephos.NodeHostPlugin { *; }
+-keepnames class com.kniephos.kniephos.NodeHostPlugin
 -keep class com.kniephos.kniephos.TvBusPlugin { *; }
 -keepnames class com.kniephos.kniephos.TvBusPlugin
 # TVBus 的 Go .so 按 JNI 符号名反射查找 Java_com_tvbus_engine_TVCore_*，

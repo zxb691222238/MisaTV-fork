@@ -24,7 +24,7 @@ jobs:
   build:
     name: Build MisaTV APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -86,6 +86,11 @@ jobs:
           else
             ls -lh "${jars[@]}"
           fi
+
+      - name: Stage Android ARM64 Node.js runtime
+        # 普通 Android 的 Node 猫源运行时。归档及每个 .so 都做 SHA-256 校验；
+        # 文件放在 src/full/jniLibs，TV flavor 不会打包它们。
+        run: python3 tool/prepare_android_node_runtime.py
 
       - name: Install dependencies
         run: flutter pub get
@@ -237,6 +242,29 @@ jobs:
           fi
           echo "APK size: $(du -h "$apk" | cut -f1)"
 
+      - name: Verify bundled Android Node.js runtime
+        run: |
+          apk=build/app/outputs/flutter-apk/app-full-release.apk
+          # 比对 ELF build-id 而不是 sha256：release 构建时 AGP 会 strip
+          # jniLibs 里的调试符号，而三个库里只有 libc++_shared.so 带 .debug_*
+          # 段（实测 9290184 字节 / 6 个段），strip 后字节必然变化，逐字节
+          # 哈希必然失败。判定逻辑放在 tool/verify_android_node_build_id.py
+          # （不在 workflow 里内联 heredoc：YAML 缩进与 heredoc 正文会互相干扰）。
+          python3 tool/verify_android_node_build_id.py \
+            "$apk" android/app/src/full/jniLibs/arm64-v8a
+          for name in NODE_LICENSE DSH_ANDROID_LICENSE NOTICE.txt; do
+            unzip -l "$apk" | grep -q "assets/flutter_assets/assets/node_runtime/$name$" || {
+              echo "::error::APK 缺少 Node 授权文件 $name"
+              exit 1
+            }
+          done
+          # Node 可执行文件不能留在压缩 APK 中；必须解压到 nativeLibraryDir。
+          # 直接解析二进制 AXML，不依赖 apkanalyzer —— 它在新版 SDK 上
+          # 不会把 extractNativeLibs 打进 `manifest print` 的输出，
+          # grep 必然落空（此前这里一直误判为「未启用」）。
+          python3 tool/verify_android_extract_native_libs.py "$apk"
+          echo "Android Node.js 运行时及授权文件校验通过"
+
       # Chaquopy 没生效时 PY 蜘蛛会在运行时提示「内置运行库缺失」，
       # 这里在 CI 直接兜住（libpython 必须真的打进 arm64 APK）。
       - name: Verify bundled Python runtime
@@ -281,6 +309,7 @@ jobs:
             'Lcom/github/catvod/crawler/SpiderApi;'
             'Lcom/github/catvod/crawler/SpiderDebug;'
             'Lcom/kniephos/kniephos/SpiderHostPlugin;'
+            'Lcom/kniephos/kniephos/NodeHostPlugin;'
             'Lcom/kniephos/kniephos/TvBusPlugin;'
             'Lcom/tvbus/engine/TVCore;'
             'Lcom/tvbus/engine/Listener;'

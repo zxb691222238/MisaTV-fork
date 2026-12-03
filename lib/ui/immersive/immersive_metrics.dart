@@ -36,8 +36,9 @@ class ImmersiveMetrics {
   /// 只在安卓生效：桌面窗口再矮也保持原来的 TV 布局，避免影响 Windows。
   bool get short => _isAndroid && size.height < 560 && size.width > size.height;
 
-  /// 顶栏使用紧凑样式（图标 + 小字）：竖屏手机和横屏手机都用这一套。
-  bool get chromeCompact => compact || short;
+  /// 顶栏使用紧凑样式（图标 + 小字）：竖屏手机、横屏手机以及 1080p
+  /// 以下的窄大屏窗口都用这一套，避免品牌区与六个 Tab 挤在一起。
+  bool get chromeCompact => compact || short || size.width < 1120;
 
   /// 刘海 / 挖孔在横屏时位于左右两侧，统一折算进左右留白。
   double get _sideSafe => math.max(padding.left, padding.right);
@@ -52,24 +53,35 @@ class ImmersiveMetrics {
   /// 分类页等更宽松的留白。
   double get wideGutter => (compact ? 14.0 : (short ? 24.0 : 64.0)) + _sideSafe;
 
-  /// 外壳顶栏总高度。安卓紧凑栏只保留一行 Tab，桌面保持原来的两行留白。
+  /// 外壳顶栏总高度。TV / 桌面宽屏保留更清晰的常驻导航；
+  /// 安卓紧凑栏只保留一行 Tab。
   double get topBarHeight => compact
-      ? topPadding + (_isAndroid ? 56.0 : 44.0 + 48.0)
-      : (short ? topPadding + 62.0 : 72.0);
+      ? topPadding + (_isAndroid ? 58.0 : 44.0 + 48.0)
+      : (short ? topPadding + 64.0 : 78.0);
 
   /// 内容页顶部为顶栏预留的空间。
-  double get contentTop => compact || short ? topBarHeight + 8.0 : 92.0;
+  double get contentTop => compact || short ? topBarHeight + 8.0 : 98.0;
 
   /// Hero 文字区左右 / 底部留白。
   double get heroInset => compact ? 14.0 : (short ? 32.0 : 64.0);
-  double get heroBottom => compact ? 20.0 : (short ? 26.0 : 64.0);
+  double get heroBottom => compact ? 20.0 : (short ? 26.0 : 48.0);
 
-  /// Hero 高度：宽屏 / 横屏铺满整屏，竖屏手机约半屏（下面还能看到货架）。
-  double get heroHeight => compact && !short ? size.height * 0.48 : size.height;
+  /// Hero 不再独占整屏：宽屏首屏同时露出下面第一排推荐，
+  /// 用户按「下」即可从主推进入内容，符合电视 / 大屏影院的内容货架习惯。
+  /// 竖屏手机仍保持半屏，避免把搜索和分类入口压出首屏。
+  double get heroHeight {
+    if (compact && !short) return size.height * 0.48;
+    return (size.height * (short ? 0.76 : 0.68)).clamp(360.0, 720.0);
+  }
 
-  /// 竖版海报货架的卡片尺寸（2:3 封面 + 标题）。
-  double get shelfHeight => compact ? 240.0 : (short ? 210.0 : 300.0);
-  double get shelfCardWidth => compact ? 112.0 : (short ? 118.0 : 150.0);
+  /// 竖版海报货架：宽屏略放大，聚焦时仍有完整轮廓和呼吸空间。
+  double get shelfHeight => compact ? 240.0 : (short ? 210.0 : 320.0);
+  double get shelfCardWidth => compact ? 112.0 : (short ? 124.0 : 168.0);
+
+  /// 继续观看使用 16:9 横卡，强调剧集画面和进度，不再挤在小海报里。
+  double get landscapeCardWidth => compact ? 224.0 : (short ? 248.0 : 296.0);
+  double get landscapeShelfHeight =>
+      landscapeCardWidth * 9 / 16 + (compact ? 78.0 : 86.0);
 
   /// 网格里的竖版海报卡片：宽度上限与整格高度（含片名）。
   double get posterMaxExtent => compact ? 110.0 : (short ? 128.0 : 190.0);

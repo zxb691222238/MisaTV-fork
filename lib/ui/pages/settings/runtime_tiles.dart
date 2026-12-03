@@ -1,5 +1,9 @@
 part of '../settings_page.dart';
 
+/// 直连模式下告诉用户运行时就在安装目录里，没有 userdata 副本。
+String _runtimeLocationHint(String base) =>
+    BundledRuntime.directMode ? '$base（直连安装目录 runtime，无 userdata 副本）' : base;
+
 class _MpvExtensionTile extends StatefulWidget {
   const _MpvExtensionTile();
 
@@ -241,7 +245,7 @@ class _MpvExtensionTileState extends State<_MpvExtensionTile> {
 }
 
 class _JvmRuntimeTile extends StatefulWidget {
-  const _JvmRuntimeTile({super.key});
+  const _JvmRuntimeTile();
 
   @override
   State<_JvmRuntimeTile> createState() => _JvmRuntimeTileState();
@@ -250,24 +254,11 @@ class _JvmRuntimeTile extends StatefulWidget {
 class _JvmRuntimeTileState extends State<_JvmRuntimeTile> {
   bool _loading = true;
   bool _installed = false;
-  bool _busy = false;
-  String? _error;
 
   @override
   void initState() {
     super.initState();
-    JvmRuntime.instance.progress.addListener(_onProgress);
     _refresh();
-  }
-
-  @override
-  void dispose() {
-    JvmRuntime.instance.progress.removeListener(_onProgress);
-    super.dispose();
-  }
-
-  void _onProgress() {
-    if (mounted) setState(() {});
   }
 
   Future<void> _refresh() async {
@@ -279,194 +270,81 @@ class _JvmRuntimeTileState extends State<_JvmRuntimeTile> {
     });
   }
 
-  Future<void> startInstall() async {
-    if (_busy || _installed) return;
-    await _install();
-  }
-
-  Future<void> _install() async {
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    try {
-      await JvmRuntime.instance.ensureInstalled();
-      await _refresh();
-      if (!mounted) return;
-      await AppScope.of(context).refreshJarReady();
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('JVM 运行时安装完成，JAR 蜘蛛源已可用')));
-    } catch (e) {
-      if (mounted) setState(() => _error = '$e');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  Future<void> _remove() async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('删除 JVM 运行时？'),
-        content: const Text('只会删除本机下载的运行时文件，JAR 蜘蛛源下次使用时会重新下载。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    try {
-      await JvmRuntime.instance.remove();
-      await _refresh();
-      if (!mounted) return;
-      await AppScope.of(context).refreshJarReady();
-    } catch (e) {
-      if (mounted) setState(() => _error = '$e');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final progress = JvmRuntime.instance.progress.value;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return Row(
       children: [
-        Row(
-          children: [
-            Container(
-              width: 38,
-              height: 38,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: theme.colorScheme.primary.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(11),
-              ),
-              child: Icon(
-                Icons.coffee_rounded,
-                size: 20,
-                color: theme.colorScheme.primary,
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+        Container(
+          width: 38,
+          height: 38,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: theme.colorScheme.primary.withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(11),
+          ),
+          child: Icon(
+            Icons.coffee_rounded,
+            size: 20,
+            color: theme.colorScheme.primary,
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
                 children: [
-                  Row(
-                    children: [
-                      Text(
-                        'JVM 运行时',
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: _installed
-                              ? theme.colorScheme.primary.withValues(
-                                  alpha: 0.12,
-                                )
-                              : theme.colorScheme.surfaceContainerHighest
-                                    .withValues(alpha: 0.6),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          _loading ? '检查中' : (_installed ? '已安装' : '未安装'),
-                          style: TextStyle(
-                            fontSize: 9,
-                            fontWeight: FontWeight.w700,
-                            color: _installed
-                                ? theme.colorScheme.primary
-                                : theme.disabledColor,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 2),
                   Text(
-                    _installed
-                        ? 'JAR / DEX 蜘蛛源可运行（JRE 17 + dex2jar）'
-                        : '首次使用 .jar 蜘蛛时按需下载（约 85 MB），不占用安装包体积',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: theme.colorScheme.onSurface.withValues(
-                        alpha: 0.55,
+                    'JVM 运行时',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.primary.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      _loading ? '检查中' : (_installed ? '已就绪' : '随包就绪'),
+                      style: TextStyle(
+                        fontSize: 9,
+                        fontWeight: FontWeight.w700,
+                        color: theme.colorScheme.primary,
                       ),
-                      height: 1.4,
                     ),
                   ),
                 ],
               ),
-            ),
-            const SizedBox(width: 10),
-            if (_busy)
-              const SizedBox(
-                width: 22,
-                height: 22,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            else if (_installed)
-              TextButton(onPressed: _remove, child: const Text('删除'))
-            else
-              FilledButton.tonal(onPressed: _install, child: const Text('下载')),
-          ],
+              const SizedBox(height: 2),
+              Text(
+                _runtimeLocationHint(
+                  _installed
+                      ? 'JAR / DEX 蜘蛛源可运行（JRE 17 + dex2jar）'
+                      : '随包内置，首次使用自动准备，无需下载',
+                ),
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: theme.colorScheme.onSurface.withValues(alpha: 0.55),
+                  height: 1.4,
+                ),
+              ),
+            ],
+          ),
         ),
-        if (_busy && progress != null) ...[
-          const SizedBox(height: 10),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(4),
-            child: LinearProgressIndicator(
-              value: progress.value,
-              minHeight: 5,
-              backgroundColor: theme.colorScheme.surfaceContainerHighest
-                  .withValues(alpha: 0.5),
-            ),
-          ),
-          const SizedBox(height: 5),
-          Text(
-            '${progress.message}${progress.value == null ? '' : ' · ${(progress.value! * 100).toStringAsFixed(0)}%'}',
-            style: theme.textTheme.labelSmall?.copyWith(
-              color: theme.colorScheme.onSurface.withValues(alpha: 0.70),
-            ),
-          ),
-        ],
-        if (_error != null) ...[
-          const SizedBox(height: 8),
-          Text(
-            _error!,
-            style: theme.textTheme.labelSmall?.copyWith(
-              color: theme.colorScheme.error,
-            ),
-          ),
-        ],
       ],
     );
   }
 }
 
 class _ArmBridgeTile extends StatefulWidget {
-  const _ArmBridgeTile({super.key});
+  const _ArmBridgeTile();
 
   @override
   State<_ArmBridgeTile> createState() => _ArmBridgeTileState();
@@ -475,24 +353,11 @@ class _ArmBridgeTile extends StatefulWidget {
 class _ArmBridgeTileState extends State<_ArmBridgeTile> {
   bool _loading = true;
   bool _installed = false;
-  bool _busy = false;
-  String? _error;
 
   @override
   void initState() {
     super.initState();
-    ArmBridgeRuntime.instance.progress.addListener(_onProgress);
     _refresh();
-  }
-
-  @override
-  void dispose() {
-    ArmBridgeRuntime.instance.progress.removeListener(_onProgress);
-    super.dispose();
-  }
-
-  void _onProgress() {
-    if (mounted) setState(() {});
   }
 
   Future<void> _refresh() async {
@@ -504,192 +369,81 @@ class _ArmBridgeTileState extends State<_ArmBridgeTile> {
     });
   }
 
-  Future<void> startInstall() async {
-    if (_busy || _installed) return;
-    await _install();
-  }
-
-  Future<void> _install() async {
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    try {
-      await ArmBridgeRuntime.instance.ensureInstalled();
-      await _refresh();
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('加固壳支持已就绪，加固壳源首次调用会自动解包')));
-    } catch (e) {
-      if (mounted) setState(() => _error = '$e');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  Future<void> _remove() async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('删除加固壳支持？'),
-        content: const Text(
-          '只会删除 unidbg ARM 运行时；已解包的 payload 缓存会保留，缓存过的源仍可正常使用。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    try {
-      await ArmBridgeRuntime.instance.remove();
-      await _refresh();
-    } catch (e) {
-      if (mounted) setState(() => _error = '$e');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final progress = ArmBridgeRuntime.instance.progress.value;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return Row(
       children: [
-        Row(
-          children: [
-            Container(
-              width: 38,
-              height: 38,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: theme.colorScheme.primary.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(11),
-              ),
-              child: Icon(
-                Icons.shield_moon_rounded,
-                size: 20,
-                color: theme.colorScheme.primary,
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+        Container(
+          width: 38,
+          height: 38,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: theme.colorScheme.primary.withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(11),
+          ),
+          child: Icon(
+            Icons.shield_moon_rounded,
+            size: 20,
+            color: theme.colorScheme.primary,
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
                 children: [
-                  Row(
-                    children: [
-                      Text(
-                        '加固壳支持',
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: _installed
-                              ? theme.colorScheme.primary.withValues(
-                                  alpha: 0.12,
-                                )
-                              : theme.colorScheme.surfaceContainerHighest
-                                    .withValues(alpha: 0.6),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          _loading ? '检查中' : (_installed ? '已安装' : '未安装'),
-                          style: TextStyle(
-                            fontSize: 9,
-                            fontWeight: FontWeight.w700,
-                            color: _installed
-                                ? theme.colorScheme.primary
-                                : theme.disabledColor,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 2),
                   Text(
-                    _installed
-                        ? '加固壳（Guard / DexNative）源可解包（unidbg 0.9.9 · dynarmic）'
-                        : '加固壳源首次调用时解包一次（约 39 MB），之后走纯 Java 快路径',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: theme.colorScheme.onSurface.withValues(
-                        alpha: 0.55,
+                    '加固壳支持',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.primary.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      _loading ? '检查中' : (_installed ? '已就绪' : '随包就绪'),
+                      style: TextStyle(
+                        fontSize: 9,
+                        fontWeight: FontWeight.w700,
+                        color: theme.colorScheme.primary,
                       ),
-                      height: 1.4,
                     ),
                   ),
                 ],
               ),
-            ),
-            const SizedBox(width: 10),
-            if (_busy)
-              const SizedBox(
-                width: 22,
-                height: 22,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            else if (_installed)
-              TextButton(onPressed: _remove, child: const Text('删除'))
-            else
-              FilledButton.tonal(onPressed: _install, child: const Text('下载')),
-          ],
+              const SizedBox(height: 2),
+              Text(
+                _runtimeLocationHint(
+                  _installed
+                      ? '加固壳（Guard / DexNative）源可解包（unidbg 0.9.9 · dynarmic）'
+                      : '随包内置，首次解包时自动准备，无需下载',
+                ),
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: theme.colorScheme.onSurface.withValues(alpha: 0.55),
+                  height: 1.4,
+                ),
+              ),
+            ],
+          ),
         ),
-        if (_busy && progress != null) ...[
-          const SizedBox(height: 10),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(4),
-            child: LinearProgressIndicator(
-              value: progress.value,
-              minHeight: 5,
-              backgroundColor: theme.colorScheme.surfaceContainerHighest
-                  .withValues(alpha: 0.5),
-            ),
-          ),
-          const SizedBox(height: 5),
-          Text(
-            '${progress.message}${progress.value == null ? '' : ' · ${(progress.value! * 100).toStringAsFixed(0)}%'}',
-            style: theme.textTheme.labelSmall?.copyWith(
-              color: theme.colorScheme.onSurface.withValues(alpha: 0.70),
-            ),
-          ),
-        ],
-        if (_error != null) ...[
-          const SizedBox(height: 8),
-          Text(
-            _error!,
-            style: theme.textTheme.labelSmall?.copyWith(
-              color: theme.colorScheme.error,
-            ),
-          ),
-        ],
       ],
     );
   }
 }
 
 class _PythonRuntimeTile extends StatefulWidget {
-  const _PythonRuntimeTile({super.key});
+  const _PythonRuntimeTile();
 
   @override
   State<_PythonRuntimeTile> createState() => _PythonRuntimeTileState();
@@ -698,24 +452,13 @@ class _PythonRuntimeTile extends StatefulWidget {
 class _PythonRuntimeTileState extends State<_PythonRuntimeTile> {
   bool _loading = true;
   bool _installed = false;
-  bool _busy = false;
-  String? _error;
+
+  bool get _builtIn => defaultTargetPlatform == TargetPlatform.android;
 
   @override
   void initState() {
     super.initState();
-    PyRuntime.instance.progress.addListener(_onProgress);
     _refresh();
-  }
-
-  @override
-  void dispose() {
-    PyRuntime.instance.progress.removeListener(_onProgress);
-    super.dispose();
-  }
-
-  void _onProgress() {
-    if (mounted) setState(() {});
   }
 
   Future<void> _refresh() async {
@@ -727,194 +470,80 @@ class _PythonRuntimeTileState extends State<_PythonRuntimeTile> {
     });
   }
 
-  Future<void> startInstall() async {
-    if (_builtIn || _busy || _installed) return;
-    await _install();
-  }
-
-  Future<void> _install() async {
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    try {
-      await PyRuntime.instance.ensureInstalled();
-      await _refresh();
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Python 运行时安装完成，PY 蜘蛛源已可用')));
-    } catch (e) {
-      if (mounted) setState(() => _error = '$e');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  Future<void> _remove() async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('删除 Python 运行时？'),
-        content: const Text('只会删除本机下载的运行时文件，PY 蜘蛛源下次使用时会重新下载。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    try {
-      await PyRuntime.instance.remove();
-      await _refresh();
-    } catch (e) {
-      if (mounted) setState(() => _error = '$e');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  /// Android 的 CPython 随 APK 内置，没有下载 / 删除动作。
-  bool get _builtIn => defaultTargetPlatform == TargetPlatform.android;
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final progress = PyRuntime.instance.progress.value;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return Row(
       children: [
-        Row(
-          children: [
-            Container(
-              width: 38,
-              height: 38,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: theme.colorScheme.primary.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(11),
-              ),
-              child: Icon(
-                Icons.terminal_rounded,
-                size: 20,
-                color: theme.colorScheme.primary,
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+        Container(
+          width: 38,
+          height: 38,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: theme.colorScheme.primary.withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(11),
+          ),
+          child: Icon(
+            Icons.terminal_rounded,
+            size: 20,
+            color: theme.colorScheme.primary,
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
                 children: [
-                  Row(
-                    children: [
-                      Text(
-                        'Python 运行时',
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: _installed
-                              ? theme.colorScheme.primary.withValues(
-                                  alpha: 0.12,
-                                )
-                              : theme.colorScheme.surfaceContainerHighest
-                                    .withValues(alpha: 0.6),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          _loading
-                              ? '检查中'
-                              : _builtIn
-                              ? '已内置'
-                              : (_installed ? '已安装' : '未安装'),
-                          style: TextStyle(
-                            fontSize: 9,
-                            fontWeight: FontWeight.w700,
-                            color: _installed || _builtIn
-                                ? theme.colorScheme.primary
-                                : theme.disabledColor,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 2),
                   Text(
-                    _builtIn
-                        ? '随 APK 内置（Python 3.12 + requests/lxml），PY 蜘蛛源可直接运行'
-                        : _installed
-                        ? 'PY 蜘蛛源可运行（Python 3.11 + requests/lxml）'
-                        : '首次使用 .py 蜘蛛时按需下载（约 20 MB），不占用安装包体积',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: theme.colorScheme.onSurface.withValues(
-                        alpha: 0.55,
+                    'Python 运行时',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.primary.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      _loading
+                          ? '检查中'
+                          : _builtIn
+                          ? '已内置'
+                          : (_installed ? '已就绪' : '随包就绪'),
+                      style: TextStyle(
+                        fontSize: 9,
+                        fontWeight: FontWeight.w700,
+                        color: theme.colorScheme.primary,
                       ),
-                      height: 1.4,
                     ),
                   ),
                 ],
               ),
-            ),
-            const SizedBox(width: 10),
-            if (_busy)
-              const SizedBox(
-                width: 22,
-                height: 22,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            else if (_builtIn)
-              const SizedBox.shrink()
-            else if (_installed)
-              TextButton(onPressed: _remove, child: const Text('删除'))
-            else
-              FilledButton.tonal(onPressed: _install, child: const Text('下载')),
-          ],
+              const SizedBox(height: 2),
+              Text(
+                _runtimeLocationHint(
+                  _builtIn
+                      ? '随 APK 内置（Python 3.12 + requests/lxml），PY 蜘蛛源可直接运行'
+                      : _installed
+                      ? 'PY 蜘蛛源可运行（Python 3.11 + requests/lxml）'
+                      : '随包内置，首次使用自动准备，无需下载',
+                ),
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: theme.colorScheme.onSurface.withValues(alpha: 0.55),
+                  height: 1.4,
+                ),
+              ),
+            ],
+          ),
         ),
-        if (_busy && progress != null) ...[
-          const SizedBox(height: 10),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(4),
-            child: LinearProgressIndicator(
-              value: progress.value,
-              minHeight: 5,
-              backgroundColor: theme.colorScheme.surfaceContainerHighest
-                  .withValues(alpha: 0.5),
-            ),
-          ),
-          const SizedBox(height: 5),
-          Text(
-            '${progress.message}${progress.value == null ? '' : ' · ${(progress.value! * 100).toStringAsFixed(0)}%'}',
-            style: theme.textTheme.labelSmall?.copyWith(
-              color: theme.colorScheme.onSurface.withValues(alpha: 0.70),
-            ),
-          ),
-        ],
-        if (_error != null) ...[
-          const SizedBox(height: 8),
-          Text(
-            _error!,
-            style: theme.textTheme.labelSmall?.copyWith(
-              color: theme.colorScheme.error,
-            ),
-          ),
-        ],
       ],
     );
   }
@@ -927,11 +556,11 @@ class _PythonRuntimeTileState extends State<_PythonRuntimeTile> {
 Future<void> _importLocalJsonFile(BuildContext context) async {
   final app = AppScope.of(context);
   try {
-    final path = await FileDialogService.pickFile(
-      types: [FileDialogService.jsonType],
-    );
-    if (path == null) return;
-    final payload = await LocalImportService.fromJsonFile(path);
+    final selection = await FileDialogService.pickJsonConfig();
+    if (selection == null) return;
+    final payload = selection.directory
+        ? await LocalImportService.fromPackage(selection.path)
+        : await LocalImportService.fromJsonFile(selection.path);
     final outcome = await app.importFromLocalText(
       payload.text,
       name: payload.name,

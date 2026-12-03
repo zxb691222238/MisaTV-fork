@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../../core/utils/file_url.dart';
 import '../../models/site_config.dart';
 import '../../models/vod.dart';
 import '../drive/drive_ext.dart';
@@ -17,6 +18,40 @@ import 'jar_spider.dart';
 import 'spider_env.dart';
 import '../../core/logging/app_log.dart';
 import '../../core/net/app_http.dart';
+
+/// 校验并暂存安卓本地 JAR。
+///
+/// 独立于服务实例暴露，既供 `_acquireJar` 使用，也便于在不连接安卓宿主的情况下
+/// 回归测试 `file://` 分支。临时文件完整写完并校验后才替换缓存，避免并发加载到
+/// 半份 JAR。
+Future<File> stageLocalJarForAndroid(String url, File destination) async {
+  if (!url.startsWith('file://')) {
+    throw ArgumentError.value(url, 'url', '安卓本地 JAR 暂存只接受 file:// 地址');
+  }
+  final source = File(filePathOf(url));
+  if (!source.existsSync()) {
+    throw SourceException('本地 JAR 不存在：${source.path}');
+  }
+  if (source.lengthSync() < 1024) {
+    throw SourceException('本地 JAR 文件过小或已损坏：${source.path}');
+  }
+
+  final bytes = await source.readAsBytes();
+  if (!isSpiderJarBytes(bytes)) {
+    throw SourceException('本地 JAR 不是有效的蜘蛛 ZIP/JAR 包：${source.path}');
+  }
+
+  destination.parent.createSync(recursive: true);
+  final temporary = File('${destination.path}.part');
+  try {
+    await temporary.writeAsBytes(bytes, flush: true);
+    if (destination.existsSync()) destination.deleteSync();
+    temporary.renameSync(destination.path);
+    return destination;
+  } finally {
+    if (temporary.existsSync()) temporary.deleteSync();
+  }
+}
 
 /// 安卓版「jar / DEX 蜘蛛」服务：用 ART 的 `DexClassLoader` 直接加载蜘蛛 DEX，
 /// 通过 MethodChannel(`com.kniephos.kniephos/spider`) 调用 CatVod 蜘蛛接口。
@@ -85,6 +120,23 @@ class JarSpiderAndroidService extends JarSpiderService {
     final dir = await _cacheDir();
     final file = File(p.join(dir.path, '$key.jar'));
     if (file.existsSync() && file.lengthSync() > 1024) return file;
+
+    // file:// 不是网络地址，不能交给 HttpClient。安卓本地包先校验并复制到
+    // 应用缓存，再交给 DexClassLoader；这样源目录被移动/删除也不会影响已导入的源。
+    if (url.startsWith('file://')) {
+      final pending = _downloading[key];
+      if (pending != null) {
+        await pending;
+        return file;
+      }
+      final task = stageLocalJarForAndroid(url, file);
+      _downloading[key] = task;
+      try {
+        return await task;
+      } finally {
+        _downloading.remove(key);
+      }
+    }
 
     final pending = _downloading[key];
     if (pending != null) {

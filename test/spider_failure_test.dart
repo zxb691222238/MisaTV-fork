@@ -35,7 +35,7 @@ void main() {
       expect(f.hint, contains('重新安装'));
     });
 
-    test('运行时未装时提示是「去安装」', () {
+    test('运行时未装时提示重新安装应用', () {
       final f = classifySpiderFailure(
         Exception('缺少 JVM 运行时'),
         runtimeInstalled: false,
@@ -65,6 +65,25 @@ void main() {
       final f = classifySpiderFailure(Exception('HTTP 404'));
       expect(f.hint, contains('换'));
       expect(f.actionable, isTrue);
+    });
+
+    test('签名服务 403 单独归因，不误报成网络不通或脚本失效', () {
+      final f = classifySpiderFailure(
+        Exception('java.lang.Exception: 签名服务 HTTP 403'),
+      );
+      expect(f.kind, SpiderFailureKind.accessDenied);
+      expect(f.title, '源签名服务拒绝请求');
+      expect(f.hint, contains('签名或访问校验'));
+      expect(f.hint, contains('代理出口'));
+      expect(f.actionable, isTrue);
+    });
+
+    test('Node 响应里的 statusCode 403 也归为远端拒绝', () {
+      final f = classifySpiderFailure(
+        Exception('猫源 Node 服务调用失败（HTTP 403）：Forbidden'),
+      );
+      expect(f.kind, SpiderFailureKind.accessDenied);
+      expect(f.title, contains('HTTP 403'));
     });
   });
 
