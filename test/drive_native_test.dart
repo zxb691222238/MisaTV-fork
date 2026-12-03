@@ -89,9 +89,10 @@ void main() {
       const text = '第6集__$fid+$sid+0123456789abcdef0123456789abcdef';
       expect(extractUcShare(text, flag: 'UC网盘')?.pwdId, sid);
       expect(extractUcShare(text, flag: 'UC')?.fileId, fid);
-      // 「夸克无限」线路实际会下发 UC 复合串（真机日志），必须照 UC 解析。
-      expect(extractUcShare(text, flag: '夸克无限#2')?.pwdId, sid);
-      expect(looksLikeUcShare(text, flag: '夸克无限#2'), isTrue);
+      expect(extractUcShare(text)?.pwdId, sid);
+      // 明确指向夸克时让位给夸克通道，避免把潇洒的夸克复合串误打给 UC。
+      expect(extractUcShare(text, flag: '夸克无限#2'), isNull);
+      expect(looksLikeUcShare(text, flag: '夸克无限#2'), isFalse);
       expect(looksLikeUcCompound(text), isTrue);
     });
   });

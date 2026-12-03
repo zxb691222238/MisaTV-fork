@@ -26,6 +26,7 @@ import '../../services/live/tvbus.dart';
 import '../../services/live_service.dart';
 import '../../services/boss_key/boss_key_service.dart';
 import '../../services/relay/local_relay.dart';
+import '../widgets/app_title_bar.dart';
 import '../widgets/hover_marquee_text.dart';
 import '../widgets/player_overlay_settings.dart';
 import '../widgets/volume_hud.dart';
@@ -1318,6 +1319,11 @@ class _LivePlayerPageState extends State<LivePlayerPage>
                                               color: Colors.white,
                                             ),
                                           ),
+                                        ),
+                                      if (!_mini && !_fullscreen)
+                                        const WindowChromeButtons(
+                                          color: Colors.white,
+                                          showClose: false,
                                         ),
                                       if (hasCustomWindowChrome)
                                         IconButton(

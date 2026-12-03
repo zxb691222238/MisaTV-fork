@@ -505,14 +505,4 @@ extension _PlayerPlaybackExt on _PlayerPageState {
       _seekTo(Duration(seconds: intro));
     }
   }
-
-  String _skipSummary() {
-    if (_skipIntro <= 0 && _skipOutro <= 0) return '未设置';
-    final parts = <String>[
-      if (_skipIntro > 0) '片头 $_skipIntro 秒',
-      if (_skipOutro > 0) '片尾 $_skipOutro 秒',
-    ];
-    final base = parts.join(' / ');
-    return _skipInheritedFrom.isEmpty ? base : '$base（本资源共用）';
-  }
 }

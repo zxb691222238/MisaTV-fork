@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../app.dart';
 import '../../models/site_config.dart';
 import '../../models/vod.dart';
+import '../widgets/app_title_bar.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/poster_card.dart';
 import 'detail_page.dart';
@@ -170,6 +171,7 @@ class _FolderBrowsePageState extends State<FolderBrowsePage> {
               onPressed: _loading ? null : () => _load(_page),
               icon: const Icon(Icons.refresh_rounded),
             ),
+            const WindowChromeButtons(),
           ],
         ),
         body: _buildBody(theme),

@@ -15,6 +15,15 @@ class JarSpiderService {
 
   Future<void> resetDriveState() async {}
 
+  Future<void> stopPlayback() async {}
+
+  Future<void> evictPlayServeHost() async {}
+
+  Future<PlayResult?> resolveNativeQuarkFallback(String flag, String id) async =>
+      null;
+
+  static bool isLocalChunkPlayUrl(String url) => false;
+
   String globalJar = '';
 
   Future<CmsResult> home(SourceBean site) async => const CmsResult();

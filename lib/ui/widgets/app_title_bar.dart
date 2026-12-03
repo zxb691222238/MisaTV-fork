@@ -72,7 +72,7 @@ class AppTitleBar extends StatelessWidget {
                   icon: maximized
                       ? Icons.filter_none_rounded
                       : Icons.crop_square_rounded,
-                  tooltip: maximized ? '还原' : '最大化',
+                  tooltip: maximized ? '窗口模式（还原）' : '最大化',
                   onTap: toggleMaximizeAppWindow,
                 );
               },
@@ -86,6 +86,51 @@ class AppTitleBar extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// 隐藏自绘标题栏的二级页面右上角复用：最小化、窗口模式（最大化/还原）、退出软件。
+class WindowChromeButtons extends StatelessWidget {
+  const WindowChromeButtons({super.key, this.color, this.showClose = true});
+
+  final Color? color;
+  final bool showClose;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!hasCustomWindowChrome) return const SizedBox.shrink();
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton(
+          tooltip: '最小化',
+          onPressed: () => unawaited(minimizeAppWindow()),
+          icon: Icon(Icons.remove_rounded, color: color),
+        ),
+        ValueListenableBuilder<bool>(
+          valueListenable: windowMaximized,
+          builder: (context, maximized, _) {
+            return IconButton(
+              tooltip: maximized ? '窗口模式（还原）' : '最大化',
+              onPressed: () => unawaited(toggleMaximizeAppWindow()),
+              icon: Icon(
+                maximized
+                    ? Icons.filter_none_rounded
+                    : Icons.crop_square_rounded,
+                size: 18,
+                color: color,
+              ),
+            );
+          },
+        ),
+        if (showClose)
+          IconButton(
+            tooltip: '退出软件',
+            onPressed: () => unawaited(closeAppWindow()),
+            icon: Icon(Icons.power_settings_new_rounded, color: color),
+          ),
+      ],
     );
   }
 }
