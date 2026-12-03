@@ -387,6 +387,11 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         pendingDirectoryImport = null
         importExecutor.shutdownNow()
+        try {
+            loudnessEnhancer?.enabled = false
+            loudnessEnhancer?.release()
+            loudnessEnhancer = null
+        } catch (_: Throwable) {}
         super.onDestroy()
     }
 
@@ -505,15 +510,5 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
-    }
-
-    override fun onDestroy() {
-        try {
-            loudnessEnhancer?.enabled = false
-            loudnessEnhancer?.release()
-            loudnessEnhancer = null
-        } catch (_: Throwable) {
-        }
-        super.onDestroy()
     }
 }
