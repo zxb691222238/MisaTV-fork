@@ -4,7 +4,7 @@ on:
   # main 也纳入：此前只监听 mod，导致合并到 main 的改动完全没有 CI 兜底
   # （曾有 20 个编译错误的提交差点直接进 main）。
   push:
-    branches: [mod, main, personal-v1.4.0]
+    branches: [mod, main, personal-v1.4.0, personal-v1.5.0]
   pull_request:
     branches: [mod, main]
   # 发 Release 时出正式包并挂到 release 资产上。
