@@ -8,7 +8,6 @@ import 'state/app_state.dart';
 import 'ui/shell/app_shell.dart';
 import 'ui/widgets/app_backdrop.dart';
 import 'ui/widgets/app_title_bar.dart';
-import 'ui/widgets/update_gate.dart';
 
 class AppScope extends InheritedNotifier<AppState> {
   const AppScope({super.key, required AppState state, required super.child})
@@ -176,8 +175,7 @@ class KniephosApp extends StatelessWidget {
               }
               return windowFrame(frame);
             },
-            // 启动后检查 GitHub release，有新版本就弹窗（见 UpdateGate）。
-            home: UpdateGate(child: rootBuilder?.call() ?? const AppShell()),
+            home: rootBuilder?.call() ?? const AppShell(),
           );
         },
       ),
