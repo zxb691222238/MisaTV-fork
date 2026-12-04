@@ -8,7 +8,6 @@ import 'state/app_state.dart';
 import 'ui/shell/app_shell.dart';
 import 'ui/widgets/app_backdrop.dart';
 import 'ui/widgets/app_title_bar.dart';
-import 'ui/widgets/update_gate.dart';
 
 class AppScope extends InheritedNotifier<AppState> {
   const AppScope({super.key, required AppState state, required super.child})
@@ -111,8 +110,16 @@ class KniephosApp extends StatelessWidget {
           return MaterialApp(
             title: 'MisaTV',
             debugShowCheckedModeBanner: false,
-            theme: AppTheme.build(seed, Brightness.light),
-            darkTheme: AppTheme.build(seed, Brightness.dark),
+            theme: AppTheme.build(
+              seed, 
+              Brightness.light,
+              textColorPreset: state.textColorPreset,
+            ),
+            darkTheme: AppTheme.build(
+              seed, 
+              Brightness.dark,
+              textColorPreset: state.textColorPreset,
+            ),
             themeMode: state.themeMode,
             locale: const Locale('zh', 'CN'),
             supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],
@@ -158,10 +165,17 @@ class KniephosApp extends StatelessWidget {
                   child: frame,
                 );
               }
+              if ((state.fontScale - 1.0).abs() > 0.001) {
+                frame = MediaQuery(
+                  data: MediaQuery.of(context).copyWith(
+                    textScaler: TextScaler.linear(state.fontScale),
+                  ),
+                  child: frame,
+                );
+              }
               return windowFrame(frame);
             },
-            // 启动后检查 GitHub release，有新版本就弹窗（见 UpdateGate）。
-            home: UpdateGate(child: rootBuilder?.call() ?? const AppShell()),
+            home: rootBuilder?.call() ?? const AppShell(),
           );
         },
       ),

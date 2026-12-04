@@ -89,10 +89,10 @@ const _nestedShortKeyMap = <String, Map<String, String>>{
   //   单看数字长度分不出来（10/13/15 位都出现过），所以这里保留下面的映射作为
   //   **第一次猜测**，由 `_trySharedDirectLink` 的换序重试兜底，两种壳都能命中。
   'baidu': <String, String>{
-    'a': 'uk',
+    'a': 'fs_id',
     'b': 'name',
-    'c': 'shareId',
-    'd': 'fs_id',
+    'c': 'uk',
+    'd': 'shareId',
     'e': 'seKey',
     'g': 'cookie',
   },

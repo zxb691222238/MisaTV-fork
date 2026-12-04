@@ -367,7 +367,9 @@ class AppState extends ChangeNotifier {
   String? activeLiveKey;
   ThemeMode themeMode = ThemeMode.system;
   int accentIndex = 0;
-
+  double fontScale = 1.0;
+  int textColorPreset = 0;
+  
   /// 底部导航栏尺寸：0 紧凑 / 1 标准 / 2 较大 / 3 超大。
   int navBarSize = 1;
 
@@ -1129,6 +1131,8 @@ class AppState extends ChangeNotifier {
       _ => ThemeMode.system,
     };
     accentIndex = store.accentIndex.clamp(0, accentPalette.length - 1);
+   fontScale = store.fontScale.clamp(0.85, 1.40).toDouble();
+   textColorPreset = store.textColorPreset.clamp(0, 4);
     navBarSize = store.navBarSize.clamp(0, 3);
     navBarAutoHide = store.navBarAutoHide;
     homeColumns = store.homeColumns <= 0 ? 0 : store.homeColumns.clamp(4, 8);
@@ -1187,13 +1191,8 @@ class AppState extends ChangeNotifier {
     unawaited(store.dropLegacySourceSpeed());
     _syncDriveTokens();
     if (!playerWindow) {
-      // 启动时探测已保存的网盘登录态（吸收新 __puus / 识别访客 Cookie），不阻塞首屏。
-      // 115 与哔哩只做「有凭据才探」：没有凭据时 _refreshDriveSession 会直接返回。
-      unawaited(_refreshDriveSession('quark'));
-      unawaited(_refreshDriveSession('uc'));
-      unawaited(_refreshDriveSession('baidu'));
-      unawaited(_refreshDriveSession('115'));
-      unawaited(_refreshDriveSession('bili'));
+      // 启动时批量探测已保存的网盘登录态，汇总写盘并仅在核心鉴权键变化时才重置蜘蛛进程池。
+      unawaited(_refreshStartupDriveSessions());
     }
     final active = activeProfile;
     // 老版本把纯直播订阅当成点播档案：启动时把点播切回第一个真正含站点的档案。
@@ -1277,8 +1276,9 @@ class AppState extends ChangeNotifier {
   }
 
   void _loadActiveConfig() {
-    // 换档案 / 恢复备份后，旧订阅的同关键词结果不能继续命中。
+    // 换档案 / 恢复备份后，旧订阅的同关键词结果不能继续命中，同时终止未就绪的取流进程。
     searchService.clearCache();
+    unawaited(sourceService.jar.stopPlayback());
     final profile = activeProfile;
     if (profile == null) {
       _setConfig(null);
@@ -3860,7 +3860,21 @@ class AppState extends ChangeNotifier {
     await store.setAccentIndex(accentIndex);
     notifyListeners();
   }
-
+  Future<void> setFontScale(double value) async {
+    final next = value.clamp(0.85, 1.40).toDouble();
+    if ((next - fontScale).abs() < 0.001) return;
+    fontScale = next;
+    await store.setFontScale(next);
+    notifyListeners();
+  }
+  Future<void> setTextColorPreset(int value) async {
+    final next = value.clamp(0, 4);
+    if (next == textColorPreset) return;
+    textColorPreset = next;
+    await store.setTextColorPreset(next);
+    notifyListeners();
+  }
+  
   /// 调整底部导航栏尺寸（0 紧凑 / 1 标准 / 2 较大 / 3 超大）。
   Future<void> setNavBarSize(int value) async {
     final next = value.clamp(0, 3);
@@ -4572,6 +4586,145 @@ class AppState extends ChangeNotifier {
     'bili',
   };
 
+  static String _driveLabel(String provider) => switch (provider) {
+    'quark' => '夸克',
+    'uc' => 'UC',
+    '115' => '115',
+    'bili' => '哔哩哔哩',
+    _ => '百度',
+  };
+
+  static const Map<String, Set<String>> _authCookieKeys = {
+    'quark': {'__puus', '__pus', 'b-user-id', 'ctoken'},
+    'uc': {'__puus', '__pus', 'kps', 'sign', 'vcode'},
+    'baidu': {'bduss', 'stoken', 'ptoken'},
+    '115': {'uid', 'cid', 'seid', 'kid'},
+    'bili': {'sessdata', 'bili_jct', 'dedeuserid'},
+  };
+
+  static Map<String, String> _parseCookieMap(String cookie) {
+    final out = <String, String>{};
+    for (final seg in cookie.split(';')) {
+      final trimmed = seg.trim();
+      final eq = trimmed.indexOf('=');
+      if (eq <= 0) continue;
+      final key = trimmed.substring(0, eq).trim().toLowerCase();
+      final val = trimmed.substring(eq + 1).trim();
+      if (key.isNotEmpty) out[key] = val;
+    }
+    return out;
+  }
+
+  /// 仅当核心鉴权 Cookie 发生变化时才需要释放常驻蜘蛛进程池，避免追踪 Cookie 触发频繁重启。
+  static bool _hasAuthCookieChanged(
+    String provider,
+    String oldCookie,
+    String newCookie,
+  ) {
+    final keys = _authCookieKeys[provider];
+    if (keys == null) return oldCookie.trim() != newCookie.trim();
+    final a = _parseCookieMap(oldCookie);
+    final b = _parseCookieMap(newCookie);
+    for (final k in keys) {
+      if ((a[k] ?? '') != (b[k] ?? '')) return true;
+    }
+    return false;
+  }
+
+  Future<void> _refreshStartupDriveSessions() async {
+    const providers = ['quark', 'uc', 'baidu', '115', 'bili'];
+    final targets = <String>[];
+    for (final p in providers) {
+      final acc = driveAccounts[p];
+      if (acc == null || acc.cookie.trim().isEmpty) continue;
+      if (acc.extra['guest'] == 'true') continue;
+      targets.add(p);
+    }
+    if (targets.isEmpty) return;
+
+    final results = await Future.wait(
+      targets.map((p) async {
+        final cookie = driveAccounts[p]?.cookie.trim() ?? '';
+        final res = switch (p) {
+          'quark' => await refreshQuarkSession(cookie),
+          'uc' => await refreshUcSession(cookie),
+          '115' => await refreshPan115Session(cookie),
+          'bili' => await refreshBiliSession(cookie),
+          _ => await refreshBaiduSession(cookie),
+        };
+        return MapEntry(p, res);
+      }),
+    );
+
+    final nextAccounts = Map<String, DriveAccount>.from(driveAccounts);
+    var anySaved = false;
+    var needsJarReset = false;
+    final updatedLabels = <String>[];
+
+    for (final entry in results) {
+      final provider = entry.key;
+      final result = entry.value;
+      final account = nextAccounts[provider];
+      if (account == null) continue;
+      final label = _driveLabel(provider);
+      final wasGuest = account.extra['guest'] == 'true';
+
+      if (result.valid == false) {
+        AppLog.w('drive', '$label会话判定为访客态（这条凭据不会再注入蜘蛛）');
+        if (!wasGuest) {
+          nextAccounts[provider] = account.copyWith(
+            extra: {...account.extra, 'guest': 'true'},
+          );
+          LocalRelay.instance.clearPlaySession(provider);
+          anySaved = true;
+          needsJarReset = true;
+        }
+        continue;
+      }
+      if (result.valid != true) continue;
+
+      final authChanged =
+          result.changed &&
+          _hasAuthCookieChanged(provider, account.cookie, result.cookie);
+      final extra = {...account.extra}..remove('guest');
+      final uidChanged =
+          provider == 'baidu' &&
+          result.userId.isNotEmpty &&
+          account.extra['baiduUid'] != result.userId;
+      if (provider == 'baidu' && result.userId.isNotEmpty) {
+        extra['baiduUid'] = result.userId;
+      }
+
+      if (result.changed || wasGuest || uidChanged) {
+        nextAccounts[provider] = account.copyWith(
+          cookie: result.changed ? result.cookie : account.cookie,
+          extra: extra,
+          updatedAt: result.changed
+              ? DateTime.now().millisecondsSinceEpoch
+              : null,
+        );
+        anySaved = true;
+        if (authChanged || wasGuest || uidChanged) {
+          LocalRelay.instance.clearPlaySession(provider);
+          needsJarReset = true;
+          updatedLabels.add(label);
+        }
+      }
+    }
+
+    if (!anySaved) return;
+    driveAccounts = nextAccounts;
+    await store.saveDriveAccounts(driveAccounts);
+    if (needsJarReset) {
+      _syncDriveTokens();
+      notifyListeners();
+      unawaited(sourceService.jar.resetDriveState());
+      if (updatedLabels.isNotEmpty) {
+        AppLog.i('drive', '启动会话已更新（核心凭据变化）：${updatedLabels.join('、')}');
+      }
+    }
+  }
+
   /// 探测夸克 / UC / 百度 / 115 / 哔哩登录态：吸收响应下发的新 Cookie；若确认是
   /// 访客态则标记 `extra.guest=true`，让 `hasDriveAccount` / `_syncDriveTokens`
   /// 把这条凭据当成「未登录」——否则蜘蛛会拿着访客 Cookie 去取流，只回空数据。
@@ -4580,13 +4733,7 @@ class AppState extends ChangeNotifier {
     final account = driveAccounts[provider];
     final cookie = account?.cookie.trim() ?? '';
     if (account == null || cookie.isEmpty) return;
-    final label = switch (provider) {
-      'quark' => '夸克',
-      'uc' => 'UC',
-      '115' => '115',
-      'bili' => '哔哩哔哩',
-      _ => '百度',
-    };
+    final label = _driveLabel(provider);
     _refreshingDriveSessions.add(provider);
     try {
       final result = switch (provider) {
@@ -4637,10 +4784,12 @@ class AppState extends ChangeNotifier {
         await store.saveDriveAccounts(driveAccounts);
         notifyListeners();
         unawaited(sourceService.jar.resetDriveState());
-        AppLog.i(
-          'drive',
-          '$label会话已更新${result.changed ? '（吸收新 __puus）' : '（清访客标记）'}',
-        );
+        final detail = !result.changed
+            ? '（清访客标记）'
+            : (provider == 'quark' || provider == 'uc'
+                  ? '（吸收新 __puus）'
+                  : '（刷新会话 Cookie）');
+        AppLog.i('drive', '$label会话已更新$detail');
       }
     } finally {
       _refreshingDriveSessions.remove(provider);

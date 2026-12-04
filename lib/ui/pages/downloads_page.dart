@@ -5,6 +5,7 @@ import '../../core/errors/app_error.dart';
 import '../../models/download_task.dart';
 import '../../services/torrent/download_folder.dart';
 import '../../services/torrent/download_manager.dart';
+import '../widgets/app_title_bar.dart';
 import '../widgets/empty_state.dart';
 
 /// aria2 下载管理器：任务列表、添加、暂停 / 继续 / 删除。
@@ -146,6 +147,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
                   PopupMenuItem(value: 'folder', child: Text('打开下载目录')),
                 ],
               ),
+              const WindowChromeButtons(),
             ],
           ),
           body: RefreshIndicator(
