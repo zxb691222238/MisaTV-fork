@@ -10,6 +10,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../../core/logging/log_redact.dart';
+import '../../core/platform/process_job.dart';
 import '../../models/site_config.dart';
 import '../../models/vod.dart';
 import '../bundled_runtime.dart';
@@ -49,11 +50,120 @@ String nodeCatErrorDetail(String body, String error) {
   return errorBrief(withoutUserInfo);
 }
 
+/// 把 CatVodOpen 的 `/config` 压平成 TVBox 订阅配置，并把 `api` 改写成
+/// `nodecat://<id>/spider/...`。
+///
+/// 真实猫源返回的是**分区结构**：
+/// ```json
+/// {"video":{"sites":[{"key":"nodejs_douban","type":3,"api":"/spider/douban/3"}]},
+///  "read":{"sites":[]}, "comic":{"sites":[]}, "music":{"sites":[]}, "pan":{"sites":[]}}
+/// ```
+/// 而 App 的 [ConfigParser] 只认根级 `sites`。不压平的话解析会抛
+/// 「返回的 JSON 不是 TVBox 订阅配置」，用户看到的就是「导入转圈后失败」。
+///
+/// 同时兼容两种非标准形态：
+/// - 已经压平过的根级 `sites`；
+/// - `{config:{sites:{list:[...]}}}` 的包装配置（这类条目通常没有 `api`，
+///   按 `key` 去掉 `nodejs_` 前缀后补 `/spider/<key>/<type>`）。
+@visibleForTesting
+Map<String, dynamic> flattenCatVodConfig(
+  Map<String, dynamic> config,
+  String id,
+) {
+  const sectionKeys = ['video', 'read', 'comic', 'music', 'pan'];
+  const passthroughKeys = [
+    'parses',
+    'lives',
+    'live',
+    'spider',
+    'flags',
+    'hosts',
+    'headers',
+    'wallpaper',
+    'danmaku',
+    'doh',
+    'ads',
+    'proxy',
+    'rules',
+    'jarCache',
+  ];
+
+  final sites = <Map<String, dynamic>>[];
+  final seen = <String>{};
+
+  void addSite(dynamic raw) {
+    if (raw is! Map) return;
+    final site = Map<String, dynamic>.from(raw);
+    final key = (site['key'] ?? '').toString().trim();
+    if (key.isEmpty || !seen.add(key)) return;
+    sites.add(site);
+  }
+
+  void addSites(dynamic raw) {
+    if (raw is List) {
+      for (final item in raw) {
+        addSite(item);
+      }
+    }
+  }
+
+  // 1) 标准猫源：video / read / comic / music / pan 各有一份 sites。
+  for (final section in sectionKeys) {
+    final value = config[section];
+    if (value is Map) addSites(value['sites']);
+  }
+  // 2) 已经压平过的配置。
+  addSites(config['sites']);
+  // 3) 包装形态：{config:{sites:{list:[...]}}}。
+  final wrapper = config['config'];
+  if (wrapper is Map) {
+    final raw = wrapper['sites'];
+    if (raw is List) {
+      addSites(raw);
+    } else if (raw is Map) {
+      addSites(raw['list']);
+    }
+  }
+
+  for (final site in sites) {
+    var api = (site['api'] ?? '').toString().trim();
+    // /full-config 会把 api 拼成 http://127.0.0.1:<port>/spider/...，只保留路径。
+    final absolute = RegExp(
+      r'^https?://(?:127\.0\.0\.1|localhost):\d+(/spider/.*)$',
+      caseSensitive: false,
+    ).firstMatch(api);
+    if (absolute != null) api = absolute.group(1)!.trim();
+    if (api.isEmpty) {
+      var key = (site['key'] ?? '').toString().trim();
+      if (key.startsWith('nodejs_')) key = key.substring('nodejs_'.length);
+      final rawType = site['type'];
+      final type = rawType is num
+          ? rawType.toInt()
+          : int.tryParse('$rawType') ?? 3;
+      if (key.isNotEmpty) api = '/spider/$key/$type';
+    }
+    if (api.startsWith('/spider/')) {
+      api = 'nodecat://$id$api';
+    }
+    if (api.isNotEmpty) site['api'] = api;
+    site.putIfAbsent('type', () => 3);
+  }
+
+  final out = <String, dynamic>{
+    for (final key in passthroughKeys)
+      if (config.containsKey(key)) key: config[key],
+  };
+  out['sites'] = sites;
+  return out;
+}
+
 /// CatVodOpen `dist/index.js` 的 Node.js 宿主。
 ///
 /// 这类 `.js.md5` 并不是 QuickJS 蜘蛛，而是一个完整的 Node 服务包。这里把它
-/// 交给随包 Node，通过 stdio JSON 协议调用 bundle 内的 Fastify `inject()`，
-/// 不监听本地端口，也不把账号密码写进订阅配置。
+/// 交给随包 Node：runner 以 bundle 为主脚本启动其自带 HTTP 服务，再通过
+/// stdin/stdout 的 JSON 协议转发 `config` 与 `/spider/...` 调用；服务只监听
+/// 127.0.0.1，且每个进程独立分配端口，避免多份猫源互相抢 9988。
+/// 账号密码不会写进订阅配置。
 ///
 /// Windows / macOS 使用随包 Node；普通 Android（ARM64 / Android 10+）使用 APK
 /// 内解压到 nativeLibraryDir 的 Node 启动器；TV 包不包含该运行时。
@@ -61,6 +171,18 @@ class NodeCatVodService {
   NodeCatVodService._({required this.rootOverride, required this.nodeOverride});
 
   static const _androidChannel = MethodChannel('com.kniephos.kniephos/node');
+
+  /// 动作 → bundle 注册的子路由（CatVodOpen 的 `/spider/<key>/<type>` 只注册
+  /// `/home`、`/category` 等子路径，POST 基础路径会 404）。
+  static const _actionRoutes = <String, String>{
+    'home': '/home',
+    'homeVod': '/homeVod',
+    'homeVideo': '/homeVideo',
+    'category': '/category',
+    'detail': '/detail',
+    'search': '/search',
+    'play': '/play',
+  };
 
   static final NodeCatVodService shared = NodeCatVodService._(
     rootOverride: null,
@@ -76,6 +198,11 @@ class NodeCatVodService {
   final String? nodeOverride;
   final Map<String, _NodeCatProcess> _processes = {};
   final Map<String, Future<_NodeCatProcess>> _starting = {};
+
+  /// 已分配给 Node 子进程的本地端口：每个猫源独立监听，避免两份包都抢 9988。
+  static final Set<int> _usedPorts = <int>{};
+
+  static void _releasePort(int port) => _usedPorts.remove(port);
   Future<Directory>? _rootFuture;
   Future<File>? _runnerFuture;
 
@@ -131,9 +258,17 @@ class NodeCatVodService {
       throw SourceException('猫源站点地址无效，请重新导入订阅');
     }
     final process = await _ensureProcess(id);
+    final route = _actionRoutes[action];
+    if (route == null) {
+      throw SourceException('猫源不支持的操作：$action');
+    }
+    var path = uri.path;
+    if (!path.endsWith(route)) {
+      path = '${path.replaceFirst(RegExp(r'/+$'), '')}$route';
+    }
     final reply = await process.request({
       'op': 'invoke',
-      'path': uri.path,
+      'path': path,
       'body': _bodyFor(action, args),
     });
     return reply.body;
@@ -182,36 +317,8 @@ class NodeCatVodService {
     }
   }
 
-  Map<String, dynamic> _rewriteConfig(Map<String, dynamic> config, String id) {
-    Map<String, dynamic> rewriteSection(dynamic value) {
-      if (value is! Map) return <String, dynamic>{};
-      final section = Map<String, dynamic>.from(value);
-      final sites = section['sites'];
-      if (sites is List) {
-        section['sites'] = [
-          for (final raw in sites)
-            if (raw is Map)
-              () {
-                final site = Map<String, dynamic>.from(raw);
-                final api = (site['api'] ?? '').toString();
-                if (api.startsWith('/spider/')) {
-                  site['api'] = 'nodecat://$id$api';
-                }
-                return site;
-              }()
-            else
-              raw,
-        ];
-      }
-      return section;
-    }
-
-    final out = Map<String, dynamic>.from(config);
-    for (final key in ['video', 'read', 'comic', 'music', 'pan']) {
-      if (out[key] is Map) out[key] = rewriteSection(out[key]);
-    }
-    return out;
-  }
+  Map<String, dynamic> _rewriteConfig(Map<String, dynamic> config, String id) =>
+      flattenCatVodConfig(config, id);
 
   Future<Directory> _root() async {
     final override = rootOverride;
@@ -273,20 +380,43 @@ class NodeCatVodService {
     final runtime = await _nodeRuntime();
     final data = Directory(p.join(root.path, 'data_$id'))
       ..createSync(recursive: true);
-    final process = await _NodeCatProcess.start(
-      node: runtime.executable,
-      runner: runner.path,
-      script: script.path,
-      dataDir: data.path,
-      environment: runtime.environment,
-      sourceHash: crypto.md5
-          .convert(utf8.encode(await script.readAsString()))
-          .toString(),
-    );
+    final port = await _freePort();
+    final _NodeCatProcess process;
+    try {
+      process = await _NodeCatProcess.start(
+        node: runtime.executable,
+        runner: runner.path,
+        script: script.path,
+        dataDir: data.path,
+        port: port,
+        environment: runtime.environment,
+        sourceHash: crypto.md5
+            .convert(utf8.encode(await script.readAsString()))
+            .toString(),
+      );
+    } catch (_) {
+      _releasePort(port);
+      rethrow;
+    }
     process.onExit = () {
       _processes.remove(id);
     };
     return process;
+  }
+
+  /// 让系统分配一个空闲的本地端口；关闭监听后再交给 Node。
+  ///
+  /// 猫源 bundle 默认写死 9988，两份不同猫源同时运行时会抢端口：
+  /// 第二份 listen 失败或连到第一份的服务，表现为「导入后站点全是别人的 /
+  /// 直接超时」。这里每次启动都分配独立端口，通过 PORT 环境变量传给 runner。
+  Future<int> _freePort() async {
+    for (var attempt = 0; attempt < 8; attempt++) {
+      final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final port = socket.port;
+      await socket.close();
+      if (_usedPorts.add(port)) return port;
+    }
+    throw SourceException('无法为猫源分配本地端口，请稍后重试');
   }
 
   Future<_NodeRuntime> _nodeRuntime() async {
@@ -422,12 +552,21 @@ class _NodeCatReply {
 }
 
 class _NodeCatProcess {
-  _NodeCatProcess._(this.process, this.ready, this.stderr, this.sourceHash);
+  _NodeCatProcess._(
+    this.process,
+    this.ready,
+    this.stderr,
+    this.sourceHash,
+    this.port,
+  );
 
   final Process process;
   final Completer<void> ready;
   final StringBuffer stderr;
   final String sourceHash;
+
+  /// 本进程 bundle 监听的本地端口（由 Dart 侧分配，避免多份猫源抢 9988）。
+  final int port;
   final Map<int, Completer<_NodeCatReply>> _pending = {};
   int _seq = 0;
   void Function()? onExit;
@@ -437,27 +576,36 @@ class _NodeCatProcess {
     required String runner,
     required String script,
     required String dataDir,
+    required int port,
     required Map<String, String> environment,
     required String sourceHash,
   }) async {
+    final process = await Process.start(
+      node,
+      [runner, script, dataDir],
+      workingDirectory: dataDir,
+      environment: {
+        ...environment,
+        if (Platform.isAndroid) 'HOME': dataDir,
+        if (Platform.isAndroid) 'TMPDIR': dataDir,
+        'PORT': '$port',
+        'NODE_ENV': 'production',
+        'HOST': '127.0.0.1',
+      },
+      includeParentEnvironment: true,
+    );
+    // 应用退出时由 Job Object 兜底结束 Node 树，避免残留 node.exe。
+    try {
+      await ProcessJob.adopt(process.pid);
+    } catch (_) {
+      // 非 Windows / 通道不可用时忽略：进程仍会在 dispose 里被关闭。
+    }
     final handle = _NodeCatProcess._(
-      await Process.start(
-        node,
-        [runner, script, dataDir],
-        workingDirectory: dataDir,
-        environment: {
-          ...environment,
-          if (Platform.isAndroid) 'HOME': dataDir,
-          if (Platform.isAndroid) 'TMPDIR': dataDir,
-          'CATVOD_DISABLE_AUTOSTART': '1',
-          'NODE_ENV': 'production',
-          'HOST': '127.0.0.1',
-        },
-        includeParentEnvironment: true,
-      ),
+      process,
       Completer<void>(),
       StringBuffer(),
       sourceHash,
+      port,
     );
     handle._listen();
     await handle.ready.future.timeout(
@@ -515,6 +663,7 @@ class _NodeCatProcess {
       if (stderr.length < 16000) stderr.write(chunk);
     });
     process.exitCode.then((code) {
+      NodeCatVodService._releasePort(port);
       _fail(StateError('猫源 Node 服务已退出（$code）'));
       onExit?.call();
     });

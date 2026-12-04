@@ -248,6 +248,19 @@ class AppState extends ChangeNotifier {
     return custom.isEmpty ? defaultSyncDeviceName() : custom;
   }
 
+  /// 修改局域网里展示的设备名（同步 / 一起看 / 设备流转共用）。
+  ///
+  /// 设备发现与服务端都持有 `() => syncDeviceName` 回调，改名后下一轮公告
+  /// 立即生效，不需要重启。
+  Future<void> setDeviceName(String value) async {
+    final name = value.trim();
+    syncSettings = syncSettings.copyWith(
+      deviceName: name.length > 32 ? name.substring(0, 32) : name,
+    );
+    await store.saveSyncSettings(syncSettings);
+    notifyListeners();
+  }
+
   /// 磁力（BT）播放编排：桌面端在 main 里注入；Web 版为 null。
   TorrentPlay? torrentPlay;
 
@@ -1147,6 +1160,7 @@ class AppState extends ChangeNotifier {
     if (!playerWindow) xunleiCloudService.load();
     davService.load();
     syncSettings = store.loadSyncSettings();
+    _flowReceiveWanted = store.flowReceiveEnabled;
     mediaServers.load();
     localMedia.load();
     videoDownloads.loadIfNeeded();
@@ -1566,7 +1580,7 @@ class AppState extends ChangeNotifier {
       });
       return (text: liveJson, url: trimmed, baseUrl: '', name: label);
     }
-    if (!body.contains('{')) {
+    if (!body.contains('{') && !body.contains('[')) {
       throw AppException('返回内容不是 TVBox 订阅配置（可能是加密、图片或已失效的接口）');
     }
     // 实际取到配置的地址（可能是 GitHub 镜像）才是相对路径的解析基准。
@@ -1925,7 +1939,7 @@ class AppState extends ChangeNotifier {
           requireContent: true,
         );
       }
-      if (!body.contains('{')) {
+      if (!body.contains('{') && !body.contains('[')) {
         throw AppException('返回内容不是 TVBox 订阅配置（可能是加密、图片或已失效的接口）');
       }
       final outcome = await _importText(
@@ -2370,20 +2384,28 @@ class AppState extends ChangeNotifier {
       }
     }
     final warnings = <String>[];
-    var loaded = false;
-    try {
-      final outcome = await refreshProfile(selected.id, activate: activate);
-      selected = outcome.profile;
-      loaded = true;
-    } catch (e) {
-      warnings.add('默认子仓「${selected.name}」加载失败：$e');
+    final loaded = !selected.isLazy;
+    if (loaded && activate) {
+      // 已加载过的子仓：先同步切 active（不再等网络），随后后台刷新内容。
+      await activateProfile(selected.id);
     }
-    warnings.add('多仓共 ${children.length} 个子仓；仅加载「${selected.name}」，其余切换时拉取');
+    if (!loaded && activate) {
+      // ★ 不在导入链路里等第一个子仓：它的拉取阶梯最长 60 秒，源站失联时
+      //   用户看到的就是「转圈很久既没成功也没失败」。先落盘并返回成功，
+      //   再把首个子仓放到后台加载；失败时保留懒加载状态，用户可以在
+      //   订阅列表里切换 / 重试，不需要重启软件。
+      warnings.add('正在后台加载「${selected.name}」；失败时可在订阅列表切换或重试');
+    } else {
+      warnings.add('多仓共 ${children.length} 个子仓；其余子仓切换时才拉取，不会合并全部站点');
+    }
+    // 已加载的子仓也要刷一次（refreshDepot / 同地址重导入依赖它更新内容）；
+    // 统一放到后台，失败不影响本次导入结果。
+    unawaited(_loadDepotChildInBackground(selected.id, activate: activate));
     notifyListeners();
     AppLog.i(
       'import',
       '导入多仓 name=$depotName children=${children.length} '
-          'selected=${selected.name} loaded=$loaded',
+          'selected=${selected.name} loaded=$loaded activate=$activate',
     );
     return ImportOutcome(
       profile: selected,
@@ -2392,6 +2414,46 @@ class AppState extends ChangeNotifier {
       mergedCount: loaded ? 1 : 0,
       depotChildCount: children.length,
     );
+  }
+
+  /// 后台加载 / 刷新多仓的子仓。
+  ///
+  /// 导入与「刷新多仓」都不能阻塞在这里（见 [_importDepot]）。加载期间如果
+  /// 用户手动切到了别的档案，就不再抢 active，避免「刚点 B，几秒后又被 A
+  /// 顶回去」。
+  Future<void> _loadDepotChildInBackground(
+    String id, {
+    required bool activate,
+  }) async {
+    final before = _profileById(id);
+    if (before == null) return;
+    final previousActive = activeProfileId;
+    AppLog.i('import', '多仓子仓后台加载开始 name=${before.name} activate=$activate');
+    try {
+      // activate=false：只刷新 rawJson，不改变当前配置；成功后由这里决定
+      // 是否切换 active（用户没动过才切）。
+      await refreshProfile(id, activate: false);
+      if (_profileById(id) == null) return;
+      if (!activate) {
+        notifyListeners();
+        return;
+      }
+      if (activeProfileId != previousActive && activeProfileId != id) {
+        AppLog.i('import', '多仓子仓加载完成，但用户已切换档案，保持当前选择');
+        return;
+      }
+      activeProfileId = id;
+      _loadActiveConfig();
+      _syncGlobalJar();
+      await store.setActiveProfileId(activeProfileId);
+      await store.setActiveSiteKey(activeSiteKey);
+      notifyListeners();
+      AppLog.i('import', '多仓子仓后台加载完成 name=${before.name}');
+    } catch (e, s) {
+      // 失败保留 isLazy：下次切换 / 刷新会重试，不影响已保存的其他子仓。
+      AppLog.w('import', '多仓子仓后台加载失败 name=${before.name}', e, s);
+      notifyListeners();
+    }
   }
 
   String _resolveDepotChildUrl(String raw, String baseUrl) {
@@ -4955,7 +5017,12 @@ class AppState extends ChangeNotifier {
     lanDiscovery
       ..localPort = port
       ..platform = flowDevicePlatform;
-    unawaited(lanDiscovery.listenOnly());
+    // 必须等绑定结果：bind 失败时 UI 仍显示「已开启」，别的设备却永远找不到，
+    // 这是之前最难排查的一种状态。
+    final discoveryReady = await lanDiscovery.listenOnly();
+    if (!discoveryReady) {
+      AppLog.w('lan', 'UDP ${LanDiscovery.discoveryPort} 绑定失败：本机无法被自动发现');
+    }
     notifyListeners();
     return port;
   }
@@ -4990,16 +5057,37 @@ class AppState extends ChangeNotifier {
 
   bool _lanServerRunning = false;
 
+  /// 用户上次保存的「允许被找到」偏好。启动时 main 据此决定是否拉起接收端。
+  bool _flowReceiveWanted = false;
+  bool get flowReceiveWanted => _flowReceiveWanted;
+
   /// 打开 / 关闭接收端。
   ///
   /// 关掉后本机不再应答别人的 probe，也不会再收到流转推送（推送方会超时）。
   Future<void> setFlowReceiveEnabled(bool enabled) async {
-    if (enabled == flowReceiveEnabled) return;
+    if (enabled == _flowReceiveWanted && enabled == flowReceiveEnabled) return;
     if (enabled) {
-      final port = await startLanSyncServer();
-      AppLog.i('lan', '设备流转接收已开启：端口 $port');
+      try {
+        final port = await startLanSyncServer();
+        if (!lanDiscovery.running) {
+          throw AppException(
+            'UDP ${LanDiscovery.discoveryPort} 绑定失败，本机暂时无法被自动发现；'
+            '请在推送端手动填写本机地址，或检查端口占用/防火墙',
+          );
+        }
+        _flowReceiveWanted = true;
+        await store.setFlowReceiveEnabled(true);
+        AppLog.i('lan', '设备流转接收已开启：端口 $port');
+      } catch (e) {
+        await stopLanSyncServer();
+        _flowReceiveWanted = false;
+        await store.setFlowReceiveEnabled(false);
+        rethrow;
+      }
     } else {
       await stopLanSyncServer();
+      _flowReceiveWanted = false;
+      await store.setFlowReceiveEnabled(false);
       AppLog.i('lan', '设备流转接收已关闭');
     }
     notifyListeners();
@@ -5040,7 +5128,12 @@ class AppState extends ChangeNotifier {
     // 只监听本机端口、不产生任何广播，开销可以忽略；停了会导致本机
     // 既发现不了别人、也收不到推送。
     await lanDiscovery.stop();
-    AppLog.i('lan', '设备流转已收起（接收端点保持可用）');
+    // 用户关掉了「允许被找到」：推送面板用完顺带把临时拉起的接收端也收掉，
+    // 保持功能页开关与实际监听状态一致。
+    if (!_flowReceiveWanted && _lanServerRunning) {
+      await stopLanSyncServer();
+    }
+    AppLog.i('lan', '设备流转已收起');
     notifyListeners();
   }
 

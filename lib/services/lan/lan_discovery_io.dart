@@ -76,6 +76,13 @@ class LanDiscovery {
   final StreamController<List<LanDevice>> _controller =
       StreamController<List<LanDevice>>.broadcast();
 
+  /// 各网卡的 /24 定向广播地址。
+  ///
+  /// Windows 上同时存在 Hyper-V / VPN / 虚拟网卡时，发往 255.255.255.255 的包
+  /// 可能只从默认路由那块网卡出去，真实局域网那块收不到 —— 表现就是
+  /// 「另一台设备怎么都搜不到」。这里额外向每块网卡所在 /24 的广播地址各发一份。
+  final List<InternetAddress> _broadcastTargets = [];
+
   /// 本机 HTTP 端口（LanServer 启动后设置；为 0 时不公告）。
   int localPort = 0;
 
@@ -138,6 +145,7 @@ class LanDiscovery {
         },
       );
       _socket = socket;
+      unawaited(_refreshBroadcastTargets());
       return true;
     } catch (e) {
       AppLog.w('lan', '设备发现启动失败：$e');
@@ -145,32 +153,44 @@ class LanDiscovery {
     }
   }
 
-  Future<void> start() async {
-    if (_socket != null) return;
+  /// 缓存各网卡的 /24 广播地址（用于 `probeNow` 定向发送）。
+  Future<void> _refreshBroadcastTargets() async {
     try {
-      final socket = await RawDatagramSocket.bind(
-        InternetAddress.anyIPv4,
-        discoveryPort,
-        reuseAddress: true,
-        reusePort: false,
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLoopback: false,
       );
-      socket.broadcastEnabled = true;
-      socket.listen(
-        _onEvent,
-        onError: (Object e) {
-          AppLog.w('lan', '设备发现监听异常：$e');
-        },
-      );
-      _socket = socket;
-      // 打开面板期间周期广播「谁在？」：接收方只在被问到时才应答，
-      // 所以本机不需要常驻公告，关掉面板就不再有任何广播。
-      _timer = Timer.periodic(announceInterval, (_) => probeNow());
-      probeNow();
-      AppLog.i('lan', '设备发现已启动（UDP $discoveryPort）');
-    } catch (e) {
-      // 端口被占用等：不影响播放，只是发现不了设备。
-      AppLog.w('lan', '设备发现启动失败：$e');
+      final next = <String>{};
+      for (final item in interfaces) {
+        for (final address in item.addresses) {
+          if (address.isLoopback) continue;
+          final parts = address.address.split('.');
+          if (parts.length != 4) continue;
+          next.add('${parts[0]}.${parts[1]}.${parts[2]}.255');
+        }
+      }
+      _broadcastTargets
+        ..clear()
+        ..addAll(next.map(InternetAddress.new));
+    } catch (_) {
+      // 拿不到网卡列表时只用 255.255.255.255。
     }
+  }
+
+  Future<void> start() async {
+    // ★ 不能在这里 `if (_socket != null) return;`：
+    //   应用启动时 main 已经调用 listenOnly() 占住了 9981（为了能被别人找到），
+    //   用户再打开流转面板时 start() 会因为 socket 已存在直接返回，
+    //   既不建定时器也不发 probe —— 面板永远「搜索中」。
+    //   socket 复用，但主动寻找状态必须重新建立。
+    final opened = await _openSocket();
+    if (!opened) return;
+    await _refreshBroadcastTargets();
+    _timer?.cancel();
+    _active = true;
+    _timer = Timer.periodic(announceInterval, (_) => probeNow());
+    probeNow();
+    AppLog.i('lan', '设备发现已启动（主动寻找，UDP $discoveryPort）');
   }
 
   /// 结束「主动寻找」：停止广播与设备列表刷新，但**保留 socket**。
@@ -236,7 +256,19 @@ class LanDiscovery {
       final payload = utf8.encode(
         jsonEncode({'app': 'MisaTV', 'kind': 'flow-probe', 'id': deviceId}),
       );
-      socket.send(payload, InternetAddress('255.255.255.255'), discoveryPort);
+      // 先发限播地址，再逐个网卡发 /24 定向广播：多网卡机器上两者覆盖的
+      // 出口不一定相同，只发 255.255.255.255 经常从虚拟网卡出去。
+      final targets = <InternetAddress>[
+        InternetAddress('255.255.255.255'),
+        ..._broadcastTargets,
+      ];
+      for (final target in targets) {
+        try {
+          socket.send(payload, target, discoveryPort);
+        } catch (_) {
+          // 单块网卡发不出去不影响其它网卡。
+        }
+      }
     } catch (e) {
       AppLog.w('lan', '设备探测发送失败：$e');
     }
@@ -244,9 +276,14 @@ class LanDiscovery {
 
   void _onEvent(RawSocketEvent event) {
     if (event != RawSocketEvent.read) return;
-    final datagram = _socket?.receive();
-    if (datagram == null) return;
-    _onDatagram(datagram);
+    // 一次 read 事件可能对应多个已经排队的 UDP 包（多台设备同时应答）。
+    // 只 receive() 一次会把后面的包留到下一次事件，弱网下容易表现为
+    // 「只能搜到一台 / 偶尔搜不到」。
+    while (true) {
+      final datagram = _socket?.receive();
+      if (datagram == null) break;
+      _onDatagram(datagram);
+    }
   }
 
   void _onDatagram(Datagram datagram) {

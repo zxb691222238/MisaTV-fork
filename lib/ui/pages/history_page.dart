@@ -5,7 +5,6 @@ import '../../core/utils/text_utils.dart';
 import '../../models/site_config.dart';
 import '../../models/user_data.dart';
 import '../../models/vod.dart';
-import '../../services/drive/drive_line_hint.dart';
 import '../../state/app_state.dart';
 import '../open_player.dart';
 import '../widgets/empty_state.dart';
@@ -356,37 +355,6 @@ class _HistoryPageState extends State<HistoryPage> {
     setState(() => _sourceKey = picked.isEmpty ? null : picked);
   }
 
-  /// 历史记录里只存了当前集，拿完整选集后按原始地址/集名/index 定位回同一集。
-  int _findEpisodeIndex(
-    List<Episode> episodes,
-    HistoryItem item,
-    String resolved, {
-    required bool sameLine,
-  }) {
-    int? byUrl(String target) {
-      if (target.isEmpty) return null;
-      for (var i = 0; i < episodes.length; i++) {
-        if (episodes[i].url == target ||
-            splitUrlHeadersClean(episodes[i].url) == target) {
-          return i;
-        }
-      }
-      return null;
-    }
-
-    final matched = byUrl(item.rawUrl.trim()) ?? byUrl(resolved);
-    if (matched != null) return matched;
-    if (item.episodeName.isNotEmpty) {
-      for (var i = 0; i < episodes.length; i++) {
-        if (episodes[i].name == item.episodeName) return i;
-      }
-    }
-    if (sameLine && item.episodeIndex > 0) {
-      return item.episodeIndex.clamp(0, episodes.length - 1);
-    }
-    return 0;
-  }
-
   Future<void> _resume(BuildContext context, HistoryItem item) async {
     if (_resuming) return;
     _resuming = true;
@@ -428,94 +396,13 @@ class _HistoryPageState extends State<HistoryPage> {
     final staleLocal =
         (raw.contains('127.0.0.1') || raw.contains('localhost')) &&
         RegExp(r'/chunk|/proxy|/play').hasMatch(raw);
-    final isDriveLine = driveHintFromFlag(item.flag) != null;
 
-    // ★ 详情就是完整选集列表。续播时先拉一次详情，网盘线路也不例外，
-    //   否则历史里只带当前这一集，播放器选集栏只有一集、上下集按钮也切不动。
-    //   详情拉取失败时再回落到后面的单集重取链逻辑。
-    VodDetail? full;
-    try {
-      full = await app.sourceService.detail(site, item.vodId);
-    } catch (_) {
-      full = null;
-    }
-    if (!context.mounted) return;
-    if (full != null && full.flags.isNotEmpty) {
-      final flag = full.flags.contains(item.flag)
-          ? item.flag
-          : full.flags.first;
-      final episodes = full.episodeList(flag);
-      if (episodes.isNotEmpty) {
-        final sameLine = flag == item.flag;
-        final index = _findEpisodeIndex(
-          episodes,
-          item,
-          raw,
-          sameLine: sameLine,
-        );
-        // 网盘线路的已解析地址是带 Cookie/临时取流的地址，不能直接复用，
-        // 统一交给播放器用原始集数地址重新取链。
-        final canUseDirect =
-            !isDriveLine && sameLine && !staleLocal && raw.startsWith('http');
-        await openVodPlayer(
-          context,
-          app,
-          PlayerSession(
-            detail: full,
-            site: site,
-            flag: flag,
-            episodeIndex: index,
-            episodes: episodes,
-            initialPlay: canUseDirect
-                ? PlayResult(
-                    url: raw,
-                    flag: flag,
-                    // 直链往往依赖 Referer / UA：历史里存过就原样带上，
-                    // 旧记录没存时退回 URL 里内嵌的 `|` 头。
-                    headers: item.headers.isNotEmpty
-                        ? item.headers
-                        : splitUrlHeaders(item.url),
-                  )
-                : null,
-            startPositionMs: item.positionMs,
-          ),
-        );
-        return;
-      }
-    }
+    // 快速续播：不再先 `await` 一次详情（JAR / 加固壳详情可能几十秒）。
+    // 先把当前集交给播放器立即起播，完整选集由播放器后台补全。
+    Future<VodDetail?> loadFull() => app.sourceService.detail(site, item.vodId);
 
-    if (storedRaw.isEmpty && !staleLocal) {
-      // 旧记录：直接播已解析地址（保持原行为）。
-      if (!raw.startsWith('http')) {
-        _toast(context, '这条记录没有可用的播放地址');
-        return;
-      }
-      final detail = synthetic(item.url);
-      final play = PlayResult(
-        url: raw,
-        flag: item.flag,
-        headers: item.headers.isNotEmpty
-            ? item.headers
-            : splitUrlHeaders(item.url),
-      );
-      await openVodPlayer(
-        context,
-        app,
-        PlayerSession(
-          detail: detail,
-          site: site,
-          flag: item.flag,
-          episodeIndex: 0,
-          episodes: detail.episodeList(item.flag),
-          initialPlay: play,
-          startPositionMs: item.positionMs,
-        ),
-      );
-      return;
-    }
-
+    // 1) 新版记录带原始集数地址：交给播放器重新取链（网盘临时地址不复用）。
     if (storedRaw.isNotEmpty) {
-      // 新记录：拿原始集数地址交给播放器重新取链（网盘源的临时地址不会再被复用）。
       final detail = synthetic(storedRaw);
       await openVodPlayer(
         context,
@@ -527,6 +414,35 @@ class _HistoryPageState extends State<HistoryPage> {
           episodeIndex: 0,
           episodes: detail.episodeList(item.flag),
           startPositionMs: item.positionMs,
+          loadFullDetail: loadFull,
+        ),
+      );
+      return;
+    }
+
+    // 2) 已解析直链未失效：带着直链立即起播，不用等详情。
+    if (!staleLocal && raw.startsWith('http')) {
+      final detail = synthetic(raw);
+      await openVodPlayer(
+        context,
+        app,
+        PlayerSession(
+          detail: detail,
+          site: site,
+          flag: item.flag,
+          episodeIndex: 0,
+          episodes: detail.episodeList(item.flag),
+          initialPlay: PlayResult(
+            url: raw,
+            flag: item.flag,
+            // 直链往往依赖 Referer / UA：历史里存过就原样带上，
+            // 旧记录没存时退回 URL 里内嵌的 `|` 头。
+            headers: item.headers.isNotEmpty
+                ? item.headers
+                : splitUrlHeaders(item.url),
+          ),
+          startPositionMs: item.positionMs,
+          loadFullDetail: loadFull,
         ),
       );
       return;

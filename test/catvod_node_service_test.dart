@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kniephos/models/site_config.dart';
 import 'package:kniephos/services/js_spider/node_cat_vod.dart';
+import 'package:path/path.dart' as p;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -40,7 +41,8 @@ http.createServer((req, res) => {
     res.end(JSON.stringify(config));
     return;
   }
-  if (req.url && req.url.startsWith('/spider/demo/3')) {
+  // 只有子路由才算命中：POST /spider/demo/3 本身必须 404，防止宿主漏拼 /home。
+  if (req.url === '/spider/demo/3/home') {
     res.end(JSON.stringify({class: classes, list: []}));
     return;
   }
@@ -74,12 +76,14 @@ http.createServer((req, res) => {
     HttpOverrides.global = null;
     final text = await service.loadConfig(url);
     final config = jsonDecode(text) as Map<String, dynamic>;
-    final sites = (config['video'] as Map<String, dynamic>)['sites'] as List;
+    // 宿主必须把 CatVodOpen 的分区配置压平为根级 sites，ConfigParser 才认。
+    final sites = config['sites'] as List;
     expect(sites, hasLength(1));
     final site = SourceBean.fromJson(
       Map<String, dynamic>.from(sites.first as Map),
     );
     expect(site.api, startsWith('nodecat://'));
+    expect(site.api, endsWith('/spider/demo/3'));
     expect(site.isJsSpider, isTrue);
 
     final home = jsonDecode(await service.invoke(site, 'home', const []));
@@ -97,7 +101,14 @@ http.createServer((req, res) => {
 }
 
 Future<String?> _findNode() async {
-  for (final candidate in ['node', r'E:\Cache\npm-global\node.exe']) {
+  for (final candidate in [
+    'node',
+    if (Platform.isWindows)
+      p.join(Directory.current.path, 'runtime', 'node', 'node.exe'),
+    if (!Platform.isWindows)
+      p.join(Directory.current.path, 'runtime', 'node', 'bin', 'node'),
+    r'E:\Cache\npm-global\node.exe',
+  ]) {
     try {
       final result = await Process.run(candidate, const ['--version']);
       if (result.exitCode == 0) return candidate;

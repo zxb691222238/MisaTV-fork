@@ -40,7 +40,13 @@ class PosterCard extends StatefulWidget {
 }
 
 class _PosterCardState extends State<PosterCard> {
-  bool _hover = false;
+  /// 悬停状态单独走 ValueNotifier，不再 setState 重建整张卡。
+  ///
+  /// 封面图片放在 [ValueListenableBuilder] 的 child 里缓存：鼠标移入 / 移出
+  /// 只重建缩放、蒙层和标题，图片子树原样复用。直接在悬停时 setState 会
+  /// 让 `Image.network` 重新参与一次构建，搜索结果这种多来源、慢图场景下
+  /// 很容易表现为「鼠标一移上去封面就变空白」。
+  final ValueNotifier<bool> _hover = ValueNotifier<bool>(false);
 
   /// 源里缺图 / 坏图时，用豆瓣按片名补一张（结果按片名缓存，全屏共享）。
   String? _fallbackUrl;
@@ -49,6 +55,12 @@ class _PosterCardState extends State<PosterCard> {
 
   /// 源封面加载失败 → 改用豆瓣兜底图。
   bool _originalFailed = false;
+
+  @override
+  void dispose() {
+    _hover.dispose();
+    super.dispose();
+  }
 
   String get _currentKey =>
       '${widget.item.name}|${widget.item.year}|${widget.item.cleanPic}';
@@ -181,63 +193,80 @@ class _PosterCardState extends State<PosterCard> {
               top: 8,
               child: _Badge(text: item.sourceName, light: true),
             ),
-          if (_hover)
-            Positioned.fill(
-              child: Container(
-                color: Colors.black.withValues(alpha: 0.18),
-                child: const Center(
-                  child: CircleAvatar(
-                    radius: 22,
-                    backgroundColor: Colors.white24,
-                    child: Icon(
-                      Icons.play_arrow_rounded,
-                      color: Colors.white,
-                      size: 30,
-                    ),
-                  ),
-                ),
-              ),
-            ),
         ],
       ),
     );
 
     final card = MouseRegion(
       cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hover = true),
-      onExit: (_) => setState(() => _hover = false),
+      onEnter: (_) => _hover.value = true,
+      onExit: (_) => _hover.value = false,
       child: GestureDetector(
         onTap: widget.onTap,
         onLongPress: widget.onLongPress,
-        child: AnimatedScale(
-          scale: _hover ? 1.025 : 1,
-          duration: const Duration(milliseconds: 160),
-          curve: Curves.easeOut,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: widget.heroTag == null
-                    ? poster
-                    : Hero(tag: widget.heroTag!, child: poster),
+        child: ValueListenableBuilder<bool>(
+          valueListenable: _hover,
+          // 封面子树只随卡片本身（条目 / 主题）重建，悬停只重建下面的
+          // 缩放、蒙层与标题。
+          child: poster,
+          builder: (context, hover, posterChild) {
+            final posterArea = ClipRRect(
+              borderRadius: BorderRadius.circular(16),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  posterChild!,
+                  if (hover)
+                    Positioned.fill(
+                      child: Container(
+                        color: Colors.black.withValues(alpha: 0.18),
+                        child: const Center(
+                          child: CircleAvatar(
+                            radius: 22,
+                            backgroundColor: Colors.white24,
+                            child: Icon(
+                              Icons.play_arrow_rounded,
+                              color: Colors.white,
+                              size: 30,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
               ),
-              const SizedBox(height: 8),
-              HoverMarqueeText(
-                item.name,
-                maxLines: 2,
-                externalHover: _hover,
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  fontWeight: FontWeight.w600,
-                  height: 1.25,
-                ),
+            );
+            return AnimatedScale(
+              scale: hover ? 1.025 : 1,
+              duration: const Duration(milliseconds: 160),
+              curve: Curves.easeOut,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: widget.heroTag == null
+                        ? posterArea
+                        : Hero(tag: widget.heroTag!, child: posterArea),
+                  ),
+                  const SizedBox(height: 8),
+                  HoverMarqueeText(
+                    item.name,
+                    maxLines: 2,
+                    externalHover: hover,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      height: 1.25,
+                    ),
+                  ),
+                  if (item.sameFromOtherSources > 0)
+                    _SourceCountLabel(
+                      count: item.sameFromOtherSources,
+                      onTap: widget.onShowSources,
+                    ),
+                ],
               ),
-              if (item.sameFromOtherSources > 0)
-                _SourceCountLabel(
-                  count: item.sameFromOtherSources,
-                  onTap: widget.onShowSources,
-                ),
-            ],
-          ),
+            );
+          },
         ),
       ),
     );
@@ -279,6 +308,8 @@ class _PosterImage extends StatelessWidget {
       fit: BoxFit.cover,
       headers: headers.isEmpty ? null : headers,
       filterQuality: FilterQuality.low,
+      // 换图（源图失败 → 豆瓣兜底）时保留上一帧，避免卡片闪成占位图。
+      gaplessPlayback: true,
       // 卡片物理宽度约 170~380px（含高 DPI），按 320 解码即可，过大只是浪费内存
       cacheWidth: 320,
       errorBuilder: (_, _, _) {

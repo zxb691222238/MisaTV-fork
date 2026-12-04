@@ -43,8 +43,9 @@ class SourceService {
   /// 配置级全局 spider jar：JAR 源自身未写 `jar` 时用它。
   void setGlobalJar(String url) => jar.globalJar = url.trim();
 
-  /// 应用退出：结束常驻取流进程（PY / JAR）等后台子进程。
+  /// 应用退出：结束常驻取流进程（PY / JAR）与猫源 Node 进程等后台子进程。
   Future<void> shutdown() async {
+    await js.dispose();
     await py.shutdown();
     await jar.shutdown();
   }

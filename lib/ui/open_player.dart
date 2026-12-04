@@ -29,10 +29,13 @@ Future<void> openVodPlayer(
   AppState app,
   PlayerSession session, {
   bool rootNavigator = false,
+  bool forceEmbedded = false,
 }) async {
-  // 沉浸观影 / 独立窗口模式不接管外部播放器：那条路径本身就是「用内置内核
-  // 开子窗口」，再跳外部播放器会让人失去窗口内的一切控制。
-  if (!shouldUseStandalonePlayer(app) && session.initialPlay != null) {
+  // 一起看观众必须用内嵌播放器：外部播放器 / 独立窗口没有房间状态监听，
+  // 进度不会跟随房主，聊天和成员管理也不在。
+  if (!forceEmbedded &&
+      !shouldUseStandalonePlayer(app) &&
+      session.initialPlay != null) {
     final opened = await DefaultExternalPlayer.tryOpen(
       app: app,
       site: session.site,
@@ -47,7 +50,7 @@ Future<void> openVodPlayer(
     );
     if (opened) return;
   }
-  if (shouldUseStandalonePlayer(app)) {
+  if (!forceEmbedded && shouldUseStandalonePlayer(app)) {
     // 首播地址可能已经指向主窗口 JVM 的本机 /chunk：子窗口播放期间不能回收。
     app.sourceService.jar.holdPlaybackForExternal();
     final opened = await openStandalonePlayerWindow(
@@ -61,6 +64,7 @@ Future<void> openVodPlayer(
           initialPlay: session.initialPlay,
           startPositionMs: session.startPositionMs,
           ephemeral: session.ephemeral,
+          loadFullDetail: session.loadFullDetail != null,
         ),
       ),
     );

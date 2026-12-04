@@ -1420,7 +1420,9 @@ class _DepotGroupTile extends StatelessWidget {
       if (!context.mounted) return;
       _settingsSnack(
         context,
-        '已刷新多仓「${group.name}」：当前子仓 ${outcome.profile.name}',
+        outcome.profile.isLazy
+            ? '已刷新多仓「${group.name}」：正在后台加载「${outcome.profile.name}」'
+            : '已刷新多仓「${group.name}」：当前子仓 ${outcome.profile.name}',
       );
     } catch (e) {
       if (context.mounted) _settingsSnack(context, '刷新多仓失败：$e');

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../app.dart';
+import '../../services/lan/lan_discovery.dart';
 import '../../state/app_state.dart';
 import '../widgets/content_filter_panel.dart';
 import '../widgets/glass.dart';
@@ -210,6 +211,40 @@ class _FlowReceiveSectionState extends State<_FlowReceiveSection> {
     }
   }
 
+  Future<void> _editDeviceName() async {
+    var draft = widget.app.syncSettings.deviceName;
+    final value = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('设备名'),
+        content: TextFormField(
+          initialValue: draft,
+          autofocus: true,
+          maxLength: 32,
+          decoration: const InputDecoration(
+            labelText: '局域网里显示的名字',
+            helperText: '留空则使用系统主机名',
+          ),
+          onChanged: (text) => draft = text,
+          onFieldSubmitted: (text) => Navigator.of(ctx).pop(text),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(draft),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (value == null) return;
+    await widget.app.setDeviceName(value);
+    if (mounted) setState(() {});
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -231,6 +266,24 @@ class _FlowReceiveSectionState extends State<_FlowReceiveSection> {
         ListTile(
           contentPadding: EdgeInsets.zero,
           leading: Icon(
+            Icons.badge_rounded,
+            color: theme.colorScheme.onSurface.withValues(alpha: 0.72),
+          ),
+          title: const Text('设备名'),
+          subtitle: Text(
+            '${widget.app.syncDeviceName}'
+            '${widget.app.syncSettings.deviceName.trim().isEmpty ? '（系统主机名）' : ''}',
+          ),
+          trailing: TextButton(
+            onPressed: _editDeviceName,
+            child: const Text('修改'),
+          ),
+          onTap: _editDeviceName,
+        ),
+        const Divider(height: 20),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: Icon(
             Icons.lan_rounded,
             color: theme.colorScheme.onSurface.withValues(alpha: 0.72),
           ),
@@ -239,9 +292,13 @@ class _FlowReceiveSectionState extends State<_FlowReceiveSection> {
             enabled
                 ? (_addresses.isEmpty
                       ? '正在获取…'
-                      : '${_addresses.first} · 设备名 ${widget.app.syncDeviceName}')
+                      : '${_addresses.first}:${widget.app.lanServer.port} · '
+                            '设备名 ${widget.app.syncDeviceName}\n'
+                            'UDP ${LanDiscovery.discoveryPort} '
+                            '${widget.app.flowReady ? '已就绪' : '未就绪（其他设备可能找不到本机）'}')
                 : '接收已关闭，其他设备找不到本机',
           ),
+          isThreeLine: enabled && _addresses.isNotEmpty,
           trailing: enabled
               ? IconButton(
                   tooltip: '刷新',

@@ -4,16 +4,19 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 
 import '../../core/logging/app_log.dart';
+import 'party_invite.dart';
 import 'party_media.dart';
 import 'syncplay_client.dart';
 import 'syncplay_endpoint.dart';
 
 /// 一起看：通过 Syncplay 公共服务器跨网同步播放进度。
 ///
-/// 与旧的局域网实现相比，这里没有「房主 / 观众」的协议差别 —— Syncplay 的
-/// 每个人都在同一个房间里互相广播 State，任何人的显式操作（播放 / 暂停 /
-/// 拖动）都会把其他人拉过来。hosting / joined 只表示「房间是谁建的」，
-/// 不改变同步行为。
+/// Syncplay 协议本身没有角色之分，同一个房间里的成员互相广播 State。
+/// 但一起看需要「房主权威」的边界，所以本服务在上报策略上做了区分：
+///   · 房主上报完整状态（进度 + 播放 / 暂停），观众跟随；
+///   · 观众的**暂停 / 拖动**带 doSeek 上报，房主会跟随；
+///   · 观众的**播放 / 取消播放**与日常心跳不带 doSeek，房主忽略。
+/// hosting / joined 只表示「房间是谁建的」，不改变底层同步协议。
 ///
 /// **资源不共享**：房间只同步「进度 + 片名」，观众必须自己也有能播的同一部片。
 /// 网盘直链绑定房主的登录态，传过去放不了，UI 上会明确告知。
@@ -26,6 +29,8 @@ class WatchPartyService extends ChangeNotifier {
   StreamSubscription<SyncplayRoomEvent>? _roomSub;
   StreamSubscription<SyncplayRemoteState>? _stateSub;
   StreamSubscription<String>? _errorSub;
+  StreamSubscription<SyncplayChatMessage>? _chatSub;
+  StreamSubscription<List<String>>? _rosterSub;
 
   bool hosting = false;
   bool joined = false;
@@ -33,8 +38,34 @@ class WatchPartyService extends ChangeNotifier {
   String roomCode = '';
   String endPointText = defaultSyncPlayEndpoint;
 
+  /// 房主身份。
+  ///
+  /// Syncplay 协议本身没有「房主」概念，这里用一条内部聊天控制消息
+  /// (`@misa:host`) 声明；房主本人始终以本地 `hosting` 为准。
+  String hostName = '';
+
+  /// 房间成员（含自己）。来自 `List` 应答 + 成员的 joined / left 事件。
+  final Set<String> _members = <String>{};
+  List<String> get members => _members.toList()..sort();
+  int get memberCount => _members.length;
+  bool get isHost => hosting;
+
+  /// 房间内聊天 / 系统消息（最多保留 200 条）。
+  final List<PartyChatMessage> chats = <PartyChatMessage>[];
+
+  /// 被房主移出时的提示；退出房间后仍保留，供界面显示一次。
+  String kickedReason = '';
+
   /// 最近一次从房间里收到的、来自别人的状态。
   SyncplayRemoteState? remote;
+  DateTime? _remoteAt;
+
+  /// 远端状态的递增序号：每收到一条新的房间状态加一。
+  ///
+  /// 播放器据此保证同一条状态只被消费一次 —— 聊天、成员变动等无关通知
+  /// 也会触发监听，不设序号会把旧的 doSeek 动作重复应用，把刚恢复
+  /// 播放的房主又按回暂停。
+  int remoteStateSeq = 0;
 
   String lastError = '';
 
@@ -58,8 +89,27 @@ class WatchPartyService extends ChangeNotifier {
   /// 房主自己分发的地址（回显用，避免房主也走「接收」路径）。
   PartyMedia? _outgoingMedia;
 
-  /// 当前房间共享的播放地址（房主看自己发的，观众看收到的）。
+  String _lastSetName = '';
+  String _lastMediaName = '';
+  double _lastPosition = 0;
+  bool _lastPaused = true;
+  String _lastLocalChat = '';
+  DateTime? _lastLocalChatAt;
+
+  /// 房间当前共享的播放地址（房主看自己发的，观众看收到的）。
   PartyMedia? get activeMedia => hosting ? _outgoingMedia : sharedMedia;
+
+  /// 远程状态外推到「现在」：心跳上报时观众端用它，避免把本地暂停 / 拖动
+  /// 当成新的房间状态去影响别人。
+  double get remotePositionNow {
+    final state = remote;
+    if (state == null) return 0;
+    if (state.paused) return state.position;
+    final at = _remoteAt;
+    if (at == null) return state.position;
+    return state.position +
+        DateTime.now().difference(at).inMilliseconds / 1000.0;
+  }
 
   String? _myName;
 
@@ -67,6 +117,22 @@ class WatchPartyService extends ChangeNotifier {
   String get myName => _myName ?? deviceName();
 
   String get roomSummary => '$endPointText · 房间 $roomCode';
+
+  String _inviteCode = '';
+  String _inviteCodeKey = '';
+
+  /// 房间邀请码（服务器 + 房间名的加密串）。
+  ///
+  /// 必须缓存：邀请码带随机 IV，每生成一次都不同，而房间面板会随着
+  /// 心跳状态频繁重建 —— 不缓存的话用户看到的码一直变，复制到的和
+  /// 界面显示的也对不上。
+  String get inviteCode {
+    final key = '$endPointText|$roomCode';
+    if (key == _inviteCodeKey) return _inviteCode;
+    _inviteCodeKey = key;
+    _inviteCode = createPartyInvite(endPoint: endPointText, room: roomCode);
+    return _inviteCode;
+  }
 
   Future<void> startHost({
     String? endPoint,
@@ -82,6 +148,11 @@ class WatchPartyService extends ChangeNotifier {
     await _connect(target: target, room: roomName, nickname: name);
     hosting = true;
     joined = false;
+    hostName = name;
+    _members
+      ..clear()
+      ..add(name);
+    unawaited(_sendControl('host'));
     notifyListeners();
   }
 
@@ -100,6 +171,10 @@ class WatchPartyService extends ChangeNotifier {
     await _connect(target: target, room: roomName, nickname: name);
     hosting = false;
     joined = true;
+    hostName = '';
+    _members
+      ..clear()
+      ..add(name);
     notifyListeners();
   }
 
@@ -125,20 +200,20 @@ class WatchPartyService extends ChangeNotifier {
     required String nickname,
   }) async {
     final client = SyncplayClient(host: target.host, port: target.port);
-    _myName = nickname;
-    lastError = '';
-    remote = null;
-    currentFileName = '';
-    try {
-      await client.connect(enableTls: target.isOfficial);
-      await client.joinRoom(room: room, username: nickname);
-    } catch (e) {
-      await client.disconnect();
-      throw Exception('连接 Syncplay 服务器失败：$e');
-    }
     _client = client;
+    _myName = nickname;
     roomCode = room;
     endPointText = target.label;
+    lastError = '';
+    remote = null;
+    _remoteAt = null;
+    hostName = '';
+    kickedReason = '';
+    currentFileName = '';
+    chats.clear();
+    _members.clear();
+    // 先订阅再 join：服务器会在 Hello 后紧接着下发 Set/State/List，
+    // 订阅晚了会把这些首包丢掉（观众表现为「进房了但拿不到房主地址」）。
     _roomSub = client.roomEvents.listen(_onRoomEvent);
     _stateSub = client.stateEvents.listen(_onState);
     _errorSub = client.errors.listen((message) {
@@ -146,36 +221,217 @@ class WatchPartyService extends ChangeNotifier {
       AppLog.w('party', 'Syncplay 错误：$message');
       notifyListeners();
     });
+    _chatSub = client.chatEvents.listen(_onChat);
+    _rosterSub = client.rosterEvents.listen(_onRoster);
+    try {
+      await client.connect(enableTls: target.isOfficial);
+      await client.joinRoom(room: room, username: nickname);
+    } catch (e) {
+      await _cancelSubs();
+      _client = null;
+      await client.disconnect();
+      throw Exception('连接 Syncplay 服务器失败：$e');
+    }
+    _members.add(nickname);
+    unawaited(client.requestList());
     AppLog.i('party', '已加入 Syncplay 房间 $room @ ${target.label}（$nickname）');
   }
 
   void _onRoomEvent(SyncplayRoomEvent event) {
-    if (event.kind == SyncplayRoomEventKind.fileChanged) {
-      // 文件名可能是「剧名 · 集名」，也可能承载着编码后的播放地址。
-      final media = PartyMedia.decode(event.fileName);
-      if (media != null) {
-        final changed = sharedMedia?.url != media.url;
-        sharedMedia = media;
-        currentFileName = media.episodeName.isEmpty
-            ? media.title
-            : '${media.title} · ${media.episodeName}';
-        if (changed) {
-          sharedMediaSeq++;
-          AppLog.i('party', '收到房间共享播放地址（${media.title} ${media.episodeName}）');
+    switch (event.kind) {
+      case SyncplayRoomEventKind.fileChanged:
+        // 文件名可能是「剧名 · 集名」，也可能承载着编码后的播放地址。
+        final media = PartyMedia.decode(event.fileName);
+        if (media != null) {
+          final changed = sharedMedia?.url != media.url;
+          sharedMedia = media;
+          currentFileName = media.episodeName.isEmpty
+              ? media.title
+              : '${media.title} · ${media.episodeName}';
+          if (changed) {
+            sharedMediaSeq++;
+            AppLog.i(
+              'party',
+              '收到房间共享播放地址（${media.title} ${media.episodeName}）',
+            );
+          }
+        } else {
+          currentFileName = event.fileName;
+          // 房主换到无法分享地址的线路（例如本机中继）时会退回纯片名：
+          // 观众端必须清掉上一集的地址，否则会一直拿着旧链接重播。
+          if (!hosting) sharedMedia = null;
         }
-      } else {
-        currentFileName = event.fileName;
-      }
-    } else if (event.kind == SyncplayRoomEventKind.joined) {
-      if (event.room.isNotEmpty) roomCode = event.room;
+        break;
+      case SyncplayRoomEventKind.joined:
+        if (event.room.isNotEmpty) roomCode = event.room;
+        break;
+      case SyncplayRoomEventKind.userJoined:
+        if (event.username.isNotEmpty) {
+          _members.add(event.username);
+          _addChat('${event.username} 加入了房间', system: true);
+          if (hosting) {
+            // 新成员随时可能进来：把房主身份和当前这一集的地址再发一遍，
+            // 否则后加入的人拿不到播放地址，只能干等。
+            unawaited(_sendControl('host'));
+            unawaited(_resendCurrentRoomState());
+          }
+        }
+        break;
+      case SyncplayRoomEventKind.userLeft:
+        if (event.username.isNotEmpty) {
+          _members.remove(event.username);
+          _addChat('${event.username} 离开了房间', system: true);
+          if (!hosting && event.username == hostName) {
+            hostName = '';
+            _addChat('房主已离开房间', system: true);
+          }
+        }
+        break;
     }
+    notifyListeners();
+  }
+
+  Future<void> _resendCurrentRoomState() async {
+    final client = _client;
+    if (client == null) return;
+    final name = _lastMediaName.isNotEmpty ? _lastMediaName : _lastSetName;
+    if (name.isEmpty) return;
+    try {
+      await client.setFile(name: name, force: true);
+      await client.publish(position: _lastPosition, paused: _lastPaused);
+    } catch (e) {
+      AppLog.w('party', '重新分发房间状态失败：$e');
+    }
+  }
+
+  void _onChat(SyncplayChatMessage message) {
+    final text = message.message.trim();
+    if (text.isEmpty) return;
+    if (text.startsWith('@misa:')) {
+      _handleControl(message.username, text.substring('@misa:'.length));
+      return;
+    }
+    // 服务端通常会把我们刚发的消息回显回来；本地已经立即显示过，
+    // 2 秒内同发送者同内容视为回显，避免重复。
+    final lastAt = _lastLocalChatAt;
+    if (message.username == myName &&
+        text == _lastLocalChat &&
+        lastAt != null &&
+        DateTime.now().difference(lastAt) < const Duration(seconds: 2)) {
+      return;
+    }
+    _addChat(
+      text,
+      sender: message.username.isEmpty ? '房间' : message.username,
+      system: message.username.isEmpty,
+    );
+    notifyListeners();
+  }
+
+  void _handleControl(String sender, String command) {
+    if (command == 'host') {
+      if (!hosting && sender.isNotEmpty) {
+        final changed = hostName != sender;
+        hostName = sender;
+        _members.add(sender);
+        if (changed) {
+          _addChat('$sender 是房主', system: true);
+          notifyListeners();
+        }
+      }
+      return;
+    }
+    const kickPrefix = 'kick:';
+    if (command.startsWith(kickPrefix)) {
+      final target = command.substring(kickPrefix.length).trim();
+      if (target.isEmpty) return;
+      if (!hosting && target == myName) {
+        kickedReason = '你已被房主移出房间';
+        _addChat('你已被房主移出房间', system: true);
+        unawaited(leave(keepNotice: true));
+      }
+      return;
+    }
+  }
+
+  void _onRoster(List<String> names) {
+    _members
+      ..clear()
+      ..addAll(names.where((name) => name.trim().isNotEmpty));
+    _members.add(myName);
+    if (!hosting && hostName.isNotEmpty && !_members.contains(hostName)) {
+      hostName = '';
+      _addChat('房主已离开房间', system: true);
+    }
+    notifyListeners();
+  }
+
+  void _addChat(String text, {String sender = '', bool system = false}) {
+    chats.add(
+      PartyChatMessage(
+        sender: system ? '' : sender,
+        text: text,
+        at: DateTime.now(),
+        system: system,
+      ),
+    );
+    if (chats.length > 200) chats.removeRange(0, chats.length - 200);
+  }
+
+  Future<void> _sendControl(String payload) async {
+    try {
+      await _client?.sendChat('@misa:$payload');
+    } catch (e) {
+      AppLog.w('party', '发送房间控制消息失败：$e');
+    }
+  }
+
+  /// 发送聊天消息。
+  Future<void> sendChat(String text) async {
+    final value = text.trim();
+    if (value.isEmpty || !active) return;
+    final client = _client;
+    if (client == null) return;
+    _lastLocalChat = value;
+    _lastLocalChatAt = DateTime.now();
+    _addChat(value, sender: myName);
+    notifyListeners();
+    try {
+      await client.sendChat(value);
+    } catch (e) {
+      lastError = '发送消息失败：$e';
+      notifyListeners();
+    }
+  }
+
+  /// 房主移出成员。
+  ///
+  /// Syncplay 服务端没有踢人指令，这里用内部聊天消息通知目标客户端主动退出；
+  /// 这是「客户端自觉」级别的管理，房间本身没有密码 / 权限体系。
+  Future<void> kick(String username) async {
+    final name = username.trim();
+    if (!hosting || name.isEmpty || name == myName) return;
+    await _sendControl('kick:$name');
+    _members.remove(name);
+    _addChat('已将 $name 移出房间', system: true);
     notifyListeners();
   }
 
   void _onState(SyncplayRemoteState state) {
     // 自己的状态会被服务端广播回来，按 setBy 过滤掉，避免自己跟自己对齐。
     if (state.setBy.isNotEmpty && state.setBy == myName) return;
+    // 观众只跟随房主：其他观众的心跳 / 操作都先汇总到房主，再由房主的
+    // 广播统一分发，避免观众之间互相拉扯。房主本人要接收观众状态
+    // （暂停 / 拖动）后才能判断要不要跟随，所以只对观众侧过滤。
+    if (!hosting &&
+        hostName.isNotEmpty &&
+        state.setBy.isNotEmpty &&
+        state.setBy != hostName) {
+      return;
+    }
     remote = state;
+    _remoteAt = DateTime.now();
+    remoteStateSeq++;
     notifyListeners();
   }
 
@@ -210,8 +466,13 @@ class WatchPartyService extends ChangeNotifier {
       }
     }
     final nextName = payload ?? label;
+    _lastSetName = nextName;
+    _lastMediaName = payload ?? '';
+    _lastPosition = positionSeconds;
+    _lastPaused = paused;
     if (currentFileName != nextName || (media != null && payload == null)) {
-      currentFileName = payload == null ? label : nextName;
+      // 界面展示人话片名；编码后的地址只走协议字段，不往 UI 里塞。
+      currentFileName = label;
       unawaited(client.setFile(name: nextName));
     }
     try {
@@ -225,7 +486,44 @@ class WatchPartyService extends ChangeNotifier {
     }
   }
 
-  Future<void> leave() async {
+  /// 观众端心跳：只上报「房主状态外推后的位置」，不携带本地暂停 / 拖动。
+  ///
+  /// Syncplay 服务端 4 秒收不到 State 会踢人。心跳永远复述房主状态且不带
+  /// doSeek，房主会忽略它，因此观众的日常播放 / 缓冲抖动不会拉动房主。
+  /// 观众的显式暂停 / 拖动走 [publishActive]。
+  Future<void> publishPassive() async {
+    final client = _client;
+    final state = remote;
+    if (client == null || state == null || hosting) return;
+    try {
+      await client.publish(position: remotePositionNow, paused: state.paused);
+    } catch (e) {
+      AppLog.w('party', '观众心跳上报失败：$e');
+    }
+  }
+
+  /// 观众显式操作（暂停 / 拖动）：上报本地状态并带 doSeek 标记。
+  ///
+  /// 房主端只应用带 doSeek 的观众状态，所以「暂停 / 拖动可以影响房主」。
+  /// 观众的继续播放、退出播放不调用这里，房主不受影响。
+  Future<void> publishActive({
+    required double positionSeconds,
+    required bool paused,
+  }) async {
+    final client = _client;
+    if (client == null || !active || hosting) return;
+    try {
+      await client.publish(
+        position: positionSeconds,
+        paused: paused,
+        force: true,
+      );
+    } catch (e) {
+      AppLog.w('party', '观众操作上报失败：$e');
+    }
+  }
+
+  Future<void> leave({bool keepNotice = false}) async {
     final client = _client;
     _client = null;
     await _cancelSubs();
@@ -234,11 +532,21 @@ class WatchPartyService extends ChangeNotifier {
     joined = false;
     roomCode = '';
     remote = null;
+    _remoteAt = null;
     currentFileName = '';
     sharedMedia = null;
     _outgoingMedia = null;
     mediaSharedAutomatically = true;
     lastError = '';
+    hostName = '';
+    _members.clear();
+    chats.clear();
+    _lastSetName = '';
+    _lastMediaName = '';
+    _lastPosition = 0;
+    _lastPaused = true;
+    _lastLocalChat = '';
+    if (!keepNotice) kickedReason = '';
     AppLog.i('party', '已退出一起看');
     notifyListeners();
   }
@@ -247,9 +555,13 @@ class WatchPartyService extends ChangeNotifier {
     await _roomSub?.cancel();
     await _stateSub?.cancel();
     await _errorSub?.cancel();
+    await _chatSub?.cancel();
+    await _rosterSub?.cancel();
     _roomSub = null;
     _stateSub = null;
     _errorSub = null;
+    _chatSub = null;
+    _rosterSub = null;
   }
 
   @override
@@ -262,6 +574,21 @@ class WatchPartyService extends ChangeNotifier {
     }());
     super.dispose();
   }
+}
+
+/// 房间聊天 / 系统消息。
+class PartyChatMessage {
+  const PartyChatMessage({
+    required this.sender,
+    required this.text,
+    required this.at,
+    this.system = false,
+  });
+
+  final String sender;
+  final String text;
+  final DateTime at;
+  final bool system;
 }
 
 /// 生成一个不容易撞上的房间名。

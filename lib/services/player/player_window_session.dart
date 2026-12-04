@@ -19,6 +19,7 @@ class VodWindowSession {
     this.initialPlay,
     this.startPositionMs = 0,
     this.ephemeral = false,
+    this.loadFullDetail = false,
   });
 
   final VodDetail detail;
@@ -30,6 +31,9 @@ class VodWindowSession {
   final int startPositionMs;
   final bool ephemeral;
 
+  /// 快速起播会话只有当前一集，子窗口启动后自行补全完整选集。
+  final bool loadFullDetail;
+
   Map<String, dynamic> toJson() => {
     'detail': detail.toJson(),
     'site': site.toJson(),
@@ -39,6 +43,7 @@ class VodWindowSession {
     'initialPlay': initialPlay?.toJson(),
     'startPositionMs': startPositionMs,
     'ephemeral': ephemeral,
+    'loadFullDetail': loadFullDetail,
   };
 
   factory VodWindowSession.fromJson(Map<String, dynamic> json) =>
@@ -65,6 +70,7 @@ class VodWindowSession {
             : null,
         startPositionMs: (json['startPositionMs'] as num?)?.toInt() ?? 0,
         ephemeral: (json['ephemeral'] as bool?) ?? false,
+        loadFullDetail: (json['loadFullDetail'] as bool?) ?? false,
       );
 }
 

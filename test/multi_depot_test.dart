@@ -8,6 +8,7 @@ import 'package:kniephos/app.dart';
 import 'package:kniephos/core/net/app_http.dart';
 import 'package:kniephos/models/site_config.dart';
 import 'package:kniephos/services/cms_source.dart';
+import 'package:kniephos/services/config_parser.dart';
 import 'package:kniephos/services/jar_spider_service.dart';
 import 'package:kniephos/services/js_spider_service.dart';
 import 'package:kniephos/services/live_service.dart';
@@ -82,6 +83,16 @@ String _siteConfig(String key) => jsonEncode({
   ],
 });
 
+/// 等后台默认子仓加载完成：导入不再阻塞在第一条子仓上。
+Future<void> _waitForFirstChild(AppState app) async {
+  for (var i = 0; i < 200; i++) {
+    final profile = app.activeProfile;
+    if (profile != null && !profile.isLazy) return;
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+  fail('多仓默认子仓没有在预期时间内加载');
+}
+
 const _depotUrl = 'https://depot.example/dc.txt';
 const _aUrl = 'https://a.example/config.json';
 const _bUrl = 'https://b.example/config.json';
@@ -116,11 +127,55 @@ void main() {
     await supportDir.delete(recursive: true);
   });
 
+  test('多仓识别兼容 urls 与 sites 并存、顶层数组与外层包裹', () {
+    final withSites = ConfigParser.parse(
+      jsonEncode({
+        'sites': <dynamic>[],
+        'urls': [
+          {'name': 'A', 'url': _aUrl},
+        ],
+      }),
+    );
+    expect(withSites.multiUrls.single.name, 'A');
+
+    final asArray = ConfigParser.parse(
+      jsonEncode([
+        {'name': 'A', 'url': _aUrl},
+        {'url': _bUrl},
+      ]),
+    );
+    expect(asArray.multiUrls.length, 2);
+
+    final asMap = ConfigParser.parse(
+      jsonEncode({
+        'urls': {
+          'A': _aUrl,
+          'B': {'url': _bUrl},
+        },
+      }),
+    );
+    expect(asMap.multiUrls.map((e) => e.name), ['A', 'B']);
+
+    final wrapped = ConfigParser.parse(
+      jsonEncode({
+        'data': {
+          'urls': [
+            {'url': _aUrl},
+          ],
+        },
+      }),
+    );
+    expect(wrapped.multiUrls.single.url, _aUrl);
+  });
+
   test('多仓导入只拉取第一个子仓，其余保持未加载', () async {
     final http = _FakeHttp(_responses());
     final app = await _newApp(http);
 
     final outcome = await app.importFromUrl(_depotUrl, name: '测试多仓');
+    // 导入立即返回（不阻塞等第一条子仓），首个子仓在后台加载。
+    expect(outcome.profile.isLazy, isTrue);
+    await _waitForFirstChild(app);
 
     expect(outcome.depotChildCount, 2);
     expect(app.profiles.length, 2);
@@ -132,10 +187,39 @@ void main() {
     expect(app.depotGroups.single.children.length, 2);
   });
 
+  test('首个子仓拉取失败不影响导入，其他子仓仍可切换', () async {
+    // A 没有响应（模拟第一条订阅失联），B 正常。
+    final http = _FakeHttp({
+      _depotUrl: jsonEncode({
+        'urls': [
+          {'name': 'A', 'url': _aUrl},
+          {'name': 'B', 'url': _bUrl},
+        ],
+      }),
+      _bUrl: _siteConfig('b'),
+    });
+    final app = await _newApp(http);
+
+    final outcome = await app.importFromUrl(_depotUrl);
+    expect(outcome.depotChildCount, 2);
+    expect(outcome.profile.isLazy, isTrue);
+    expect(app.profiles.length, 2);
+
+    // 给后台失败留出时间：A 仍是未加载，但导入已经成功返回。
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    final a = app.profiles.firstWhere((p) => p.url == _aUrl);
+    expect(a.isLazy, isTrue);
+
+    final b = app.profiles.firstWhere((p) => p.url == _bUrl);
+    await app.activateProfile(b.id);
+    expect(app.config!.sites.map((s) => s.key), ['b']);
+  });
+
   test('切换到未加载子仓时才拉取该子仓', () async {
     final http = _FakeHttp(_responses());
     final app = await _newApp(http);
     await app.importFromUrl(_depotUrl);
+    await _waitForFirstChild(app);
     final b = app.profiles.firstWhere((p) => p.url == _bUrl);
     expect(b.isLazy, isTrue);
 
@@ -164,6 +248,7 @@ void main() {
     final http = _FakeHttp(_responses());
     final app = await _newApp(http);
     await app.importFromUrl(_depotUrl, name: '测试多仓');
+    await _waitForFirstChild(app);
 
     final reopened = await _newApp(_FakeHttp({}));
     reopened.profiles = reopened.store.loadProfiles();
@@ -177,6 +262,7 @@ void main() {
     final http = _FakeHttp(_responses());
     final app = await _newApp(http);
     await app.importFromUrl(_depotUrl);
+    await _waitForFirstChild(app);
     final depotId = app.depotGroups.single.id;
 
     await app.removeDepot(depotId);

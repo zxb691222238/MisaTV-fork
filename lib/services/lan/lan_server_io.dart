@@ -81,22 +81,49 @@ class LanServer {
     }
   }
 
-  /// 本机的局域网 IPv4 地址（用于界面展示，不含回环）。
+  /// 本机的局域网 IPv4 地址（用于界面展示与手动添加，不含回环）。
+  ///
+  /// Windows 上经常同时有 Hyper-V / VMware / WSL / VPN 虚拟网卡，直接取
+  /// `interfaces.first` 可能给出一个对方根本连不上的地址。这里过滤明显的
+  /// 虚拟网卡，并把 192.168 / 10 / 172.16-31 的家庭/办公网段排在前面。
   Future<List<String>> lanAddresses() async {
-    final out = <String>[];
+    final entries = <(String, String)>[];
     try {
       final interfaces = await NetworkInterface.list(
         type: InternetAddressType.IPv4,
         includeLoopback: false,
       );
       for (final item in interfaces) {
+        if (RegExp(
+          r'vEthernet|VMware|VirtualBox|Hyper-V|WSL|Docker|Tailscale|ZeroTier',
+          caseSensitive: false,
+        ).hasMatch(item.name)) {
+          continue;
+        }
         for (final address in item.addresses) {
           if (address.isLoopback) continue;
-          if (!out.contains(address.address)) out.add(address.address);
+          entries.add((item.name, address.address));
         }
       }
     } catch (_) {
       // 拿不到网卡列表时只展示 127.0.0.1。
+    }
+    int score(String ip) {
+      if (ip.startsWith('192.168.')) return 0;
+      if (ip.startsWith('10.')) return 1;
+      if (RegExp(r'^172\.(1[6-9]|2\d|3[01])\.').hasMatch(ip)) return 2;
+      if (ip.startsWith('169.254.')) return 4;
+      return 3;
+    }
+
+    entries.sort((a, b) {
+      final byScore = score(a.$2).compareTo(score(b.$2));
+      if (byScore != 0) return byScore;
+      return a.$2.compareTo(b.$2);
+    });
+    final out = <String>[];
+    for (final entry in entries) {
+      if (!out.contains(entry.$2)) out.add(entry.$2);
     }
     if (out.isEmpty) out.add('127.0.0.1');
     return out;

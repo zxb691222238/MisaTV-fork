@@ -320,7 +320,11 @@ class JsSpiderService {
     _workers.clear();
   }
 
-  Future<void> dispose() async => _disposeWorkers();
+  Future<void> dispose() async {
+    _disposeWorkers();
+    // 猫源是独立 Node 进程，退出时必须一并结束，否则 Job Object 之外还会残留。
+    await NodeCatVodService.shared.dispose();
+  }
 
   Future<_CachedScript> _scriptFor(SourceBean site) async {
     final cached = _scripts[site.api];

@@ -913,19 +913,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _showImport(BuildContext context) async {
+    // 成功提示已统一在 showImportConfigSheet 里弹出（设置页入口也能看到）。
     final outcome = await showImportConfigSheet(context);
     if (outcome == null || !context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          outcome.depotChildCount > 0
-              ? '已导入多仓「${outcome.profile.depotName}」· '
-                    '${outcome.depotChildCount} 个子仓，当前「${outcome.profile.name}」'
-              : '已导入 ${outcome.profile.name} · ${outcome.report.ok} 个可用站点'
-                    '${outcome.report.degraded > 0 ? '，${outcome.report.degraded} 个降级' : ''}',
-        ),
-      ),
-    );
     await _loadHome();
   }
 }

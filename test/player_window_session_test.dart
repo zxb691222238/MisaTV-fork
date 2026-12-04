@@ -35,6 +35,7 @@ void main() {
         ),
         startPositionMs: 1234,
         ephemeral: true,
+        loadFullDetail: true,
       ),
     );
 
@@ -55,6 +56,7 @@ void main() {
     expect(vod.initialPlay!.headers['Referer'], 'http://a/');
     expect(vod.startPositionMs, 1234);
     expect(vod.ephemeral, isTrue);
+    expect(vod.loadFullDetail, isTrue);
   });
 
   test('直播独立窗口载荷往返保留频道、分组与 EPG', () {

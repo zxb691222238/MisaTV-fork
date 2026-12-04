@@ -10,6 +10,9 @@ part of '../player_page.dart';
 /// 到本地收到已经过去了一段时间），位置已经由服务层外推到「当下」，
 /// 所以这里的容差可以比旧的 4 秒小得多。
 extension _PlayerPartyExt on _PlayerPageState {
+  /// 播放器里的一起看入口：房间成员、聊天和房主管理。
+  Future<void> _showPartyPanel() => showWatchPartySheet(context, _app);
+
   /// 播放房主分发过来的地址。
   ///
   /// 直接把地址喂给现有播放器，而不是新开页面：房间同步的是「同一集」，
@@ -18,6 +21,9 @@ extension _PlayerPartyExt on _PlayerPageState {
   Future<void> _applySharedMedia(PartyMedia media) async {
     if (_index < 0 || _index >= _episodes.length) return;
     _toast('正在播放房主分享的地址…');
+    final startMs =
+        _app.watchParty.remote?.positionDuration.inMilliseconds ??
+        media.positionMs;
     // 走 _openEpisode(play: ...) 而不是自己建 controller：换集、错误归因、
     // 首帧看门狗、中继回落这些都在那条路径上，绕过它会丢一半稳定性。
     final ok = await _openEpisode(
@@ -27,7 +33,7 @@ extension _PlayerPartyExt on _PlayerPageState {
         flag: media.flag.isEmpty ? '一起看' : media.flag,
         headers: media.headers,
       ),
-      startMs: media.positionMs,
+      startMs: startMs,
     );
     if (!ok) {
       // 网盘地址的常见失败原因是**过期**（签名有时效），不是「绑定了对方账号」。
@@ -40,11 +46,38 @@ extension _PlayerPartyExt on _PlayerPageState {
   }
 
   /// 收到房间里其他人的状态：先看有没有共享地址要播，再校正进度。
+  ///
+  /// 角色边界：
+  ///   · 观众的**暂停 / 拖动**带 doSeek 上报，房主跟随；
+  ///   · 观众的**播放 / 取消播放**不带 doSeek，房主不受影响；
+  ///   · 房主上报完整状态，观众跟随。
   void _onPartyUpdate() {
     if (!mounted) return;
     final party = _app.watchParty;
     if (!party.active) {
       _partyMismatchNotified = false;
+      return;
+    }
+    // 房主只接受观众的显式动作（暂停 / 拖动），它们带 doSeek 标记；
+    // 观众心跳、开始播放、退出播放都不带，房主一律忽略 ——
+    // 否则观众一按播放 / 一关播放器，房主就跟着动。
+    if (party.hosting) {
+      final action = party.remote;
+      if (action == null || !action.doSeek) return;
+      // 同一条状态只消费一次：聊天 / 成员变动也会触发通知，
+      // 不能拿旧动作把刚恢复播放的房主又按回暂停。
+      if (party.remoteStateSeq <= _partyActionAppliedSeq) return;
+      _partyActionAppliedSeq = party.remoteStateSeq;
+      final controller = _controller;
+      if (controller == null) return;
+      final target = action.positionDuration;
+      if ((controller.value.position - target).inMilliseconds.abs() > 400) {
+        unawaited(controller.seekTo(target));
+      }
+      // 观众暂停 → 房主暂停。继续播放不放行：何时恢复由房主决定。
+      if (action.paused && controller.value.isPlaying) {
+        unawaited(controller.pause());
+      }
       return;
     }
     // 观众拿到房主分发的播放地址：用当前播放器直接播它。
@@ -95,6 +128,11 @@ extension _PlayerPartyExt on _PlayerPageState {
   Future<void> _publishPartyState({bool force = false}) async {
     final party = _app.watchParty;
     if (!party.active) return;
+    if (!party.hosting) {
+      // 观众心跳只复述房主状态；暂停 / 拖动由 _publishPartyAction 单独上报。
+      await party.publishPassive();
+      return;
+    }
     final controller = _controller;
     final position = controller?.value.position ?? _position;
     await party.publish(
@@ -103,8 +141,23 @@ extension _PlayerPartyExt on _PlayerPageState {
       positionSeconds: position.inMilliseconds / 1000.0,
       paused: !(controller?.value.isPlaying ?? _playing),
       force: force,
-      media: _buildPartyMedia(position),
+      media: _buildPartyMedia(),
     );
+  }
+
+  /// 观众显式操作（暂停 / 拖动）上报：这类动作会真正影响房主。
+  ///
+  /// 只有暂停和拖动会走这里；继续播放、退出播放不调用，房主不受影响。
+  /// 观众在看别的集时也不上报：位置和片名对不上，会把房主拽到错误进度。
+  Future<void> _publishPartyAction({
+    required double positionSeconds,
+    required bool paused,
+  }) async {
+    final party = _app.watchParty;
+    if (!party.active || party.hosting || _live) return;
+    final file = party.currentFileName;
+    if (file.isNotEmpty && !_partyFileMatches(file)) return;
+    await party.publishActive(positionSeconds: positionSeconds, paused: paused);
   }
 
   /// 把当前这一集打包成可发给房间的载荷。
@@ -115,7 +168,7 @@ extension _PlayerPartyExt on _PlayerPageState {
   /// URL 自己身上，播放阶段通常不再校验账号 Cookie。真正会失效的是时效
   /// （几十分钟到几小时）与会话刷新，那是「可能过期」，不是「一定播不了」，
   /// 不能因此把整个网盘场景砍掉。风险由 UI 提示 + 观众侧失败提示兜住。
-  PartyMedia? _buildPartyMedia(Duration position) {
+  PartyMedia? _buildPartyMedia() {
     final play = _currentPlay;
     if (play == null || play.url.trim().isEmpty) return null;
     final url = play.url.trim();
@@ -130,7 +183,9 @@ extension _PlayerPartyExt on _PlayerPageState {
       title: _detail.name,
       episodeName: _episodeName,
       flag: _flag,
-      positionMs: position.inMilliseconds,
+      // 位置由 State 同步；这里固定 0，避免每 1.5 秒把带位置的编码串当成
+      // 「文件名变化」重新 Set 一次（协议里 file.name 是用来识别同一集的）。
+      positionMs: 0,
     );
     // 网盘直链：提醒房主有时效，观众打不开就重发一次。
     if (_partyMediaBlocked.isNotEmpty && !_partyMediaDriveNotified) {

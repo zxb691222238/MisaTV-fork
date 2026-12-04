@@ -266,31 +266,83 @@ class ConfigParser {
     );
   }
 
+  /// 解析多仓列表。真实世界里的多仓文件不总是规整的 `{urls:[...]}`：
+  ///   · 顶层直接是数组 `[{name,url}, ...]`；
+  ///   · `urls` 与 `sites: []` 同时出现（多仓作者用空 sites 占位）；
+  ///   · 外层包一层 `{data:{urls:[...]}}` / `{config:{urls:[...]}}`；
+  ///   · `urls` 是 `{名称: 地址}` 映射。
+  /// 只要确实列出了子仓就按多仓处理，交给 [AppState] 决定懒加载。
   static List<MultiConfigEntry>? parseCollection(String text) {
     try {
-      final json = trimJsonObject(text);
+      final trimmed = text.trim();
+      // trimJsonObject 会把顶层数组的 `[` / `]` 剥掉，数组型多仓必须用原文。
+      final isArray = trimmed.startsWith('[');
+      final json = isArray ? trimmed : trimJsonObject(text);
       if (json.isEmpty) return null;
-      final decoded = parseJsonLenient(json);
-      if (decoded is! Map) return null;
-      final root = Map<String, dynamic>.from(decoded);
-      if (root.containsKey('sites') ||
-          !root.containsKey('urls') ||
-          root['urls'] is! List) {
+      dynamic decoded;
+      if (isArray) {
+        try {
+          decoded = jsonDecode(json);
+        } catch (_) {
+          try {
+            decoded = jsonDecode(repairJsonFull(json));
+          } catch (_) {
+            return null;
+          }
+        }
+      } else {
+        decoded = parseJsonLenient(json);
+      }
+      dynamic raw;
+      if (decoded is List) {
+        raw = decoded;
+      } else if (decoded is Map) {
+        final root = Map<String, dynamic>.from(decoded);
+        raw = root['urls'];
+        if (raw is! List && raw is! Map) {
+          for (final wrapperKey in const ['data', 'config']) {
+            final wrapper = root[wrapperKey];
+            if (wrapper is Map &&
+                (wrapper['urls'] is List || wrapper['urls'] is Map)) {
+              raw = wrapper['urls'];
+              break;
+            }
+          }
+        }
+      } else {
         return null;
       }
       final out = <MultiConfigEntry>[];
-      for (final element in root['urls'] as List) {
-        var name = '';
+      void add(dynamic element, {String fallbackName = ''}) {
+        var name = fallbackName;
         var url = '';
         if (element is Map) {
           final m = Map<String, dynamic>.from(element);
-          name = safeString(m, 'name');
+          name = safeString(m, 'name').isNotEmpty
+              ? safeString(m, 'name')
+              : fallbackName;
           url = safeString(m, 'url');
           if (url.isEmpty) url = safeString(m, 'api');
         } else if (element is String) {
           url = element;
         }
-        if (url.isNotEmpty) out.add(MultiConfigEntry(name: name, url: url));
+        url = url.trim();
+        if (url.isNotEmpty) {
+          out.add(MultiConfigEntry(name: name.trim(), url: url));
+        }
+      }
+
+      if (raw is List) {
+        for (final element in raw) {
+          add(element);
+        }
+      } else if (raw is Map) {
+        // {名称: 地址} 或 {名称: {url: 地址}}
+        raw.forEach((key, value) {
+          add(value, fallbackName: key.toString());
+        });
+      } else {
+        return null;
       }
       return out.isEmpty ? null : out;
     } catch (_) {

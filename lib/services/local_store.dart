@@ -39,6 +39,12 @@ class LocalStore {
   static const kLiveLayoutMode = 'kniephos.liveLayoutMode';
   static const kLiveFavorites = 'kniephos.liveFavorites';
   static const kShowMovieQuotes = 'kniephos.showMovieQuotes';
+
+  /// 「允许其他设备推送到本机」的持久化开关。
+  ///
+  /// 默认关闭（与功能页文案、DEVELOPMENT 一致）：新装应用不会占用
+  /// UDP 9981 / TCP 9979；用户显式开启后长期生效，下次启动自动恢复监听。
+  static const kFlowReceiveEnabled = 'kniephos.flowReceiveEnabled';
   static const kFavorites = 'kniephos.favorites';
   static const kHistory = 'kniephos.history';
 
@@ -347,6 +353,11 @@ class LocalStore {
       !(!kIsWeb && defaultTargetPlatform == TargetPlatform.android);
   Future<void> setShowMovieQuotes(bool value) =>
       _prefs.setBool(kShowMovieQuotes, value);
+
+  /// 是否允许其他设备通过局域网找到 / 推送到本机。
+  bool get flowReceiveEnabled => _prefs.getBool(kFlowReceiveEnabled) ?? false;
+  Future<void> setFlowReceiveEnabled(bool value) =>
+      _prefs.setBool(kFlowReceiveEnabled, value);
 
   /// 清掉旧版本遗留的耗时档案（该功能已移除，避免留一份死数据）。
   Future<void> dropLegacySourceSpeed() async {

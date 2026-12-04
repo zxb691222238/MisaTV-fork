@@ -19,6 +19,8 @@ Future<void> openRawPlayback(
   String sourceKey = 'local',
   String flag = '本机',
   Map<String, String> headers = const {},
+  int startPositionMs = 0,
+  bool forceEmbedded = false,
 }) async {
   if (episodes.isEmpty) return;
   final index = initialIndex.clamp(0, episodes.length - 1);
@@ -41,7 +43,9 @@ Future<void> openRawPlayback(
       episodeIndex: index,
       episodes: episodes,
       initialPlay: PlayResult(url: episodes[index].url, headers: headers),
+      startPositionMs: startPositionMs,
       ephemeral: true,
     ),
+    forceEmbedded: forceEmbedded,
   );
 }

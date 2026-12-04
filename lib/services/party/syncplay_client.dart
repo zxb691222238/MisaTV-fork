@@ -34,6 +34,7 @@ class SyncplayClient {
   bool _closed = false;
   String _buffer = '';
   Completer<void>? _tlsWaiter;
+  Completer<void>? _helloWaiter;
 
   String? _username;
   String? _room;
@@ -48,10 +49,16 @@ class SyncplayClient {
   final _roomEvents = StreamController<SyncplayRoomEvent>.broadcast();
   final _stateEvents = StreamController<SyncplayRemoteState>.broadcast();
   final _errors = StreamController<String>.broadcast();
+  final _chatEvents = StreamController<SyncplayChatMessage>.broadcast();
+  final _rosterEvents = StreamController<List<String>>.broadcast();
 
   Stream<SyncplayRoomEvent> get roomEvents => _roomEvents.stream;
   Stream<SyncplayRemoteState> get stateEvents => _stateEvents.stream;
   Stream<String> get errors => _errors.stream;
+  Stream<SyncplayChatMessage> get chatEvents => _chatEvents.stream;
+
+  /// 房间成员列表（来自 `List` 应答；加入 / 离开事件另行补充）。
+  Stream<List<String>> get rosterEvents => _rosterEvents.stream;
 
   bool get connected => !_closed && _socket != null;
   String? get username => _username;
@@ -99,6 +106,8 @@ class SyncplayClient {
   }) async {
     _username = username;
     _room = room;
+    final waiter = Completer<void>();
+    _helloWaiter = waiter;
     await _send({
       'Hello': {
         'username': username,
@@ -106,13 +115,21 @@ class SyncplayClient {
         'version': '1.7.0',
         'features': {
           'sharedPlaylists': false,
-          'chat': false,
+          'chat': true,
           'featureList': true,
           'readiness': true,
           'managedRooms': false,
         },
       },
     });
+    try {
+      // 服务器必须先认识我们，List / State / Chat 才会被接受。
+      await waiter.future.timeout(const Duration(seconds: 12));
+    } on TimeoutException {
+      throw const SyncplayException('等待服务器 Hello 应答超时');
+    } finally {
+      if (identical(_helloWaiter, waiter)) _helloWaiter = null;
+    }
   }
 
   /// 声明本房间当前放的文件。
@@ -123,15 +140,29 @@ class SyncplayClient {
     required String name,
     double duration = 0,
     int size = 0,
+    bool force = false,
   }) async {
     if (_room == null) return;
-    if (_fileName == name) return;
+    if (_fileName == name && !force) return;
     _fileName = name;
     await _send({
       'Set': {
         'file': {'name': name, 'duration': duration, 'size': size},
       },
     });
+  }
+
+  /// 发送一条聊天消息。官方服务器 1.5+ 支持；房主 / 成员都可用。
+  Future<void> sendChat(String message) async {
+    final text = message.trim();
+    if (text.isEmpty || !connected) return;
+    await _send({'Chat': text});
+  }
+
+  /// 请求当前房间成员列表（服务器回 `List`）。
+  Future<void> requestList() async {
+    if (!connected) return;
+    await _send({'List': null});
   }
 
   Future<void> publish({
@@ -164,6 +195,8 @@ class SyncplayClient {
     await _roomEvents.close();
     await _stateEvents.close();
     await _errors.close();
+    await _chatEvents.close();
+    await _rosterEvents.close();
   }
 
   void _installHandlers(RawSocket socket) {
@@ -243,6 +276,10 @@ class SyncplayClient {
     }
 
     if (json.containsKey('Hello')) {
+      final helloWaiter = _helloWaiter;
+      if (helloWaiter != null && !helloWaiter.isCompleted) {
+        helloWaiter.complete();
+      }
       final hello = json['Hello'];
       if (hello is Map) {
         final roomMap = hello['room'];
@@ -259,6 +296,7 @@ class SyncplayClient {
         );
       }
       unawaited(_setReady());
+      unawaited(requestList());
       return;
     }
 
@@ -294,6 +332,14 @@ class SyncplayClient {
       for (final entry in users.entries) {
         final detail = entry.value;
         if (detail is! Map) continue;
+        // Set.user 可能包含其它房间的成员；只处理自己房间。
+        final roomMap = detail['room'];
+        final roomName = roomMap is Map
+            ? (roomMap['name'] ?? '').toString()
+            : '';
+        if (roomName.isNotEmpty && _room != null && roomName != _room) {
+          continue;
+        }
         final event = detail['event'];
         if (event is Map && event.isNotEmpty && !_roomEvents.isClosed) {
           _roomEvents.add(
@@ -323,11 +369,46 @@ class SyncplayClient {
       return;
     }
 
+    if (json.containsKey('Chat')) {
+      final chat = json['Chat'];
+      if (chat is Map) {
+        final text = (chat['message'] ?? '').toString();
+        if (text.isNotEmpty && !_chatEvents.isClosed) {
+          _chatEvents.add(
+            SyncplayChatMessage(
+              username: (chat['username'] ?? '').toString(),
+              message: text,
+            ),
+          );
+        }
+      } else if (chat is String && chat.isNotEmpty && !_chatEvents.isClosed) {
+        // 少数服务端直接回字符串（没有 username），按系统消息处理。
+        _chatEvents.add(SyncplayChatMessage(username: '', message: chat));
+      }
+      return;
+    }
+
+    if (json.containsKey('List')) {
+      final list = json['List'];
+      if (list is Map) {
+        final room = list[_room];
+        if (room is Map && !_rosterEvents.isClosed) {
+          _rosterEvents.add([for (final name in room.keys) name.toString()]);
+        }
+      }
+      return;
+    }
+
     if (json.containsKey('Error') && !_errors.isClosed) {
       final err = json['Error'];
-      _errors.add(
-        err is Map ? (err['message'] ?? '服务器返回错误').toString() : '服务器返回错误',
-      );
+      final text = err is Map
+          ? (err['message'] ?? '服务器返回错误').toString()
+          : '服务器返回错误';
+      final waiter = _helloWaiter;
+      if (waiter != null && !waiter.isCompleted) {
+        waiter.completeError(SyncplayException(text));
+      }
+      _errors.add(text);
     }
   }
 
@@ -422,6 +503,10 @@ class SyncplayClient {
   void _fail(String reason) {
     if (_closed) return;
     _closed = true;
+    final waiter = _helloWaiter;
+    if (waiter != null && !waiter.isCompleted) {
+      waiter.completeError(SyncplayException(reason));
+    }
     if (!_errors.isClosed) _errors.add(reason);
     final s = _socket;
     _socket = null;
@@ -429,6 +514,8 @@ class SyncplayClient {
     unawaited(_roomEvents.close());
     unawaited(_stateEvents.close());
     unawaited(_errors.close());
+    unawaited(_chatEvents.close());
+    unawaited(_rosterEvents.close());
   }
 }
 
@@ -446,6 +533,13 @@ class SyncplayRoomEvent {
   final String room;
   final String username;
   final String fileName;
+}
+
+class SyncplayChatMessage {
+  const SyncplayChatMessage({required this.username, required this.message});
+
+  final String username;
+  final String message;
 }
 
 class SyncplayRemoteState {

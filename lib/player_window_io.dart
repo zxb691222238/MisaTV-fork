@@ -269,6 +269,9 @@ class _StandalonePlayerAppState extends State<_StandalonePlayerApp>
           initialPlay: vod.initialPlay,
           startPositionMs: vod.startPositionMs,
           ephemeral: vod.ephemeral,
+          loadFullDetail: vod.loadFullDetail
+              ? () => widget.state.sourceService.detail(vod.site, vod.detail.id)
+              : null,
         ),
         onExit: widget.onExit,
         onSwitchSource: _switchSource,

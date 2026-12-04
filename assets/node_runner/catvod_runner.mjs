@@ -48,9 +48,8 @@ const entry = path.join(moduleDir, 'index.js');
 // 子进程继承 PORT / NODE_PATH：bundle 用 NODE_PATH 作为数据目录根。
 //
 // ★ 必须清掉 CATVOD_DISABLE_AUTOSTART。
-// Dart 侧为「旧契约」（由宿主手动调入口）传了这个变量，但现在的实现完全
-// 依赖 bundle 自启动：变量留着，bundle 加载完就 exit(0)，服务永不 listen，
-// Dart 侧只能等到超时 —— 用户看到的就是「转圈之后没有任何结果」。
+// 旧版宿主为「由宿主手动调入口」的旧契约传过这个变量；现在的实现完全依赖
+// bundle 自启动，变量留着，bundle 加载完就 exit(0)，服务永不 listen。
 const childEnv = { ...process.env, PORT: String(port), NODE_PATH: dataDir };
 delete childEnv.CATVOD_DISABLE_AUTOSTART;
 const child = spawn(process.execPath, [entry], {

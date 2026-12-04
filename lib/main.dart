@@ -187,13 +187,18 @@ Future<void> _bootstrap(
   // **不广播**。这样即使本机从没点过流转，别的设备也能在列表里找到它；
   // 反过来，本机点流转前不会有任何外发流量。
   //
+  // 开关持久化在 `kniephos.flowReceiveEnabled`（默认关闭，用户在功能页
+  // 显式开启后长期生效）；关闭状态下不占用 9979/9981。
+  //
   // 失败（端口被占用等）只记日志：流转不可用不该影响正常启动。
-  unawaited(
-    state.startLanSyncServer().catchError((Object e) {
-      AppLog.w('lan', '局域网接收端点启动失败（不影响启动）：$e');
-      return 0;
-    }),
-  );
+  if (state.flowReceiveWanted) {
+    unawaited(
+      state.startLanSyncServer().catchError((Object e) {
+        AppLog.w('lan', '局域网接收端点启动失败（不影响启动）：$e');
+        return 0;
+      }),
+    );
+  }
   // 老板键 / 托盘：桌面端初始化；热键被占用等情况只记日志，不影响启动。
   //
   // 注意：托盘图标**不能**在这里同步创建。Windows 上原生托盘需要窗口与消息

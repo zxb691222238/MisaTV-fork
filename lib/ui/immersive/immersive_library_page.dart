@@ -31,10 +31,8 @@ class _ImmersiveLibraryPageState extends State<ImmersiveLibraryPage> {
   @override
   void initState() {
     super.initState();
-    // 进入追片页静默检查一次收藏更新（AppState 内部 30 分钟节流）。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      unawaited(AppScope.of(context).checkFavoriteUpdates());
       _tabNodes[0].requestFocus();
     });
   }
@@ -51,6 +49,10 @@ class _ImmersiveLibraryPageState extends State<ImmersiveLibraryPage> {
     if (_tab == tab) return;
     setState(() => _tab = tab);
     _tabNodes[tab.index].requestFocus();
+    // 只在打开收藏分页时检查更新，避免进追片页就占着源站请求。
+    if (tab == LibraryTab.favorites) {
+      unawaited(AppScope.of(context).checkFavoriteUpdates());
+    }
   }
 
   /// 两个分页胶囊；横屏与窄屏共用同一份构建，避免布局分叉后行为不一致。

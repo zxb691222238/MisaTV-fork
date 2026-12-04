@@ -28,7 +28,9 @@ class _FavoritesPageState extends State<FavoritesPage> {
   @override
   void initState() {
     super.initState();
-    // 进页时静默检查一次收藏更新（AppState 内部 30 分钟节流）。
+    // 作为「追片」分页时由 LibraryPage 在切到收藏时触发，
+    // 避免 IndexedStack 预构建本页就在后台占着详情请求。
+    if (widget.embedded) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_checkUpdates());
     });
@@ -166,9 +168,9 @@ class _FavoritesPageState extends State<FavoritesPage> {
               ),
               badge: item.hasUpdate ? '有更新' : '',
               onSecondaryLongPress: () => app.requestSearch(item.name),
-              onTap: () async {
-                await app.markFavoriteSeen(item.key);
-                if (!context.mounted) return;
+              onTap: () {
+                // 先导航再清「有更新」标记：一次落盘不值得挡住进详情页。
+                unawaited(app.markFavoriteSeen(item.key));
                 if (app.isDoubanSourceKey(item.sourceKey)) {
                   app.requestSearch(item.name);
                   return;

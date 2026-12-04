@@ -24,16 +24,14 @@ class LibraryPage extends StatefulWidget {
 class _LibraryPageState extends State<LibraryPage> {
   LibraryTab _tab = LibraryTab.history;
 
-  @override
-  void initState() {
-    super.initState();
-    // 进页时静默检查一次收藏更新（AppState 内部 30 分钟节流）。
-    // 原来挂在「收藏」这个导航项被点开时，合并后进追片页就要检查：
-    // 收藏分页可能不是当前分页，但更新提示本身属于整页的信息。
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+  void _select(LibraryTab tab) {
+    if (_tab == tab) return;
+    setState(() => _tab = tab);
+    // 只在真正打开「收藏」时静默检查更新：进入追片页就查会在后台占着
+    // 源站 / 详情请求，用户马上点历史时会被拖慢。
+    if (tab == LibraryTab.favorites) {
       unawaited(AppScope.of(context).checkFavoriteUpdates());
-    });
+    }
   }
 
   @override
@@ -68,7 +66,7 @@ class _LibraryPageState extends State<LibraryPage> {
                       LibraryTab.history: app.history.length,
                       LibraryTab.favorites: app.favorites.length,
                     },
-                    onChanged: (tab) => setState(() => _tab = tab),
+                    onChanged: _select,
                   ),
                 ],
               ),

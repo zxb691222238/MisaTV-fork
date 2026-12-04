@@ -161,6 +161,10 @@ class _SearchPageState extends State<SearchPage> {
     );
   }
 
+  /// 搜索结果卡片的稳定标识：同一部片换位置时沿用原来的卡片状态。
+  String _posterKey(VodItem item) =>
+      '${item.sourceKey}\u0000${item.id}\u0000${item.name}\u0000${item.year}';
+
   void _onFocusChanged() {
     if (_focusNode.hasFocus && _controller.text.contains('@')) {
       _syncSourceOverlay();
@@ -866,38 +870,55 @@ class _SearchPageState extends State<SearchPage> {
                     ),
                     sliver: SliverGrid(
                       gridDelegate:
-                        resultGridDelegate,
-                      delegate: SliverChildBuilderDelegate((context, index) {
-                        final item = visibleItems[index];
-                        return PosterCard(
-                          item: item,
-                          showSource: true,
-                          badge: item.isFolder ? '分类' : '',
-                          onSecondaryLongPress: () =>
-                              app.requestSearch(item.name),
-                          onShowSources: item.sameFromOtherSources > 0
-                              ? () => _showVariants(item)
-                              : null,
-                          onTap: () {
-                            _hideSourceOverlay();
-                            // 网盘型加固源（如「观影」）先给云盘目录，逐层
-                            // 展开后才到资源列表，不能直接当详情打开。
-                            if (item.isFolder) {
-                              openFolderBrowse(context, item);
-                              return;
-                            }
-                            if (app.isDoubanSourceKey(item.sourceKey)) {
-                              app.requestSearch(item.name);
-                              return;
-                            }
-                            Navigator.of(context).push(
-                              MaterialPageRoute(
-                                builder: (_) => DetailPage(item: item),
-                              ),
-                            );
-                          },
-                        );
-                      }, childCount: visibleItems.length),
+                          resultGridDelegate,
+                      delegate: SliverChildBuilderDelegate(
+                        (context, index) {
+                          final item = visibleItems[index];
+                          return PosterCard(
+                            // 搜索结果是流式返回并会在每次新结果到达后重新排序；
+                            // 带稳定 key 才能让卡片跟着条目走，而不是按网格位置
+                            // 复用 —— 否则封面会在结果更新时被换成别的片子、
+                            // 重新加载时表现为整块空白。
+                            key: ValueKey(_posterKey(item)),
+                            item: item,
+                            showSource: true,
+                            badge: item.isFolder ? '分类' : '',
+                            onSecondaryLongPress: () =>
+                                app.requestSearch(item.name),
+                            onShowSources: item.sameFromOtherSources > 0
+                                ? () => _showVariants(item)
+                                : null,
+                            onTap: () {
+                              _hideSourceOverlay();
+                              // 网盘型加固源（如「观影」）先给云盘目录，逐层
+                              // 展开后才到资源列表，不能直接当详情打开。
+                              if (item.isFolder) {
+                                openFolderBrowse(context, item);
+                                return;
+                              }
+                              if (app.isDoubanSourceKey(item.sourceKey)) {
+                                app.requestSearch(item.name);
+                                return;
+                              }
+                              Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => DetailPage(item: item),
+                                ),
+                              );
+                            },
+                          );
+                        },
+                        childCount: visibleItems.length,
+                        // 结果重排时把已存在的卡片状态（已加载的封面等）
+                        // 迁移到新位置，而不是按 index 重建。
+                        findChildIndexCallback: (key) {
+                          if (key is! ValueKey<String>) return null;
+                          final index = visibleItems.indexWhere(
+                            (item) => _posterKey(item) == key.value,
+                          );
+                          return index < 0 ? null : index;
+                        },
+                      ),
                     ),
                   ),
                 const SliverToBoxAdapter(child: SizedBox(height: 30)),

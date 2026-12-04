@@ -5,6 +5,74 @@ import 'package:kniephos/services/js_spider/js_spider_script.dart';
 import 'package:kniephos/services/js_spider/node_cat_vod.dart';
 
 void main() {
+  test('猫源分区配置压平为 TVBox 根级 sites，并改写 api', () {
+    final out = flattenCatVodConfig({
+      'video': {
+        'sites': [
+          {
+            'key': 'nodejs_douban',
+            'name': '豆瓣',
+            'type': 3,
+            'api': '/spider/douban/3',
+          },
+        ],
+      },
+      'read': {'sites': []},
+      'comic': {'sites': []},
+      'music': {'sites': []},
+      'pan': {'sites': []},
+    }, 'abc123');
+
+    final sites = out['sites'] as List;
+    expect(sites, hasLength(1));
+    expect((sites.single as Map)['api'], 'nodecat://abc123/spider/douban/3');
+    // 分区键不能留在根上：ConfigParser 只认 sites / lives 等。
+    expect(out.containsKey('video'), isFalse);
+  });
+
+  test('猫源缺 api 时按 key 补 /spider/<key>/<type>', () {
+    final out = flattenCatVodConfig({
+      'config': {
+        'sites': {
+          'list': [
+            {'key': 'nodejs_wogg', 'name': '玩偶', 'type': 3},
+          ],
+        },
+      },
+    }, 'id1');
+
+    final site = (out['sites'] as List).single as Map;
+    expect(site['api'], 'nodecat://id1/spider/wogg/3');
+  });
+
+  test('多分区合并去重，并保留 parses / lives 等根级字段', () {
+    final out = flattenCatVodConfig({
+      'video': {
+        'sites': [
+          {'key': 'a', 'type': 3, 'api': '/spider/a/3'},
+          {'key': 'dup', 'type': 3, 'api': '/spider/dup/3'},
+        ],
+      },
+      'read': {
+        'sites': [
+          {'key': 'dup', 'type': 3, 'api': '/spider/dup/3'},
+          {'key': 'b', 'type': 3, 'api': '/spider/b/3'},
+        ],
+      },
+      'parses': [
+        {'name': 'p', 'type': 1, 'url': 'https://example.test/parse'},
+      ],
+      'lives': [
+        {'name': 'l', 'url': 'https://example.test/live.txt'},
+      ],
+    }, 'id2');
+
+    final sites = out['sites'] as List;
+    expect([for (final site in sites) (site as Map)['key']], ['a', 'dup', 'b']);
+    expect(out['parses'], isNotNull);
+    expect(out['lives'], isNotNull);
+  });
+
   test('nodecat 站点按 JS 蜘蛛处理，不会误判为 JAR', () {
     const site = SourceBean(
       key: 'nodejs_douban',

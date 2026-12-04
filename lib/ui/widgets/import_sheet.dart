@@ -11,7 +11,7 @@ import 'glass.dart';
 import 'name_input_dialog.dart';
 
 Future<ImportOutcome?> showImportConfigSheet(BuildContext context) async {
-  return showModalBottomSheet<ImportOutcome>(
+  final outcome = await showModalBottomSheet<ImportOutcome>(
     context: context,
     isScrollControlled: true,
     builder: (ctx) => Padding(
@@ -19,6 +19,20 @@ Future<ImportOutcome?> showImportConfigSheet(BuildContext context) async {
       child: const _ImportSheet(),
     ),
   );
+  // 所有入口（首页 / 设置）共用同一条成功提示：以前只有首页自己弹 SnackBar，
+  // 从设置里导入时转圈结束什么都不提示，看起来像没导入成功。
+  if (outcome == null || !context.mounted) return null;
+  final depot = outcome.depotChildCount > 0;
+  final message = depot
+      ? (outcome.profile.isLazy
+            ? '已导入多仓「${outcome.profile.depotName}」· '
+                  '${outcome.depotChildCount} 个子仓，正在后台加载「${outcome.profile.name}」'
+            : '已导入多仓「${outcome.profile.depotName}」· '
+                  '${outcome.depotChildCount} 个子仓，当前「${outcome.profile.name}」')
+      : '已导入 ${outcome.profile.name} · ${outcome.report.ok} 个可用站点'
+            '${outcome.report.degraded > 0 ? '，${outcome.report.degraded} 个降级' : ''}';
+  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  return outcome;
 }
 
 class _ImportSheet extends StatefulWidget {

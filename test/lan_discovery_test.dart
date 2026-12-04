@@ -38,4 +38,25 @@ void main() {
     expect(discovery.running, isTrue, reason: 'stop 只收起主动寻找，保留 socket');
     expect(discovery.active, isFalse);
   });
+  test('listenOnly 之后 start 仍能进入主动寻找（socket 复用）', () async {
+    final discovery = LanDiscovery(
+      deviceId: 'test-device-3',
+      deviceName: () => '测试机3',
+    );
+    addTearDown(discovery.dispose);
+
+    final ok = await discovery.listenOnly();
+    if (!ok) return;
+    expect(discovery.active, isFalse);
+
+    // 回归：旧实现 start() 看到 socket 已存在就直接 return，
+    // 导致「应用启动即被动监听」后，流转面板永远不广播、搜不到设备。
+    await discovery.start();
+    expect(discovery.active, isTrue);
+    expect(discovery.running, isTrue);
+
+    await discovery.stop();
+    expect(discovery.active, isFalse);
+    expect(discovery.running, isTrue);
+  });
 }
