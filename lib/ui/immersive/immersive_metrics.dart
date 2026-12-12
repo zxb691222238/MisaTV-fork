@@ -3,6 +3,8 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../../core/app_variant.dart';
+
 /// 沉浸观影模式的响应式尺寸。
 ///
 /// 这套 UI 原本按电视 / 桌面宽屏设计：左右各 56 留白、150 宽竖版海报卡片、
@@ -34,11 +36,40 @@ class ImmersiveMetrics {
   /// 矮屏：手机横屏（高度很小且横向更宽），TV 版的两行顶栏和固定底栏放不下。
   ///
   /// 只在安卓生效：桌面窗口再矮也保持原来的 TV 布局，避免影响 Windows。
-  bool get short => _isAndroid && size.height < 560 && size.width > size.height;
+  ///
+  /// **TV 版豁免**：很多安卓电视 / 盒子把 1080p 按 2 倍密度上报（逻辑 960×540），
+  /// 高度刚好低于 560，照手机矮屏处理会退化成顶栏 + 紧凑布局。电视没有遥控器
+  /// 以外的操作方式，一律按大屏走侧边栏。
+  bool get short =>
+      !kMisaTv && _isAndroid && size.height < 560 && size.width > size.height;
 
   /// 顶栏使用紧凑样式（图标 + 小字）：竖屏手机、横屏手机以及 1080p
   /// 以下的窄大屏窗口都用这一套，避免品牌区与六个 Tab 挤在一起。
   bool get chromeCompact => compact || short || size.width < 1120;
+
+  /// 大屏改用左侧导航栏：够宽且不是矮屏时，导航从顶部挪到左侧，
+  /// 内容区因此获得整幅高度，Hero 与货架不再被顶栏压住。
+  ///
+  /// 窄屏 / 矮屏（手机）继续用顶部紧凑栏，桌面窄窗口同理。
+  bool get useRail => !compact && !short && size.width >= 900;
+
+  /// 左侧导航栏收起 / 展开宽度。
+  ///
+  /// 宽度不跟字号缩放：导航栏一变宽内容区就整体重排，大屏上会很明显。
+  double get railCollapsedWidth => 76.0;
+  double get railExpandedWidth => 232.0;
+
+  double railWidth(bool expanded) =>
+      expanded ? railExpandedWidth : railCollapsedWidth;
+
+  /// 导航栏左侧的刘海 / 挖孔安全区。
+  double get railSafeLeft => padding.left;
+
+  /// 内容区左侧为导航栏预留的宽度。
+  ///
+  /// 始终按**收起态**预留：展开时导航栏覆盖在内容之上（带遮罩），
+  /// 内容区不跟着重排，避免展开 / 收起时整页跳动。
+  double get contentLeft => useRail ? railCollapsedWidth + railSafeLeft : 0.0;
 
   /// 刘海 / 挖孔在横屏时位于左右两侧，统一折算进左右留白。
   double get _sideSafe => math.max(padding.left, padding.right);
@@ -60,7 +91,11 @@ class ImmersiveMetrics {
       : (short ? topPadding + 64.0 : 78.0);
 
   /// 内容页顶部为顶栏预留的空间。
-  double get contentTop => compact || short ? topBarHeight + 8.0 : 98.0;
+  ///
+  /// 左侧导航栏模式下没有顶栏，只留一点呼吸空间；顶部栏模式沿用原值。
+  double get contentTop => useRail
+      ? topPadding + 28.0
+      : (compact || short ? topBarHeight + 8.0 : 98.0);
 
   /// Hero 文字区左右 / 底部留白。
   double get heroInset => compact ? 14.0 : (short ? 32.0 : 64.0);
@@ -71,22 +106,33 @@ class ImmersiveMetrics {
   /// 竖屏手机仍保持半屏，避免把搜索和分类入口压出首屏。
   double get heroHeight {
     if (compact && !short) return size.height * 0.48;
-    return (size.height * (short ? 0.76 : 0.68)).clamp(360.0, 720.0);
+    // 矮屏（手机横屏）：Hero 不能超过可视区。原来统一 clamp 到 420，手机横屏
+    // 只有三四百像素高，Hero 底部的主按钮直接被裁到屏幕外。
+    if (short) return (size.height - contentTop).clamp(180.0, 420.0);
+    return (size.height * 0.76).clamp(420.0, 820.0);
   }
 
+  /// Hero 标题整体缩放。
+  ///
+  /// 字号是按大屏海报定的（60–104），两三字的片名在手机横屏上就能占掉半屏，
+  /// 把下面的简介和按钮挤出可视区。`DesignedTitle` 的字号、字距、装饰线都跟着
+  /// 这个比例走；大屏保持 1（完全不变）。
+  double get heroTitleScale => compact ? 0.46 : (short ? 0.52 : 1.0);
+
   /// 竖版海报货架：宽屏略放大，聚焦时仍有完整轮廓和呼吸空间。
-  double get shelfHeight => compact ? 240.0 : (short ? 210.0 : 320.0);
+  /// 高度含焦点放大与货架上下留白。
+  double get shelfHeight => compact ? 240.0 : (short ? 210.0 : 344.0);
   double get shelfCardWidth => compact ? 112.0 : (short ? 124.0 : 168.0);
 
   /// 继续观看使用 16:9 横卡，强调剧集画面和进度，不再挤在小海报里。
   double get landscapeCardWidth => compact ? 224.0 : (short ? 248.0 : 296.0);
   double get landscapeShelfHeight =>
-      landscapeCardWidth * 9 / 16 + (compact ? 78.0 : 86.0);
+      landscapeCardWidth * 9 / 16 + (compact ? 78.0 : 104.0);
 
   /// 网格里的竖版海报卡片：宽度上限与整格高度（含片名）。
-  double get posterMaxExtent => compact ? 110.0 : (short ? 128.0 : 190.0);
-  double get cardExtent => compact ? 270.0 : (short ? 250.0 : 380.0);
-  double get categoryCardExtent => compact ? 280.0 : (short ? 260.0 : 390.0);
+  double get posterMaxExtent => compact ? 110.0 : (short ? 128.0 : 210.0);
+  double get cardExtent => compact ? 270.0 : (short ? 250.0 : 400.0);
+  double get categoryCardExtent => compact ? 280.0 : (short ? 260.0 : 410.0);
 
   /// 直播频道卡片宽度：手机占满一行，宽屏保持 232。
   double get liveTileWidth =>

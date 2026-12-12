@@ -157,6 +157,41 @@ Map<String, dynamic> flattenCatVodConfig(
   return out;
 }
 
+/// 按猫源 id 派生稳定端口：同一个猫源每次都监听同一个端口。
+///
+/// bundle 会把 `http://127.0.0.1:<端口>/imageProxy?…` 这类**自指绝对地址**写进
+/// 响应（封面、播放代理）。端口随机时，应用重启 / 脚本更新后旧地址全部失效；
+/// 端口按 id 固定后，只要进程被重新拉起，旧地址继续可用。
+///
+/// 段位 19870–19929，避开取流 JVM 的 19970–19999 与本机中继的 9978。
+@visibleForTesting
+int catVodStablePort(String id) {
+  var hash = 0;
+  for (final unit in id.codeUnits) {
+    hash = (hash * 31 + unit) & 0x7fffffff;
+  }
+  return 19870 + hash % 60;
+}
+
+/// 把 bundle 返回的、指向它自己端口的绝对地址改写成稳定的本机中继地址。
+///
+/// 改写后形如 `<中继>/nodecat/<id>/imageProxy?…`，由中继按**当前**进程端口转发，
+/// 因此地址跨重启、跨端口漂移都稳定。`relayBase` 为空时原样返回（Web / 未起中继）。
+@visibleForTesting
+String rewriteCatVodLoopbackUrls(
+  String body, {
+  required String relayBase,
+  required String id,
+  required int port,
+}) {
+  final base = relayBase.trim();
+  if (body.isEmpty || base.isEmpty || port <= 0 || id.isEmpty) return body;
+  final stable = '$base/nodecat/$id';
+  return body
+      .replaceAll('http://127.0.0.1:$port', stable)
+      .replaceAll('http://localhost:$port', stable);
+}
+
 /// CatVodOpen `dist/index.js` 的 Node.js 宿主。
 ///
 /// 这类 `.js.md5` 并不是 QuickJS 蜘蛛，而是一个完整的 Node 服务包。这里把它
@@ -182,6 +217,7 @@ class NodeCatVodService {
     'detail': '/detail',
     'search': '/search',
     'play': '/play',
+    'action': '/action',
   };
 
   static final NodeCatVodService shared = NodeCatVodService._(
@@ -198,6 +234,33 @@ class NodeCatVodService {
   final String? nodeOverride;
   final Map<String, _NodeCatProcess> _processes = {};
   final Map<String, Future<_NodeCatProcess>> _starting = {};
+
+  /// 本机中继基地址（`http://127.0.0.1:9978`），由 main 注入。
+  ///
+  /// 非空时把 bundle 返回的自指绝对地址改写成 `<中继>/nodecat/<id>/…`，
+  /// 让封面 / 播放代理地址跨进程重启保持有效。
+  String Function()? relayBaseUrl;
+
+  /// 供本机中继 `/nodecat/<id>/…` 转发用：返回该猫源当前监听端口。
+  ///
+  /// 进程没起来但本地已有脚本缓存时顺手拉起（不联网）；拿不到就返回 0。
+  Future<int> ensurePort(String id) async {
+    if (!RegExp(r'^[0-9a-f]{32}$').hasMatch(id)) return 0;
+    final ready = _processes[id];
+    if (ready != null) return ready.port;
+    try {
+      final process = await _ensureProcess(id);
+      return process.port;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  String _rewrite(String body, String id, int port) {
+    final base = relayBaseUrl?.call() ?? '';
+    if (base.isEmpty) return body;
+    return rewriteCatVodLoopbackUrls(body, relayBase: base, id: id, port: port);
+  }
 
   /// 已分配给 Node 子进程的本地端口：每个猫源独立监听，避免两份包都抢 9988。
   static final Set<int> _usedPorts = <int>{};
@@ -236,7 +299,7 @@ class NodeCatVodService {
     }
     final process = await _ensureProcess(id);
     final reply = await process.request({'op': 'config'});
-    final decoded = jsonDecode(reply.body);
+    final decoded = jsonDecode(_rewrite(reply.body, id, process.port));
     if (decoded is! Map) {
       throw SourceException('猫源 Node 服务返回的配置格式无效');
     }
@@ -266,12 +329,18 @@ class NodeCatVodService {
     if (!path.endsWith(route)) {
       path = '${path.replaceFirst(RegExp(r'/+$'), '')}$route';
     }
-    final reply = await process.request({
-      'op': 'invoke',
-      'path': path,
-      'body': _bodyFor(action, args),
-    });
-    return reply.body;
+    final reply = await process.request(
+      {'op': 'invoke', 'path': path, 'body': _bodyFor(action, args)},
+      // 这些动作是「有则用之」的兜底：真实 CatVod bundle 大量不注册对应子路由，
+      // 路由不存在（404）时按「没有结果」返回空串，不能当硬错误把首页 / 搜索拖垮。
+      // action 同理：bundle 不实现 action 时条目点击应回落到自建面板，而不是报错。
+      optional:
+          action == 'homeVod' ||
+          action == 'homeVideo' ||
+          action == 'search' ||
+          action == 'action',
+    );
+    return _rewrite(reply.body, id, process.port);
   }
 
   /// 关闭由该服务启动的 Node 进程（主要用于测试和应用退出）。
@@ -280,6 +349,22 @@ class NodeCatVodService {
     _processes.clear();
     for (final process in processes) {
       await process.close();
+    }
+  }
+
+  /// 重启指定猫源的进程：关掉当前进程并清掉缓存，下次调用重新拉起。
+  ///
+  /// 配置页（`/website`）写完 `default.db.json` 后调用 —— bundle 可能把配置缓存在
+  /// 内存里，不重启的话猫源自己的播放链路仍按旧配置走。
+  Future<void> restart(String id) async {
+    if (!RegExp(r'^[0-9a-f]{32}$').hasMatch(id)) return;
+    final process = _processes.remove(id);
+    _starting.remove(id);
+    if (process == null) return;
+    try {
+      await process.close();
+    } catch (_) {
+      // 关不掉也无妨：进程退出时会经 onExit 自己摘掉缓存。
     }
   }
 
@@ -312,6 +397,11 @@ class NodeCatVodService {
         };
       case 'live':
         return {'url': str(0), 'id': str(0)};
+      case 'action':
+        return {
+          'action': str(0),
+          'args': [str(0)],
+        };
       default:
         return {'args': args};
     }
@@ -380,7 +470,7 @@ class NodeCatVodService {
     final runtime = await _nodeRuntime();
     final data = Directory(p.join(root.path, 'data_$id'))
       ..createSync(recursive: true);
-    final port = await _freePort();
+    final port = await _stablePort(id);
     final _NodeCatProcess process;
     try {
       process = await _NodeCatProcess.start(
@@ -402,6 +492,33 @@ class NodeCatVodService {
       _processes.remove(id);
     };
     return process;
+  }
+
+  /// 优先用按 id 派生的稳定端口（同一猫源每次同端口，自指地址跨重启有效）；
+  /// 被占用时依次往后试，全部占用才退回随机空闲端口。
+  Future<int> _stablePort(String id) async {
+    final preferred = catVodStablePort(id);
+    for (var offset = 0; offset < 8; offset++) {
+      final candidate = preferred + offset;
+      if (candidate > 19929) break;
+      if (!_usedPorts.add(candidate)) continue;
+      if (await _portFree(candidate)) return candidate;
+      _usedPorts.remove(candidate);
+    }
+    return _freePort();
+  }
+
+  Future<bool> _portFree(int port) async {
+    try {
+      final socket = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        port,
+      );
+      await socket.close();
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// 让系统分配一个空闲的本地端口；关闭监听后再交给 Node。
@@ -551,6 +668,16 @@ class _NodeCatReply {
   final String body;
 }
 
+/// 一次在途请求：记录它是否属于「可选动作」。
+class _PendingRequest {
+  _PendingRequest(this.completer, this.optional);
+
+  final Completer<_NodeCatReply> completer;
+
+  /// true = 路由不存在（404）时按「没有结果」返回空串，而不是抛错。
+  final bool optional;
+}
+
 class _NodeCatProcess {
   _NodeCatProcess._(
     this.process,
@@ -567,7 +694,7 @@ class _NodeCatProcess {
 
   /// 本进程 bundle 监听的本地端口（由 Dart 侧分配，避免多份猫源抢 9988）。
   final int port;
-  final Map<int, Completer<_NodeCatReply>> _pending = {};
+  final Map<int, _PendingRequest> _pending = {};
   int _seq = 0;
   void Function()? onExit;
 
@@ -638,22 +765,29 @@ class _NodeCatProcess {
             }
             final id = (message['id'] as num?)?.toInt();
             final pending = id == null ? null : _pending.remove(id);
-            if (pending == null || pending.isCompleted) return;
+            if (pending == null || pending.completer.isCompleted) return;
             if (message['ok'] == true) {
-              pending.complete(_NodeCatReply('${message['body'] ?? ''}'));
-            } else {
-              final status = message['status'];
-              final body = '${message['body'] ?? ''}';
-              final error = '${message['error'] ?? ''}';
-              final detail = nodeCatErrorDetail(body, error);
-              pending.completeError(
-                SourceException(
-                  '猫源 Node 服务调用失败'
-                  '${status == null ? '' : '（HTTP $status）'}'
-                  '${detail.isEmpty ? '' : '：$detail'}',
-                ),
+              pending.completer.complete(
+                _NodeCatReply('${message['body'] ?? ''}'),
               );
+              return;
             }
+            final status = message['status'];
+            // 可选动作的子路由不存在：按「没有结果」处理，不抛错。
+            if (pending.optional && status == 404) {
+              pending.completer.complete(const _NodeCatReply(''));
+              return;
+            }
+            final body = '${message['body'] ?? ''}';
+            final error = '${message['error'] ?? ''}';
+            final detail = nodeCatErrorDetail(body, error);
+            pending.completer.completeError(
+              SourceException(
+                '猫源 Node 服务调用失败'
+                '${status == null ? '' : '（HTTP $status）'}'
+                '${detail.isEmpty ? '' : '：$detail'}',
+              ),
+            );
           },
           onError: (Object error) {
             _fail(error);
@@ -675,11 +809,11 @@ class _NodeCatProcess {
         SourceException('猫源 Node 服务启动失败：$error${_errorTail()}'),
       );
     }
-    final pending = List<Completer<_NodeCatReply>>.from(_pending.values);
+    final pending = List<_PendingRequest>.from(_pending.values);
     _pending.clear();
     for (final item in pending) {
-      if (!item.isCompleted) {
-        item.completeError(
+      if (!item.completer.isCompleted) {
+        item.completer.completeError(
           SourceException('猫源 Node 服务异常：$error${_errorTail()}'),
         );
       }
@@ -704,11 +838,14 @@ class _NodeCatProcess {
     }
   }
 
-  Future<_NodeCatReply> request(Map<String, dynamic> payload) async {
+  Future<_NodeCatReply> request(
+    Map<String, dynamic> payload, {
+    bool optional = false,
+  }) async {
     if (!ready.isCompleted) await ready.future;
     final id = ++_seq;
     final completer = Completer<_NodeCatReply>();
-    _pending[id] = completer;
+    _pending[id] = _PendingRequest(completer, optional);
     try {
       process.stdin.writeln(jsonEncode({'id': id, ...payload}));
       return await completer.future.timeout(

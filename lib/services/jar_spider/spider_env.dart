@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../core/logging/app_log.dart';
+
 /// 把已绑定的网盘凭据同步成 jar 系蜘蛛**期望的落盘格式**。
 ///
 /// 为什么必须有这一层：加固壳 / jar 系蜘蛛（wex、AiNew* 等家族）**不读** ext 里的
@@ -63,6 +65,16 @@ class SpiderEnv {
     '115': ['Wex_pan115_cookie', 'Wex_115_cookie'],
     'thunder': ['thunderCfg', 'Wex_thunder_token'],
     'guangya': ['Wex_GuangYa_Cache', 'Wex_guangya_token'],
+    // wex 系配置中心（PanConfig）用这些键存额外网盘的登录态（实测自 payload 常量）：
+    // 面板里手动粘贴的 Cookie 经这里写进 `NewWexFnw_preferences`，wex 蜘蛛才读得到。
+    'pan189': ['Wex_pan189_cookie'],
+    'pan123': ['Wex_123_Login'],
+    'bili': ['Wex_bili_cookie'],
+    'pan139': ['Wex_139_cookie'],
+    'pan1me': ['Wex_pan1me_cookie'],
+    'panlian': ['Wex_panlian_account'],
+    'guanying': ['Wex_guanying_cookie'],
+    'woniu': ['Wex_WoNiu4K_Cookie'],
   };
 
   static const _wexPrefsName = 'NewWexFnw_preferences';
@@ -116,6 +128,7 @@ class SpiderEnv {
 
     // 各通道互相隔离：某一个文件被 JVM 占用时，不能让其余通道也不写。
     await _guard(() => _syncWexFiles(spiderCacheDir, normalized));
+    await _guard(() => _syncAowuFiles(spiderCacheDir, normalized));
     await _guard(() => _syncWexSeed(spiderCacheDir, normalized, extra));
     await _guard(
       () => _syncPizazzFiles(
@@ -157,6 +170,50 @@ class SpiderEnv {
         File(p.join(dir.path, name)).writeAsStringSync(value, flush: true);
       }
     });
+  }
+
+  /// 通道 1b：`<spiderCache>/files/aowu/…`。
+  ///
+  /// 嗷呜系壳（`*Amns` / `Aowu`）不读 SharedPreferences，只读自己目录下的文件；
+  /// 目录与 wex 通道同名同格式，补写一份它才认得。这里**只写不删** —— 那个目录里
+  /// 还有它自己写的 `woshinidie.jar` / `database_aowu.db` / `xunlei.auth`。
+  static Future<void> _syncAowuFiles(
+    String spiderCacheDir,
+    Map<String, String> cookies,
+  ) async {
+    final dir = Directory(p.join(spiderCacheDir, 'files', 'aowu'));
+    final written = <String>[];
+    _wexFiles.forEach((provider, names) {
+      final value = cookies[provider] ?? '';
+      if (value.isEmpty) return;
+      dir.createSync(recursive: true);
+      for (final name in names) {
+        File(p.join(dir.path, name)).writeAsStringSync(value, flush: true);
+      }
+      // 嗷呜自己的凭据文件是 `<provider>.auth`（实测它的目录里有 `xunlei.auth`，
+      // 内容是 JSON）。键名不确定，多写几个它不会读的字段也不影响。
+      final escaped = value.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+      File(p.join(dir.path, '$provider.auth')).writeAsStringSync(
+        '{"cookie":"$escaped","value":"$escaped"}',
+        flush: true,
+      );
+      written.add(provider);
+    });
+    AppLog.i(
+      'jar',
+      '嗷呜凭据通道 dir=${dir.path} providers=$written '
+          'exists=${dir.existsSync()}',
+    );
+    // 把目录里现有的文件列出来：嗷呜自己的凭据文件叫什么、多大，日志里一眼可见
+    // （用户没法把目录发过来，只能靠这行日志把格式对死）。
+    if (dir.existsSync()) {
+      final listing = dir
+          .listSync()
+          .whereType<File>()
+          .map((f) => '${f.uri.pathSegments.last}(${f.lengthSync()})')
+          .join(' ');
+      AppLog.i('jar', '嗷呜目录文件: $listing');
+    }
   }
 
   /// 通道 2：SharedPreferences 种子（内置 prefs-shim 读 `<base>/shared_prefs/seed.txt`）。

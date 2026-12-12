@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../app.dart';
 import '../../models/site_config.dart';
 import '../../models/vod.dart';
+import '../spider_action_opener.dart';
 import '../widgets/app_title_bar.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/poster_card.dart';
@@ -117,11 +118,13 @@ class _FolderBrowsePageState extends State<FolderBrowsePage> {
     _load(1);
   }
 
-  void _openItem(VodItem item) {
+  Future<void> _openItem(VodItem item) async {
     if (item.isFolder) {
       _enterFolder(item);
       return;
     }
+    if (await tryHandleSpiderAction(context, item)) return;
+    if (!mounted) return;
     Navigator.of(context)
         .push(MaterialPageRoute(builder: (_) => DetailPage(item: item)));
   }

@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kniephos/app.dart';
 import 'package:kniephos/core/net/app_http.dart';
 import 'package:kniephos/models/dav.dart';
+import 'package:kniephos/models/site_config.dart';
 import 'package:kniephos/models/user_data.dart';
 import 'package:kniephos/services/cms_source.dart';
 import 'package:kniephos/services/jar_spider_service.dart';
@@ -127,6 +128,70 @@ void main() {
     final savedB = await b.saveDavServer(serverOf());
     await b.syncViaWebDav(serverId: savedB.id);
     expect(b.history.any((e) => e.name == '测试影片'), isTrue);
+  });
+
+  test('订阅自定义名称随 WebDAV 同步，对端没有该订阅时不导入', () async {
+    DavServer serverOf() => DavServer(
+      id: '',
+      name: 'local',
+      url: 'http://127.0.0.1:${server.port}/dav',
+      username: 'u',
+      password: 'p',
+    );
+
+    ConfigProfile profile({
+      required String id,
+      required String name,
+      required String url,
+      int? nameUpdatedAt,
+    }) => ConfigProfile(
+      id: id,
+      name: name,
+      url: url,
+      rawJson: '{"sites":[]}',
+      importedAt: DateTime(2026),
+      nameUpdatedAt: nameUpdatedAt,
+    );
+
+    const urlA = 'https://a.example/config.json';
+    const urlB = 'https://b.example/config.json';
+
+    final a = await _newApp();
+    final savedA = await a.saveDavServer(serverOf());
+    a.profiles = [
+      profile(id: 'p1', name: 'a.example.com', url: urlA),
+      profile(id: 'p2', name: 'b.example.com', url: urlB),
+    ];
+    await a.renameProfile('p1', '我的订阅');
+    await a.syncViaWebDav(serverId: savedA.id);
+    expect(files['/dav/MisaTV/sync.json'], contains('我的订阅'));
+
+    // 另一台设备只有同链接的自动名档案，且没有第二条链接：改名生效、不导入。
+    SharedPreferences.setMockInitialValues({});
+    final b = await _newApp();
+    final savedB = await b.saveDavServer(serverOf());
+    b.profiles = [profile(id: 'q1', name: 'a.example.com', url: urlA)];
+    final report = await b.syncViaWebDav(serverId: savedB.id);
+    expect(report.profileNamesChanged, 1);
+    expect(b.profiles.length, 1);
+    expect(b.profiles.single.name, '我的订阅');
+    expect(b.profiles.single.nameUpdatedAt, isNotNull);
+
+    // 本机改名时间更新时保留本机名字。
+    SharedPreferences.setMockInitialValues({});
+    final c = await _newApp();
+    final savedC = await c.saveDavServer(serverOf());
+    c.profiles = [
+      profile(
+        id: 'r1',
+        name: '本机新名',
+        url: urlA,
+        nameUpdatedAt: DateTime.now().millisecondsSinceEpoch + 60000,
+      ),
+    ];
+    final reportC = await c.syncViaWebDav(serverId: savedC.id);
+    expect(reportC.profileNamesChanged, 0);
+    expect(c.profiles.single.name, '本机新名');
   });
 
   testWidgets('只有一个 WebDAV 服务器时同步页自动选中，不再要求手动选择', (tester) async {

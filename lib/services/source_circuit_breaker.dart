@@ -55,9 +55,49 @@ class SourceCircuitBreaker {
   final DateTime Function() _clock;
   final Map<String, SourceCircuitRecord> _records = {};
 
+  /// 连续「请求成功但 0 条」的次数，以及已经被跳过了几轮。
+  ///
+  /// 熔断只管「失败」，但订阅里大量源对绝大多数关键词**永远 0 条**：它们每轮
+  /// 都参与，白占并发名额与网络 / JVM。达到 [emptySkipThreshold] 后先跳过，
+  /// 每 [emptyProbeEvery] 轮放行一次探测，避免彻底漏掉偶尔才出结果的源。
+  static const int emptySkipThreshold = 8;
+  static const int emptyProbeEvery = 5;
+  final Map<String, int> _emptyStreaks = {};
+  final Map<String, int> _emptySkips = {};
+
   SourceCircuitRecord? recordOf(String key) => _records[key];
 
   int failureCount(String key) => _records[key]?.failureCount ?? 0;
+
+  /// 连续多少次「成功但 0 条」。
+  int emptyStreak(String key) => _emptyStreaks[key] ?? 0;
+
+  /// 记录一次「请求成功但没有任何结果」。
+  void recordEmpty(String key) {
+    if (key.isEmpty) return;
+    _emptyStreaks[key] = (_emptyStreaks[key] ?? 0) + 1;
+    _emptySkips.remove(key);
+  }
+
+  /// 记录一次有结果：零结果计数清零。
+  void recordHit(String key) {
+    if (key.isEmpty) return;
+    _emptyStreaks.remove(key);
+    _emptySkips.remove(key);
+  }
+
+  /// 这一轮是否因为「长期零结果」跳过该源（每 [emptyProbeEvery] 轮放行一次探测）。
+  bool shouldSkipAsEmpty(String key) {
+    final streak = _emptyStreaks[key] ?? 0;
+    if (streak < emptySkipThreshold) return false;
+    final skipped = _emptySkips[key] ?? 0;
+    if (skipped >= emptyProbeEvery - 1) {
+      _emptySkips[key] = 0;
+      return false;
+    }
+    _emptySkips[key] = skipped + 1;
+    return true;
+  }
 
   bool isAvailable(String key) {
     final record = _records[key];
@@ -94,8 +134,12 @@ class SourceCircuitBreaker {
   void reset([String? key]) {
     if (key == null) {
       _records.clear();
+      _emptyStreaks.clear();
+      _emptySkips.clear();
     } else {
       _records.remove(key);
+      _emptyStreaks.remove(key);
+      _emptySkips.remove(key);
     }
   }
 
@@ -116,6 +160,7 @@ class SourceCircuitBreaker {
   /// 把已知失效的源打一遍，用户感受就是「启动后的第一次搜索特别慢」。
   String exportJsonString() => jsonEncode({
     for (final entry in _records.entries) entry.key: entry.value.toJson(),
+    if (_emptyStreaks.isNotEmpty) '__empty': _emptyStreaks,
   });
 
   void importJsonString(String raw) {
@@ -125,7 +170,16 @@ class SourceCircuitBreaker {
       final decoded = jsonDecode(text);
       if (decoded is! Map) return;
       final now = _clock();
+      // 零结果计数与失败记录分开存（健康 key 含 \u0000，不会与这个键撞名）。
+      final empty = decoded['__empty'];
+      if (empty is Map) {
+        for (final entry in empty.entries) {
+          final value = entry.value;
+          if (value is num) _emptyStreaks[entry.key.toString()] = value.toInt();
+        }
+      }
       for (final entry in decoded.entries) {
+        if (entry.key.toString() == '__empty') continue;
         final value = entry.value;
         if (value is! Map) continue;
         final record = SourceCircuitRecord.fromJson(

@@ -10,4 +10,11 @@ class FlowClient {
     required FlowPayload payload,
     Duration timeout = const Duration(seconds: 15),
   }) async => '浏览器版不支持设备流转，请使用桌面或移动端';
+
+  static Future<String?> pushProgress({
+    required String host,
+    required int port,
+    required FlowProgress progress,
+    Duration timeout = const Duration(seconds: 10),
+  }) async => '浏览器版不支持设备流转，请使用桌面或移动端';
 }

@@ -378,36 +378,138 @@ class JarSpiderAndroidService extends JarSpiderService {
     if (uri == null) return url;
     final host = uri.host.toLowerCase();
     if (host != '127.0.0.1' && host != 'localhost') return url;
-    // 只接管 /proxy 路由（对齐桌面端 spider_host.rewriteLocalProxy）：加固壳自己会
-    // 起本地 HTTP 取流服务处理 /chunk 多线程分片下载，必须保持原样由壳本地服务器响应；
-    // 若改写到进程内代理端口（只认 /proxy），播放器会拿到错误响应而 Source error。
-    if (uri.path == '/proxy') {
-      return uri.replace(host: '127.0.0.1', port: proxyPort).toString();
-    }
-    return url;
+    // 只接管**宿主代理契约**的地址（对齐桌面端 spider_host.rewriteLocalProxy）：
+    // CatVod 的 `/proxy?do=…` 或 `/proxy/<do>/…`，这些要交给进程内代理 → 蜘蛛的
+    // `proxy(Map)`。
+    //
+    // 壳自己起的本地取流服务必须原样保留：wex 的 `/chunk`、`/_catvod_owner/…`，
+    // 以及**嗷呜系壳自己的多线程代理 `/proxy?url=…&thread=…&remove=…`** —— 它不是
+    // 宿主代理契约，改写过去蜘蛛的 `proxy()` 收到不认识的参数，播放器直接
+    // 「invalid or unsupported media」（实测就是这么坏的）。
+    final path = uri.path;
+    final isHostProxy = path == '/proxy'
+        ? uri.queryParameters.containsKey('do')
+        : path.startsWith('/proxy/');
+    if (!isHostProxy) return url;
+    return uri.replace(host: '127.0.0.1', port: proxyPort).toString();
   }
 
   // ---------------------------------------------------------------------------
   // 公开接口（与桌面端 JarSpiderService 同签名，覆盖原 JVM 进程调用）
   // ---------------------------------------------------------------------------
 
+  /// 安卓预热：基类的 `warmUpSite` 走的是**桌面 JVM** 链路 —— 基类的私有
+  /// `_home` / `_invoke` 属于另一个 library，这里的同名私有方法并不会覆盖它们，
+  /// 所以安卓上预热只会报「JVM 运行时随包内置，但初始化失败」并白等一次重试。
+  /// 这里改成用插件预热一次 `homeContent`（顺带把 jar 下载 / dex 加载做完）。
+  @override
+  Future<bool> warmUpSite(
+    SourceBean site, {
+    required bool runtimeReady,
+    Duration? timeout,
+  }) async {
+    if (!site.isJarSpider) return false;
+    try {
+      await _invoke(
+        site,
+        'homeContent',
+        const [],
+      ).timeout(timeout ?? const Duration(seconds: 90));
+      AppLog.i('jar', '预热完成 ${site.key}');
+      return true;
+    } catch (e) {
+      // 预热失败不影响启动，真正打开首页时还会再试一次。
+      AppLog.i('jar', '预热跳过 ${site.key}：$e');
+      return false;
+    }
+  }
+
   @override
   Future<CmsResult> home(SourceBean site) async {
     final text = await _homeText(site);
     final body = MovieParser.parseJson(text);
     var items = MovieParser.toItems(body.movie, site.key);
-    final classes = body.classes;
-    if (items.isEmpty) {
-      final extra = await _invoke(site, 'homeVideoContent', const []);
-      if (extra.trim().isNotEmpty) {
-        final more = MovieParser.parseJson(extra);
-        final extraItems = MovieParser.toItems(more.movie, site.key);
-        if (extraItems.isNotEmpty) items = extraItems;
+    var classes = body.classes;
+    // 无条件记一行：嗷呜配置站「没有分类」这类问题只能靠原文定位，不能只在
+    // classes 为空时才记 —— 万一这段代码根本没跑到，日志里也能一眼看出来。
+    final head = text.length > 200 ? text.substring(0, 200) : text;
+    Object? decoded;
+    try {
+      decoded = jsonDecode(text);
+    } catch (_) {}
+    final keys = decoded is Map
+        ? decoded.keys.map((e) => '$e').join(',')
+        : '(非 JSON)';
+    AppLog.i(
+      'jar',
+      'home 诊断 key=${site.key} len=${text.length} classes=${classes.length} '
+          'items=${items.length} keys=[$keys] head=$head',
+    );
+    if (classes.isEmpty) {
+      // 没有分类：要么蜘蛛 homeContent(true) 只回筛选，要么回了非 JSON / 空。
+      // 再按 false 要一次，有的蜘蛛只在 filter=false 时才回分类。
+      try {
+        final alt = await _invoke(site, 'homeContent', const ['false']);
+        final altBody = MovieParser.parseJson(alt);
+        if (altBody.classes.isNotEmpty) {
+          classes = altBody.classes;
+          if (items.isEmpty) {
+            items = MovieParser.toItems(altBody.movie, site.key);
+          }
+          AppLog.i(
+            'jar',
+            'homeContent(false) 补到分类 key=${site.key} classes=${classes.length}',
+          );
+        }
+      } catch (e) {
+        AppLog.w('jar', 'homeContent(false) 失败 key=${site.key}：$e');
+      }
+    }
+    if (classes.isEmpty || items.isEmpty) {
+      // 没有分类（或没有条目）时再问一次 `homeVideoContent`：有的蜘蛛把配置入口
+      // 放在那里。和 homeContent 的条目按「名字 + action」去重合并，别丢项。
+      try {
+        final extra = await _invoke(site, 'homeVideoContent', const []);
+        if (extra.trim().isNotEmpty) {
+          final more = MovieParser.parseJson(extra);
+          final extraItems = MovieParser.toItems(more.movie, site.key);
+          if (extraItems.isNotEmpty) {
+            final merged = [...items];
+            final seen = merged.map((e) => '${e.name}|${e.action}').toSet();
+            var added = 0;
+            for (final item in extraItems) {
+              if (seen.add('${item.name}|${item.action}')) {
+                merged.add(item);
+                added++;
+              }
+            }
+            items = merged;
+            AppLog.i(
+              'jar',
+              'homeVideoContent 合并 key=${site.key} 新增=$added 合计=${items.length}',
+            );
+          }
+        }
+      } catch (e) {
+        AppLog.w('jar', 'homeVideoContent 失败 key=${site.key}：$e');
       }
     }
     if (items.isEmpty && classes.isNotEmpty) {
+      // 首页只有分类、没有条目时回落到第一个分类的内容 —— 但**必须把分类一起带回去**。
+      // 之前这里直接 `return category(...)`，分类被整个丢掉，配置站就只剩一屏条目、
+      // 一个分类标签都没有（嗷呜「网盘配置」分类就是这么消失的）。
       try {
-        return await category(site, classes.first.id, '1', const {});
+        final fallback = await category(site, classes.first.id, '1', const {});
+        if (fallback.items.isNotEmpty) {
+          return CmsResult(
+            classes: classes,
+            items: fallback.items,
+            page: fallback.page,
+            pagecount: fallback.pagecount == 0 ? 1 : fallback.pagecount,
+            total: fallback.total == 0 ? fallback.items.length : fallback.total,
+            homeFallback: true,
+          );
+        }
       } catch (_) {
         // 回退失败不影响分类浏览
       }
@@ -475,6 +577,54 @@ class JarSpiderAndroidService extends JarSpiderService {
   }
 
   @override
+  Future<String> action(SourceBean site, String action) async {
+    final text = await _invoke(site, 'action', [action]);
+    // 原始返回单独记一行：上层只打 web/msg 是否解析出来，壳返回空 / 非 JSON /
+    // web.url 不是 http(s) 时从这里能直接看出蜘蛛到底回了什么。
+    final trimmed = text.trim();
+    AppLog.i(
+      'jar',
+      'action 原文 key=${site.key} action=$action len=${text.length} '
+          'body=${trimmed.length > 300 ? trimmed.substring(0, 300) : trimmed}',
+    );
+    return text;
+  }
+
+  /// 安卓：蜘蛛自己弹原生 Android 对话框（TVBox / FongMi 语义），宿主只调一次
+  /// `action`。这里把「有没有实现 action / 调用后有没有弹出对话框」一并带回来，
+  /// 上层据此决定要不要回落自绘面板 —— 原生框已经弹出来时不能再叠一层。
+  @override
+  Future<JarActionOutcome> actionOutcome(SourceBean site, String action) async {
+    final loaded = await _ensureLoaded(site);
+    final reply = await _channel.invokeMethod<Map<dynamic, dynamic>>('invoke', {
+      'method': 'action',
+      'args': [action],
+      'className': _className(site),
+      'instanceKey': loaded.key,
+    });
+    final ok = reply?['ok'] == true;
+    if (!ok) {
+      throw SourceException(reply?['error'] ?? '蜘蛛调用失败：action');
+    }
+    final text = (reply?['data'] as String?) ?? '';
+    final outcome = JarActionOutcome(
+      text: text,
+      hasAction: reply?['hasAction'] == true,
+      dialogShown: reply?['dialogShown'] == true,
+      activityAvailable: reply?['activity'] == true,
+    );
+    final trimmed = text.trim();
+    AppLog.i(
+      'jar',
+      'action 原文 key=${site.key} action=$action len=${text.length} '
+          'hasAction=${outcome.hasAction} dialogShown=${outcome.dialogShown} '
+          'activity=${outcome.activityAvailable} '
+          'body=${trimmed.length > 300 ? trimmed.substring(0, 300) : trimmed}',
+    );
+    return outcome;
+  }
+
+  @override
   Future<PlayResult?> play(
     SourceBean site,
     String flag,
@@ -512,6 +662,13 @@ class JarSpiderAndroidService extends JarSpiderService {
         }
         AppLog.i('jar', '网盘登录态刷新后重试播放 provider=$provider');
       }
+    }
+
+    // ★ 免登录兜底：壳没取到直链（典型是没绑网盘账号）且功能页开关打开时，
+    //   用游客身份再试一次；只读分享、不转存、不写用户网盘。
+    if (result.url.trim().isEmpty) {
+      final guest = await resolveGuestDrivePlay(flag, id);
+      if (guest != null) return guest;
     }
 
     if (result.url.isNotEmpty && result.url.contains('127.0.0.1')) {

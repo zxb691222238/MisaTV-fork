@@ -2,6 +2,34 @@ import 'dart:convert';
 
 import '../relay/local_relay.dart';
 
+/// The single origin eligible for the Windows AList login bridge.
+String? alistLoginOrigin(String ext) {
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(ext);
+  } on FormatException {
+    return null;
+  }
+  if (decoded is! List) return null;
+  String? origin;
+  for (final entry in decoded) {
+    // AListSh treats this entry as subscription-wide settings, not a drive.
+    if (entry is Map && entry['type'] == 'global') continue;
+    final server = entry is Map ? entry['server'] : null;
+    final uri = server is String ? Uri.tryParse(server) : null;
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty) {
+      return null;
+    }
+    final current = uri.origin;
+    if (origin != null && current != origin) return null;
+    origin = current;
+  }
+  return origin;
+}
+
 /// 把已登录网盘 Cookie 并入蜘蛛 ext（对齐 TVBox 生态：provider 名即 ext 键名）。
 /// ext 为空或非 JSON 对象时原样返回（避免改变源作者预期的格式）。
 ///

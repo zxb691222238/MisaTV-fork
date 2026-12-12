@@ -6,6 +6,7 @@
 import '../../models/user_data.dart';
 import '../player/skip_segments.dart';
 import 'history_sync.dart';
+import 'profile_name_sync.dart';
 
 /// 一份跨设备同步包。
 class SyncBundle {
@@ -15,10 +16,14 @@ class SyncBundle {
     this.history = const HistorySyncSnapshot(),
     this.favorites = const [],
     this.skips = const {},
+    this.profileNames = const {},
   });
 
   /// 包结构版本；将来字段不兼容时用它拒绝/迁移。
-  static const int schemaVersion = 1;
+  ///
+  /// 2 = 新增 [profileNames]。读取端**不**校验版本：旧端读新包时忽略多出来的
+  /// 字段，新端读旧包时缺字段按空处理，两边都能继续同步历史 / 收藏。
+  static const int schemaVersion = 2;
 
   /// 生成时间（毫秒时间戳）。
   final int exportedAt;
@@ -32,7 +37,16 @@ class SyncBundle {
   /// 键为 `资源|集`（见 [skipStoreKey]）。
   final Map<String, SkipRecord> skips;
 
-  bool get isEmpty => history.isEmpty && favorites.isEmpty && skips.isEmpty;
+  /// 订阅「链接 → 自定义名称」映射（键为归一化地址）。
+  ///
+  /// 只同步名字，不同步订阅内容；另一端没有这条链接的订阅时不会自动导入。
+  final Map<String, ProfileNameRecord> profileNames;
+
+  bool get isEmpty =>
+      history.isEmpty &&
+      favorites.isEmpty &&
+      skips.isEmpty &&
+      profileNames.isEmpty;
 
   Map<String, dynamic> toJson() => {
     'schemaVersion': schemaVersion,
@@ -42,6 +56,9 @@ class SyncBundle {
     'favorites': favorites.map((e) => e.toJson()).toList(),
     'skips': {
       for (final entry in skips.entries) entry.key: entry.value.toJson(),
+    },
+    'profileNames': {
+      for (final entry in profileNames.entries) entry.key: entry.value.toJson(),
     },
   };
 
@@ -67,6 +84,31 @@ class SyncBundle {
         if (record != null) skips[key] = record;
       }
     }
+    final profileNames = <String, ProfileNameRecord>{};
+    final rawProfileNames = json['profileNames'];
+    if (rawProfileNames is Map) {
+      for (final entry in rawProfileNames.entries) {
+        if (profileNames.length >= kMaxProfileNameRecords) break;
+        if (entry.value is! Map) continue;
+        final record = ProfileNameRecord.fromJson(
+          Map<String, dynamic>.from(entry.value as Map),
+        );
+        if (record.updatedAt <= 0) continue;
+        final name = record.name.trim();
+        if (name.isEmpty) continue;
+        // key 用归一化地址重建：容忍手写 JSON 或其它版本把 key 写成原始地址。
+        final key = normalizeProfileUrlKey(record.url);
+        if (key.isEmpty) continue;
+        final current = profileNames[key];
+        if (current == null || record.updatedAt > current.updatedAt) {
+          profileNames[key] = ProfileNameRecord(
+            url: key,
+            name: name,
+            updatedAt: record.updatedAt,
+          );
+        }
+      }
+    }
     return SyncBundle(
       exportedAt: (json['exportedAt'] as num?)?.toInt() ?? 0,
       deviceName: (json['deviceName'] ?? '').toString(),
@@ -75,6 +117,7 @@ class SyncBundle {
           : const HistorySyncSnapshot(),
       favorites: favorites,
       skips: skips,
+      profileNames: profileNames,
     );
   }
 }
@@ -85,6 +128,7 @@ class SyncMergeReport {
     this.historyAccepted = 0,
     this.favoritesChanged = 0,
     this.skipsChanged = 0,
+    this.profileNamesChanged = 0,
     this.remoteDevice = '',
     this.pushed = false,
   });
@@ -92,19 +136,27 @@ class SyncMergeReport {
   final int historyAccepted;
   final int favoritesChanged;
   final int skipsChanged;
+
+  /// 因同步而改名的订阅数量。
+  final int profileNamesChanged;
+
   final String remoteDevice;
 
   /// 是否已经把合并后的数据写回远端（WebDAV）。
   final bool pushed;
 
   bool get hasChanges =>
-      historyAccepted > 0 || favoritesChanged > 0 || skipsChanged > 0;
+      historyAccepted > 0 ||
+      favoritesChanged > 0 ||
+      skipsChanged > 0 ||
+      profileNamesChanged > 0;
 
   SyncMergeReport copyWith({String? remoteDevice, bool? pushed}) =>
       SyncMergeReport(
         historyAccepted: historyAccepted,
         favoritesChanged: favoritesChanged,
         skipsChanged: skipsChanged,
+        profileNamesChanged: profileNamesChanged,
         remoteDevice: remoteDevice ?? this.remoteDevice,
         pushed: pushed ?? this.pushed,
       );
@@ -115,6 +167,9 @@ class SyncMergeReport {
     if (historyAccepted > 0) parts.add('历史 $historyAccepted 条');
     if (favoritesChanged > 0) parts.add('收藏 $favoritesChanged 条');
     if (skipsChanged > 0) parts.add('片头片尾 $skipsChanged 条');
+    if (profileNamesChanged > 0) {
+      parts.add('订阅名称 $profileNamesChanged 条');
+    }
     return '已合并 ${parts.join('、')}';
   }
 }

@@ -115,6 +115,9 @@ class JvmRuntime {
     'assets/jvm/okhttp4-compat.jar': 'shims/okhttp4-compat.jar',
     'assets/jvm/native-bridge.jar': 'shims/native-bridge.jar',
     'assets/jvm/spider-host.jar': 'shims/spider-host.jar',
+    // 还原 DEX 里超过 class 常量池 UTF8 上限（65535 字节）的字符串常量：
+    // 宿主先把它们换成占位符让 dex2jar 通过，转换后由它用 StringBuilder 分片拼回。
+    'assets/jvm/bigstr-repair.jar': 'shims/bigstr-repair.jar',
     // 宿主代理兜底：载荷只有 ProxyOrigin、没有 spider.Proxy 时（wex / fty 海绵等），
     // 由宿主按需前置到 tvbox.shellShimClasses，把 /proxy 转发给 ProxyOrigin。
     'assets/jvm/proxy-bridge.jar': 'shims/proxy-bridge.jar',
@@ -195,7 +198,7 @@ class JvmRuntime {
 
   /// 内置兼容层版本号：改了 assets/jvm 里的 jar（stubs / shell-shim / SpiderHost…）就 +1。
   /// 已安装目录只有在版本号变化时才整体刷新，避免每次启动都读一遍 5MB 资产。
-  static const _shimsRev = 15;
+  static const _shimsRev = 17;
 
   /// 老安装目录升级：把随包内置的兼容层刷新到当前版本（运行中的 JVM 占用时下次再试）。
   Future<void> ensureShims() async {

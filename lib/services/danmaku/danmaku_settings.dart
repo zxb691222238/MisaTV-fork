@@ -31,6 +31,7 @@ class DanmakuSettings {
     required this.offset,
     required this.endpoints,
     this.blockWords = const [],
+    this.partyChatSpeed = 48,
   });
 
   /// 默认值：弹幕关闭、全屏、24px、0.85 透明度、全量密度、110px/s、无偏移；仅炊烟袅袅启用。
@@ -106,6 +107,10 @@ class DanmakuSettings {
       offset: _asDouble(raw['offset']) ?? fallback.offset,
       endpoints: endpoints,
       blockWords: _parseBlockWords(raw['blockWords']),
+      partyChatSpeed:
+          (_asDouble(raw['partyChatSpeed']) ?? fallback.partyChatSpeed)
+              .clamp(20.0, 200.0)
+              .toDouble(),
     );
   }
 
@@ -123,6 +128,9 @@ class DanmakuSettings {
   /// 弹幕屏蔽词：普通关键词（包含即屏蔽）或 `/正则/`（不区分大小写）。
   final List<String> blockWords;
 
+  /// 一起看聊天浮窗弹幕的滚动速度（像素/秒）。默认 48（原 96 的一半，便于读完）。
+  final double partyChatSpeed;
+
   Map<String, dynamic> toJson() => {
     'enabled': enabled,
     'regionRatio': regionRatio,
@@ -134,6 +142,7 @@ class DanmakuSettings {
     'endpoints': [for (final e in endpoints) e.toJson()],
     'endpointsRev': danmakuEndpointsRev,
     'blockWords': blockWords,
+    'partyChatSpeed': partyChatSpeed,
   };
 
   String toJsonString() => jsonEncode(toJson());
@@ -148,6 +157,7 @@ class DanmakuSettings {
     double? offset,
     List<DanmakuEndpoint>? endpoints,
     List<String>? blockWords,
+    double? partyChatSpeed,
   }) {
     return DanmakuSettings(
       enabled: enabled ?? this.enabled,
@@ -159,6 +169,7 @@ class DanmakuSettings {
       offset: offset ?? this.offset,
       endpoints: endpoints ?? this.endpoints,
       blockWords: blockWords ?? this.blockWords,
+      partyChatSpeed: partyChatSpeed ?? this.partyChatSpeed,
     );
   }
 }

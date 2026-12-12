@@ -47,7 +47,6 @@ jobs:
         run: flutter pub get
 
       - name: 格式检查
-        continue-on-error: true
         # 全仓已统一为 `dart format` 风格（提交 c9ecbc7 一次性重排了 252 个文件）。
         # 这一步防止格式债务重新积累：有文件没格式化就直接失败。
         #
@@ -185,7 +184,7 @@ jobs:
             }
           }
           Copy-Item -Path $rt -Destination $stage -Recurse -Force
-          $zip = "MisaTV-windows-x64.zip"
+          $zip = "MisaTV-1.6.0-windows-x64.zip"
           if (Test-Path $zip) { Remove-Item $zip -Force }
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
           # 断言：包里不能出现 userdata，防止排除逻辑失效后静默上线。
@@ -208,8 +207,8 @@ jobs:
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: MisaTV-windows-x64
-          path: MisaTV-windows-x64.zip
+          name: MisaTV-1.6.0-windows-x64
+          path: MisaTV-1.6.0-windows-x64.zip
           if-no-files-found: error
           retention-days: 14
 
@@ -225,7 +224,7 @@ jobs:
           if [ -z "$TAG" ]; then TAG=$INPUT_TAG; fi
           if [ -z "$TAG" ]; then echo '::error::没有可用的 release tag'; exit 1; fi
           echo "upload to release: $TAG"
-          gh release upload "$TAG" "MisaTV-windows-x64.zip" --clobber
+          gh release upload "$TAG" "MisaTV-1.6.0-windows-x64.zip" --clobber
 
       - name: 失败时打印诊断
         if: failure()

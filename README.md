@@ -80,6 +80,7 @@ Linux 目前没有 Flutter runner 或发布包；更新器只会选择明确标�
 - [X] 播放增强：弹幕（28 个内置接口 + 自定义）、外挂字幕（SubtitleCat / assrt / 自定义 API）、设备流转、外部播放器（PotPlayer / VLC / mpv / MPC-HC / 自定义 exe）
 - [X] 本地中继 `127.0.0.1:9978`：UA / Referer / Cookie 注入、m3u8 分片与密钥递归改写、可选去广告、网盘直链、WebDAV Basic、BT Range 取流
 - [X] 网盘：夸克 / UC / 百度网页扫码登录（WebView2），115 / 哔哩手动粘贴 Cookie，Cookie 注入 jar 系蜘蛛，夸克 `/member` 会话刷新；哔哩 Cookie 为可选增强，不配也能播 360P / 480P
+- [X] 网盘免登录直链（功能页开关，默认关）：没绑夸克 / UC 账号时用游客身份解析分享并播放，只读分享、不转存；限速更狠且接口无保障，按需开启
 - [X] 磁力（BT）：内置 aria2c sidecar，边下边播、按体积与集名选片、`/bt` piece 门控
 - [X] 直播：TXT / M3U / JSON 订阅与 type=3 直播蜘蛛，分组与多线路、EPG（节目单 / 当前下一档 / 直播回看）、导出 TXT / M3U
 - [X] TVBus P2P 直播（Android）：按直播源 `core.so` 下载 Go 引擎并播放 `tvbus://` 频道；Java 包装随 APK，Go 引擎不随包

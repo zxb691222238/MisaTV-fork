@@ -7,7 +7,6 @@ import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../app.dart';
-import '../../core/app_variant.dart';
 import '../../core/app_version.dart';
 import '../../core/logging/app_log.dart';
 import '../../core/net/proxy_config.dart';
@@ -22,7 +21,6 @@ import '../../models/user_data.dart';
 import '../../services/artwork/artwork_service.dart';
 import '../../services/artwork/tmdb_auth.dart';
 import '../../services/backup_data.dart';
-import '../../services/boss_key/boss_key_service.dart';
 import '../../services/bundled_runtime.dart';
 import '../../services/update/update_service.dart';
 import '../../services/danmaku/danmaku_endpoints.dart';
@@ -49,6 +47,7 @@ import '../widgets/glass.dart';
 import '../widgets/import_sheet.dart';
 import '../widgets/name_input_dialog.dart';
 import '../widgets/repo_picker.dart';
+import '../widgets/special_thanks.dart';
 import '../widgets/uc_tv_login_dialog.dart';
 import '../widgets/update_dialog.dart';
 import '../widgets/xunlei_login_dialog.dart';
@@ -1425,15 +1424,14 @@ class SettingsPageState extends State<SettingsPage> {
                           contentPadding: EdgeInsets.zero,
                         ),
                         SwitchListTile.adaptive(
-                          value: app.playerSettings.incognito,
+                          value: app.playerSettings.miniWindowDragAnywhere,
                           onChanged: (v) => app.setPlayerSettings(
-                            app.playerSettings.copyWith(incognito: v),
+                            app.playerSettings.copyWith(
+                              miniWindowDragAnywhere: v,
+                            ),
                           ),
-                          title: const Text('无痕模式'),
-                          subtitle: const Text(
-                            '所有播放都不写入观看历史、不保存断点进度；'
-                            '播放器内仍可对单次播放临时关闭',
-                          ),
+                          title: const Text('允许拖动小窗'),
+                          subtitle: const Text('小窗模式下按住画面即可拖动窗口；关闭时只有顶栏能拖'),
                           contentPadding: EdgeInsets.zero,
                         ),
                         ListTile(
@@ -1467,6 +1465,18 @@ class SettingsPageState extends State<SettingsPage> {
                               );
                             },
                           ),
+                        ),
+                        SwitchListTile.adaptive(
+                          value: app.playerSettings.chromeOnMouseMove,
+                          onChanged: (v) => app.setPlayerSettings(
+                            app.playerSettings.copyWith(chromeOnMouseMove: v),
+                          ),
+                          title: const Text('鼠标移动唤出控制栏'),
+                          subtitle: const Text(
+                            '移动鼠标就显示顶栏 / 底栏，静止几秒后自动收起；'
+                            '关闭后需要单击画面才唤出',
+                          ),
+                          contentPadding: EdgeInsets.zero,
                         ),
                         SwitchListTile.adaptive(
                           value: app.playerSettings.m3u8Purify,
@@ -1948,108 +1958,6 @@ class SettingsPageState extends State<SettingsPage> {
                       ),
                     ),
                   ],
-                  if (!kIsWeb) ...[
-                    const SizedBox(height: 16),
-                    _Section(
-                      title: '性能',
-                      icon: Icons.speed_rounded,
-                      collapsible: true,
-                      initiallyExpanded: false,
-                      trailing: Text(
-                        app.playerSettings.jsWorkerPool ||
-                                app.playerSettings.keepSpiderHosts
-                            ? '已开启'
-                            : '默认',
-                        style: theme.textTheme.labelSmall,
-                      ),
-                      summary: Text(
-                        'JS 并行：${app.playerSettings.jsWorkerPool ? '开' : '关'}'
-                        ' · JVM 保温：${app.playerSettings.keepSpiderHosts ? '开' : '关'}',
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: theme.colorScheme.onSurface.withValues(
-                            alpha: 0.45,
-                          ),
-                        ),
-                      ),
-                      child: Column(
-                        children: [
-                          SwitchListTile.adaptive(
-                            value: app.playerSettings.jsWorkerPool,
-                            onChanged: (v) => app.setPlayerSettings(
-                              app.playerSettings.copyWith(jsWorkerPool: v),
-                            ),
-                            title: const Text('JS 蜘蛛并行（实验）'),
-                            subtitle: const Text(
-                              '多 JS 源同时搜索 / 浏览时最多使用 3 个 QuickJS 执行器，'
-                              '避免所有请求排在一个 isolate 里；更占内存，默认关闭',
-                            ),
-                            contentPadding: EdgeInsets.zero,
-                          ),
-                          Text(
-                            '开启后每个执行器使用独立的脚本本地存储文件。'
-                            '如果某个 JS 源依赖 local 里的长期状态，切换开关后可能需要重新初始化一次。',
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: theme.colorScheme.onSurface.withValues(
-                                alpha: 0.5,
-                              ),
-                              height: 1.5,
-                            ),
-                          ),
-                          const Divider(height: 24),
-                          SwitchListTile.adaptive(
-                            value: app.playerSettings.keepSpiderHosts,
-                            onChanged: (v) => app.setPlayerSettings(
-                              app.playerSettings.copyWith(keepSpiderHosts: v),
-                            ),
-                            title: const Text('常驻 JVM 保温（实验）'),
-                            subtitle: const Text(
-                              '搜索 / 浏览结束后保留 JVM 取数进程 2 分钟，减少再次冷启动；'
-                              '更占内存，默认关闭',
-                            ),
-                            contentPadding: EdgeInsets.zero,
-                          ),
-                          const Divider(height: 24),
-                          _SpiderPoolSizeTile(app: app),
-                        ],
-                      ),
-                    ),
-                  ],
-                ],
-                if (_pageIndex == _safetyPage) ...[
-                  _Section(
-                    title: '隐私与快捷键',
-                    icon: Icons.keyboard_outlined,
-                    collapsible: true,
-                    initiallyExpanded: false,
-                    trailing: Text(
-                      bossKeyLabel(app.playerSettings.bossKey),
-                      style: theme.textTheme.labelSmall,
-                    ),
-                    summary: Text(
-                      isBossKeySet(app.playerSettings.bossKey)
-                          ? '老板键 ${bossKeyLabel(app.playerSettings.bossKey)}：暂停并收进托盘'
-                          : '老板键未设置：不占用全局热键',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: theme.colorScheme.onSurface.withValues(
-                          alpha: 0.45,
-                        ),
-                      ),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        _ActionRow(
-                          icon: Icons.keyboard_outlined,
-                          title: '老板键',
-                          subtitle: isBossKeySet(app.playerSettings.bossKey)
-                              ? '${bossKeyLabel(app.playerSettings.bossKey)}'
-                                    ' · 暂停视频并收进托盘；沉浸观影模式下不生效'
-                              : '未设置 · 默认不占用任何全局热键，点此选择组合',
-                          onTap: () => _openBossKeySettings(context, app),
-                        ),
-                      ],
-                    ),
-                  ),
                 ],
                 if (_pageIndex == _accountPage) ...[
                   if (!kIsWeb) const SizedBox(height: 16),
@@ -2188,6 +2096,40 @@ class SettingsPageState extends State<SettingsPage> {
                                   await AppLog.openDirectory();
                                 },
                         ),
+                        if (!kIsWeb &&
+                            defaultTargetPlatform ==
+                                TargetPlatform.android) ...[
+                          const SizedBox(height: 8),
+                          _ActionRow(
+                            icon: Icons.share_rounded,
+                            title: '发送最新日志',
+                            subtitle: '拉起系统分享，自己选用哪个应用把日志发出去',
+                            onTap: AppLog.directory.isEmpty
+                                ? null
+                                : () async {
+                                    try {
+                                      final sent =
+                                          await AppLog.shareLatestLog();
+                                      if (!context.mounted) return;
+                                      if (sent == false) {
+                                        ScaffoldMessenger.of(context)
+                                            .showSnackBar(
+                                              const SnackBar(
+                                                content: Text('暂无可发送的日志文件'),
+                                              ),
+                                            );
+                                      }
+                                    } catch (e) {
+                                      if (!context.mounted) return;
+                                      ScaffoldMessenger.of(
+                                        context,
+                                      ).showSnackBar(
+                                        SnackBar(content: Text('发送日志失败：$e')),
+                                      );
+                                    }
+                                  },
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -2280,6 +2222,10 @@ class SettingsPageState extends State<SettingsPage> {
                             ),
                           ],
                         ),
+                        const SizedBox(height: 16),
+                        const Divider(height: 1),
+                        const SizedBox(height: 16),
+                        const SpecialThanksSection(),
                       ],
                     ),
                   ),
@@ -2330,27 +2276,15 @@ const _allSettingsPages = <(IconData, String)>[
   (Icons.video_library_outlined, '内容与订阅'),
   (Icons.play_circle_outline_rounded, '播放与外观'),
   (Icons.cloud_outlined, '网盘与数据'),
-  (Icons.shield_outlined, '安全与关于'),
+  (Icons.info_outline_rounded, '关于'),
 ];
 
-/// TV 版只留两个分页。
+/// 分页条要显示的 (真实下标, 图标, 标题)。
 ///
-/// 砍掉的两页在电视上没有意义：
-///   · 「安全与关于」= R18 过滤密码 + 老板键 —— TV 没人用老板键；
-///   · 「播放与外观」= 主题色 / 字号 / 快捷键 / 性能调参 —— 遥控器上很难操作，
-///     而且 TV 的外观基本是固定的深色大屏。
-///
-/// 注意这里用**索引映射**而不是直接改 `_settingsPages`：
-/// 页面重建时 `_pageIndex` 是真实下标（0/1/2/3），只有分页条上的显示项被过滤，
-/// 否则点「网盘与数据」会跳到「播放与外观」的内容。
-const List<int> _tvVisiblePages = <int>[0, 2];
-
-/// 当前构建下分页条要显示的 (真实下标, 图标, 标题)。
+/// TV 版 / 沉浸观影模式不再走这个页面（见 `immersive_settings_page.dart`），
+/// 所以这里不需要任何按构建裁剪的逻辑。
 List<(int, IconData, String)> get _visibleSettingsPages => [
-  for (final i
-      in kMisaTv
-          ? _tvVisiblePages
-          : List<int>.generate(_allSettingsPages.length, (x) => x))
+  for (var i = 0; i < _allSettingsPages.length; i++)
     (i, _allSettingsPages[i].$1, _allSettingsPages[i].$2),
 ];
 

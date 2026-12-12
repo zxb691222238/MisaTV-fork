@@ -6,7 +6,9 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kniephos/models/site_config.dart';
+import 'package:kniephos/models/vod.dart';
 import 'package:kniephos/services/js_spider/node_cat_vod.dart';
+import 'package:kniephos/services/relay/local_relay.dart';
 import 'package:path/path.dart' as p;
 
 void main() {
@@ -89,6 +91,16 @@ http.createServer((req, res) => {
     final home = jsonDecode(await service.invoke(site, 'home', const []));
     expect((home as Map)['class'], hasLength(1));
 
+    // 可选动作的子路由不存在（404）时返回空串，不抛错：真实猫源 bundle 大量
+    // 不注册 homeVod / search，抛错会把首页 / 搜索整页拖垮。
+    expect(await service.invoke(site, 'homeVod', const []), isEmpty);
+    expect(await service.invoke(site, 'search', const ['关键词']), isEmpty);
+    // 必需动作仍然要报错，不能被当成「没有结果」。
+    await expectLater(
+      service.invoke(site, 'category', const ['tid', '1', true, {}]),
+      throwsA(isA<SourceException>()),
+    );
+
     source = fakeBundle(
       '[{"type_id":"movie","type_name":"电影"},'
       '{"type_id":"series","type_name":"剧集"}]',
@@ -97,6 +109,184 @@ http.createServer((req, res) => {
     await service.loadConfig(url);
     final refreshed = jsonDecode(await service.invoke(site, 'home', const []));
     expect((refreshed as Map)['class'], hasLength(2));
+  });
+
+  test('bundle 自指地址改写成中继路由，并可经中继取回', () async {
+    final node = await _findNode();
+    if (node == null) {
+      markTestSkipped('测试机未安装 Node.js');
+      return;
+    }
+    final root = await Directory.systemTemp.createTemp(
+      'kniephos-catvod-relay-',
+    );
+    // 真实猫源会把「指向自己端口的绝对地址」写进响应（封面 / 播放代理）。
+    const source = '''
+import http from 'node:http';
+
+const PORT = Number(process.env.PORT || 9988);
+const config = {video: {sites: [{
+  key: 'demo', name: '演示源', type: 3, api: '/spider/demo/3', searchable: 1
+}]}};
+
+http.createServer((req, res) => {
+  if (req.url === '/config') {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(config));
+    return;
+  }
+  if (req.url === '/spider/demo/3/home') {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({
+      class: [], list: [],
+      self: 'http://127.0.0.1:' + PORT + '/imageProxy?url=a'
+    }));
+    return;
+  }
+  if (req.url.startsWith('/imageProxy')) {
+    res.end('IMAGE-BYTES');
+    return;
+  }
+  res.statusCode = 404;
+  res.end('{}');
+}).listen(PORT, '127.0.0.1');
+''';
+    final checksum = md5.convert(utf8.encode(source)).toString();
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((request) async {
+      if (request.uri.path.endsWith('.md5')) {
+        request.response.write(checksum);
+      } else {
+        request.response.add(utf8.encode(source));
+      }
+      await request.response.close();
+    });
+    final service = NodeCatVodService.forTesting(root: root, node: node);
+    await LocalRelay.instance.start(
+      fileRoot: root.path,
+      driveTokens: () => const {},
+      rules: () => const [],
+      purifyEnabled: () => false,
+      catVodPort: (id) => service.ensurePort(id),
+    );
+    service.relayBaseUrl = () => LocalRelay.instance.baseUrl;
+    addTearDown(() async {
+      await service.dispose();
+      await LocalRelay.instance.stop();
+      await server.close(force: true);
+      await root.delete(recursive: true);
+    });
+
+    HttpOverrides.global = null;
+    final url = 'http://127.0.0.1:${server.port}/index.js.md5';
+    final text = await service.loadConfig(url);
+    final site = SourceBean.fromJson(
+      Map<String, dynamic>.from(
+        (jsonDecode(text) as Map<String, dynamic>)['sites'].first as Map,
+      ),
+    );
+
+    final home = jsonDecode(await service.invoke(site, 'home', const []));
+    final self = (home as Map)['self'] as String;
+    // 地址不再绑定随机端口，而是稳定的中继路由。
+    expect(self, startsWith('${LocalRelay.instance.baseUrl}/nodecat/'));
+    expect(self, contains('/imageProxy?url=a'));
+
+    // 经中继取回：即使此刻进程端口与写进地址时不同也能拿到内容。
+    final client = HttpClient();
+    try {
+      final request = await client.getUrl(Uri.parse(self));
+      final response = await request.close();
+      final body = await response.transform(utf8.decoder).join();
+      expect(response.statusCode, 200);
+      expect(body, 'IMAGE-BYTES');
+    } finally {
+      client.close(force: true);
+    }
+  });
+
+  test('新式猫源（CJS 导出 start/stop）由宿主调用 start() 后导入', () async {
+    final node = await _findNode();
+    if (node == null) {
+      markTestSkipped('测试机未安装 Node.js');
+      return;
+    }
+    final root = await Directory.systemTemp.createTemp('kniephos-catpaw-test-');
+    // 新一代猫源（CatPaw / panzy）：bundle 是 CJS，导出 {start, stop}，**绝不自
+    // 启动**，而且只认 DEV_HTTP_PORT / DEV_HTTP_HOST（不读 PORT）。宿主必须
+    // require 之后调用 start()，否则服务永远不 listen —— 表现为导入一直转圈。
+    const source = '''
+const http = require('node:http');
+
+let server = null;
+
+function start() {
+  return new Promise((resolve) => {
+    server = http.createServer((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/config') {
+        res.end(JSON.stringify({video: {sites: [{
+          key: 'demo', name: '演示源', type: 3, api: '/spider/demo/3',
+          searchable: 1, quickSearch: 1
+        }]}}));
+        return;
+      }
+      if (req.url === '/spider/demo/3/home') {
+        res.end(JSON.stringify({
+          class: [{type_id: 'movie', type_name: '电影'}], list: []
+        }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    }).listen(
+      Number(process.env.DEV_HTTP_PORT || 0),
+      process.env.DEV_HTTP_HOST || '127.0.0.1',
+      resolve
+    );
+  });
+}
+
+function stop() {
+  return new Promise((resolve) => {
+    if (!server) { resolve(); return; }
+    server.close(() => resolve());
+  });
+}
+
+module.exports = { start, stop };
+''';
+    final checksum = md5.convert(utf8.encode(source)).toString();
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((request) async {
+      if (request.uri.path.endsWith('.md5')) {
+        request.response.write(checksum);
+      } else {
+        request.response.add(utf8.encode(source));
+      }
+      await request.response.close();
+    });
+    final service = NodeCatVodService.forTesting(root: root, node: node);
+    addTearDown(() async {
+      await service.dispose();
+      await server.close(force: true);
+      await root.delete(recursive: true);
+    });
+
+    HttpOverrides.global = null;
+    final url = 'http://127.0.0.1:${server.port}/index.js.md5';
+    final text = await service.loadConfig(url);
+    final config = jsonDecode(text) as Map<String, dynamic>;
+    final sites = config['sites'] as List;
+    expect(sites, hasLength(1));
+    final site = SourceBean.fromJson(
+      Map<String, dynamic>.from(sites.first as Map),
+    );
+    expect(site.api, startsWith('nodecat://'));
+    expect(site.api, endsWith('/spider/demo/3'));
+
+    final home = jsonDecode(await service.invoke(site, 'home', const []));
+    expect((home as Map)['class'], hasLength(1));
   });
 }
 

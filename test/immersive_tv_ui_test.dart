@@ -85,21 +85,21 @@ Widget _wrap(AppState app, Widget home) => AppScope(
 );
 
 Future<void> _surface(WidgetTester tester, Size size) async {
+  // 只调 setSurfaceSize 不会改 MediaQuery（它来自 View 的物理尺寸），
+  // 响应式断点取的是 MediaQuery，所以两边都要设。
+  tester.view.devicePixelRatio = 1.0;
+  tester.view.physicalSize = size;
   await tester.binding.setSurfaceSize(size);
-  addTearDown(() => tester.binding.setSurfaceSize(null));
+  addTearDown(() async {
+    await tester.binding.setSurfaceSize(null);
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
 }
 
 FocusNode _focusUnder(WidgetTester tester, Finder item) {
   final focus = find.descendant(of: item, matching: find.byType(Focus)).first;
   return tester.widget<Focus>(focus).focusNode!;
-}
-
-Finder _navLabel(WidgetTester tester, String label) {
-  final tab = find.ancestor(
-    of: find.text(label),
-    matching: find.byType(ImmersiveFocusable),
-  );
-  return find.descendant(of: tab.first, matching: find.text(label));
 }
 
 void main() {
@@ -209,42 +209,46 @@ void main() {
     expect(taps, 1);
   });
 
-  testWidgets('沉浸导航支持方向键和确定键，空闲隐藏行为按 TV 模式分流', (tester) async {
+  testWidgets('沉浸导航支持方向键和确定键，左侧栏按焦点展开、空闲收起', (tester) async {
     final app = await _app();
     await _surface(tester, const Size(1920, 1080));
     await tester.pumpWidget(_wrap(app, const ImmersiveShell()));
     await tester.pump();
 
     expect(FocusManager.instance.primaryFocus?.debugLabel, 'immersive-tab-0');
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    // 左侧栏是竖排：上下键在导航项之间移动。
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pump();
     expect(FocusManager.instance.primaryFocus?.debugLabel, 'immersive-tab-1');
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pump();
     expect(find.text('输入片名，跨源检索后可进入沉浸式详情页'), findsOneWidget);
 
+    // 焦点离开导航栏后收起成图标栏；导航始终在屏，不会像旧顶栏那样滑出去。
     FocusManager.instance.primaryFocus?.unfocus();
     await tester.pump(const Duration(seconds: 5));
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 240));
-    final navLabel = _navLabel(tester, '搜索');
-    final navTop = tester.getTopLeft(navLabel).dy;
+    await tester.pump(const Duration(milliseconds: 300));
+    final rail = find.byKey(const Key('immersive-rail'));
+    expect(rail, findsOneWidget);
+    expect(tester.getSize(rail).width, closeTo(76, 0.5));
     if (kMisaTv) {
-      expect(navTop, greaterThanOrEqualTo(0));
       expect(find.byTooltip('退出沉浸观影'), findsNothing);
     } else {
-      expect(navTop, lessThan(0));
       expect(find.byTooltip('退出沉浸观影'), findsOneWidget);
     }
 
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    // 焦点回到导航栏（鼠标点按同样带焦点）后重新展开。
+    await tester.tap(find.byIcon(Icons.home_rounded).first);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    expect(tester.getTopLeft(navLabel).dy, greaterThanOrEqualTo(0));
+    expect(tester.getSize(rail).width, closeTo(232, 0.5));
 
+    // 矮屏 / 窄屏回落到顶部紧凑栏，不能出现布局溢出。
     await _surface(tester, const Size(960, 540));
     await tester.pump();
     expect(tester.takeException(), isNull);
+    expect(find.byKey(const Key('immersive-rail')), findsNothing);
     await _surface(tester, const Size(390, 844));
     await tester.pump();
     expect(tester.takeException(), isNull);
@@ -315,5 +319,11 @@ void main() {
     await _surface(tester, const Size(390, 844));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
+
+    // 详情页背景现在走横图补图服务：测试环境拿不到网络，会留下超时定时器，
+    // 把时间推过去让它们跑完，否则 teardown 会报「Timer is still pending」。
+    for (var i = 0; i < 12; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
   });
 }

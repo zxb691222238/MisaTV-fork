@@ -1,9 +1,11 @@
 import '../../models/site_config.dart';
+import '../../models/spider_action.dart';
 import '../../models/vod.dart';
 import '../cms_source.dart';
 import '../jar_spider_service.dart';
 import '../js_spider_service.dart';
 import '../kazumi/kazumi_source.dart';
+import '../movie_parser.dart';
 import '../py_spider_service.dart';
 import 'source_adapter.dart';
 
@@ -83,6 +85,10 @@ class JsSourceAdapter extends SourceAdapter {
   Future<String> live(SourceBean site, String url) => js.live(site, url);
 
   @override
+  Future<SpiderActionResult> action(SourceBean site, String action) async =>
+      MovieParser.parseSpiderAction(await js.action(site, action));
+
+  @override
   Future<PlayResult?> play(
     SourceBean site,
     String flag,
@@ -125,6 +131,10 @@ class PySourceAdapter extends SourceAdapter {
   Future<String> live(SourceBean site, String url) => py.live(site, url);
 
   @override
+  Future<SpiderActionResult> action(SourceBean site, String action) async =>
+      MovieParser.parseSpiderAction(await py.action(site, action));
+
+  @override
   Future<PlayResult?> play(
     SourceBean site,
     String flag,
@@ -165,6 +175,10 @@ class JarSourceAdapter extends SourceAdapter {
 
   @override
   Future<String> live(SourceBean site, String url) => jar.live(site, url);
+
+  @override
+  Future<SpiderActionResult> action(SourceBean site, String action) async =>
+      MovieParser.parseSpiderAction(await jar.action(site, action));
 
   @override
   Future<PlayResult?> play(

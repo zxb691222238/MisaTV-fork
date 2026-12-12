@@ -21,6 +21,7 @@ class LanServer {
     required this.snapshot,
     required this.apply,
     required this.onFlow,
+    this.onFlowProgress,
     this.devicePlatform = _defaultPlatform,
   });
 
@@ -34,7 +35,12 @@ class LanServer {
   final Future<SyncMergeReport> Function(SyncBundle) apply;
 
   /// 收到别的设备推来的流转时调用；返回 [FlowAck] 决定接受还是拒绝。
-  final Future<FlowAck> Function(FlowPayload payload) onFlow;
+  ///
+  /// [remoteHost] 是这次请求的来源地址：接收方退出播放后用它把进度回传回来。
+  final Future<FlowAck> Function(FlowPayload payload, String remoteHost) onFlow;
+
+  /// 收到接收方回传的播放进度（退出播放 / 播完时）。
+  final Future<void> Function(FlowProgress progress)? onFlowProgress;
 
   /// 平台标识（`windows` / `android` / `macos` …），供对端列表展示。
   final String Function() devicePlatform;
@@ -166,17 +172,37 @@ class LanServer {
         if (payload.url.trim().isEmpty || payload.vodName.trim().isEmpty) {
           return await _json(res, 400, {'error': '流转数据缺少 url 或片名'});
         }
+        // 来源地址一定可达（多网卡时自己挑的「本机地址」反而可能连不上），
+        // 接收方回传进度时直接用它。
+        final remoteHost = request.connectionInfo?.remoteAddress.address ?? '';
         AppLog.i(
           'lan',
-          '收到设备流转：来自 ${payload.fromDevice} 《${payload.vodName}》'
-              '第 ${payload.episodeIndex + 1} 集',
+          '收到设备流转：来自 ${payload.fromDevice} ($remoteHost) '
+              '《${payload.vodName}》第 ${payload.episodeIndex + 1} 集',
         );
-        final ack = await onFlow(payload);
+        final ack = await onFlow(payload, remoteHost);
         AppLog.i(
           'lan',
           '设备流转应答：${ack.accepted ? '已接受' : '已拒绝'} ${ack.message}',
         );
         return await _json(res, ack.accepted ? 200 : 409, ack.toJson());
+      }
+      if (path == '/flow-progress') {
+        // 接收方退出播放后把进度送回来：推送方的历史据此续上，否则永远停在
+        // 推出去那一刻。安全边界与 /flow 一致（只在局域网可达，不带凭据）。
+        if (request.method != 'POST') {
+          return await _json(res, 405, {'error': '流转进度需要 POST'});
+        }
+        final body = await _readJson(request);
+        if (body == null) {
+          return await _json(res, 400, {'error': '流转进度无法解析'});
+        }
+        final progress = FlowProgress.fromJson(body);
+        if (progress.vodName.trim().isEmpty) {
+          return await _json(res, 400, {'error': '流转进度缺少片名'});
+        }
+        await onFlowProgress?.call(progress);
+        return await _json(res, 200, {'accepted': true});
       }
       if (path == '/sync') {
         if (token().isNotEmpty && !_tokenMatches(request)) {
@@ -199,6 +225,7 @@ class LanServer {
             'history': report.historyAccepted,
             'favorites': report.favoritesChanged,
             'skips': report.skipsChanged,
+            'profileNames': report.profileNamesChanged,
           },
           'bundle': snapshot().toJson(),
         });

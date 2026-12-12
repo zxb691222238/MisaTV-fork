@@ -47,12 +47,22 @@ import java.util.zip.ZipFile
  *   String searchContent(String, boolean, String)
  *   String playerContent(String, String, List<String>)
  *   String liveContent(String)
+ *   String action(String)
  *   Object[] proxy(Map<String,String>)
  */
 class SpiderHostPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     private lateinit var channel: MethodChannel
     private var appContext: Context? = null
+
+    /**
+     * 当前前台 Activity。蜘蛛弹原生对话框必须有一个能用的 Activity：
+     * 壳自带的 `Init.getActivity()` 走 `ActivityThread.mActivities` 隐藏 API，
+     * 个别 ROM / 版本上会拿不到；把 Activity 直接当 `init` 的 Context 传下去，
+     * 能救回「拿 init 的 Context 去 new AlertDialog.Builder(...)」的那批实现。
+     */
+    @Volatile private var currentActivity: android.app.Activity? = null
+    private var activityCallbacksRegistered = false
 
     /** 按 className 保存已初始化的蜘蛛实例：一个订阅会同时用到几十个源，不能用单例互相覆盖。 */
     private data class SpiderHolder(val instance: Any, val clazz: Class<*>, val loader: ClassLoader)
@@ -108,6 +118,7 @@ class SpiderHostPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         appContext = binding.applicationContext
+        registerActivityTracker()
         channel = MethodChannel(binding.binaryMessenger, CHANNEL)
         channel.setMethodCallHandler(this)
     }
@@ -188,6 +199,45 @@ class SpiderHostPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             }
             mainHandler.post { result.success(reply) }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 前台 Activity 跟踪（蜘蛛弹原生对话框要用）
+    // ------------------------------------------------------------------
+
+    private fun registerActivityTracker() {
+        if (activityCallbacksRegistered) return
+        val app = applicationObject() ?: return
+        activityCallbacksRegistered = true
+        app.registerActivityLifecycleCallbacks(
+            object : android.app.Application.ActivityLifecycleCallbacks {
+                override fun onActivityCreated(
+                    activity: android.app.Activity,
+                    savedInstanceState: android.os.Bundle?,
+                ) {}
+                override fun onActivityStarted(activity: android.app.Activity) {}
+                override fun onActivityResumed(activity: android.app.Activity) {
+                    currentActivity = activity
+                }
+                override fun onActivityPaused(activity: android.app.Activity) {
+                    if (currentActivity === activity) currentActivity = null
+                }
+                override fun onActivityStopped(activity: android.app.Activity) {}
+                override fun onActivitySaveInstanceState(
+                    activity: android.app.Activity,
+                    outState: android.os.Bundle,
+                ) {}
+                override fun onActivityDestroyed(activity: android.app.Activity) {
+                    if (currentActivity === activity) currentActivity = null
+                }
+            },
+        )
+    }
+
+    /** 还能用的前台 Activity（正在结束 / 已销毁的不算）。 */
+    private fun liveActivity(): android.app.Activity? {
+        val activity = currentActivity ?: return null
+        return if (activity.isFinishing || activity.isDestroyed) null else activity
     }
 
     // ------------------------------------------------------------------
@@ -284,6 +334,32 @@ class SpiderHostPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     }
                     } catch (_: Throwable) {}
                 }
+            }
+        }
+
+        // 通道 2b：嗷呜系壳（`*Amns` / `Aowu`）不读 SharedPreferences，只读自己目录
+        // 下的文件，目录是 <spiderCache>/files/aowu。这里**只补写、不删除** —— 目录里
+        // 还有它自己写的 woshinidie.jar / database_aowu.db / xunlei.auth。
+        val aowuRoots = mutableSetOf<File>()
+        if (driveCacheDir.isNotEmpty()) aowuRoots.add(File(driveCacheDir, "files/aowu"))
+        try { ctx.filesDir?.let { aowuRoots.add(File(it, "aowu")) } } catch (_: Throwable) {}
+        for ((provider, names) in fileNames) {
+            val value = driveCookies[provider].orEmpty()
+            if (value.isEmpty()) continue
+            for (root in aowuRoots) {
+                for (name in names) {
+                    try {
+                        root.mkdirs()
+                        File(root, name).writeText(value)
+                    } catch (_: Throwable) {}
+                }
+                // 嗷呜自己的凭据文件是 `<provider>.auth`（它的目录里有 xunlei.auth，
+                // 内容是 JSON）；键名不确定，多写几个它不会读的字段也不影响。
+                try {
+                    val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+                    File(root, "$provider.auth")
+                        .writeText("{\"cookie\":\"$escaped\",\"value\":\"$escaped\"}")
+                } catch (_: Throwable) {}
             }
         }
 
@@ -499,13 +575,11 @@ for (dir in dirs) {
                 val clazz = Class.forName(className, true, loader)
                 val instance = clazz.getDeclaredConstructor().newInstance()
 
-                // init(Context, ext)
-                try {
-                    clazz.getMethod("init", Context::class.java, String::class.java)
-                        .invoke(instance, appContext, ext)
-                } catch (_: NoSuchMethodException) {
-                    try { clazz.getMethod("init", Context::class.java).invoke(instance, appContext) } catch (_: NoSuchMethodException) {}
-                }
+                // init(Context, ext)：优先给前台 Activity —— 不少蜘蛛直接拿 init 的
+                // Context 去 new AlertDialog.Builder(...)，给 Application 会
+                // BadTokenException（一个对话框都弹不出来）。蜘蛛若把 Context 强转成
+                // Application，则退回 Application 再试一次。
+                initSpider(clazz, instance, ext)
 
                 // initApi(SpiderApi)（可选）
                 try {
@@ -532,6 +606,95 @@ for (dir in dirs) {
     // ------------------------------------------------------------------
     // 反射调用蜘蛛方法（对齐 SpiderHost.java dispatchMethod）
     // ------------------------------------------------------------------
+
+    /**
+     * 调蜘蛛的 `init(Context[, ext])`。Context 依次尝试「前台 Activity → Application」：
+     * Activity 能让「拿 init 的 Context 弹对话框」的蜘蛛真正弹出原生框；把 Context
+     * 强转成 Application 的蜘蛛会在第一个候选上抛 ClassCastException，换下一个重试。
+     */
+    private fun initSpider(clazz: Class<*>, instance: Any, ext: String) {
+        val candidates = LinkedHashSet<Context>()
+        liveActivity()?.let { candidates.add(it) }
+        appContext?.let { candidates.add(it) }
+        if (candidates.isEmpty()) return
+        var index = 0
+        for (ctx in candidates) {
+            val isLast = ++index == candidates.size
+            try {
+                try {
+                    clazz.getMethod("init", Context::class.java, String::class.java)
+                        .invoke(instance, ctx, ext)
+                } catch (_: NoSuchMethodException) {
+                    try {
+                        clazz.getMethod("init", Context::class.java).invoke(instance, ctx)
+                    } catch (_: NoSuchMethodException) {
+                        // 蜘蛛没有 init：无参构造出来的实例直接可用。
+                    }
+                }
+                return
+            } catch (t: Throwable) {
+                if (isLast) throw t
+                android.util.Log.w(
+                    "MisaTV",
+                    "蜘蛛 init 用 ${ctx.javaClass.name} 失败，换下一个 Context 重试：${errorChain(t)}",
+                )
+            }
+        }
+    }
+
+    /** 进程内当前窗口（root view）数量：蜘蛛弹出的原生对话框会新增一个窗口。 */
+    private fun windowCount(): Int = try {
+        // WindowInspector 是 @hide 内部类，public android.jar 里没有符号，
+        // 只能反射拿；拿不到再退回 WindowManagerGlobal.mViews。
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            val views = Class.forName("android.view.WindowInspector")
+                .getMethod("getGlobalWindowViews")
+                .invoke(null)
+            (views as? Array<*>)?.size ?: -1
+        } else {
+            val cls = Class.forName("android.view.WindowManagerGlobal")
+            val instance = cls.getMethod("getInstance").invoke(null)
+            val field = cls.getDeclaredField("mViews").apply { isAccessible = true }
+            (field.get(instance) as? Collection<*>)?.size ?: -1
+        }
+    } catch (_: Throwable) {
+        try {
+            val cls = Class.forName("android.view.WindowManagerGlobal")
+            val instance = cls.getMethod("getInstance").invoke(null)
+            val field = cls.getDeclaredField("mViews").apply { isAccessible = true }
+            (field.get(instance) as? Collection<*>)?.size ?: -1
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
+    /** 窗口列表只能在主线程读，跨线程用 latch 取一次。 */
+    private fun windowCountOnMain(): Int {
+        if (Looper.myLooper() == Looper.getMainLooper()) return windowCount()
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var value = -1
+        mainHandler.post { value = windowCount(); latch.countDown() }
+        return if (latch.await(800, java.util.concurrent.TimeUnit.MILLISECONDS)) value else -1
+    }
+
+    /** 等一小段时间看有没有新窗口：蜘蛛常把对话框 post 到主线程，action 会先返回。 */
+    private fun awaitNewWindow(before: Int): Boolean {
+        if (before < 0) return false
+        val deadline = System.currentTimeMillis() + 1500
+        while (System.currentTimeMillis() < deadline) {
+            Thread.sleep(120)
+            if (windowCountOnMain() > before) return true
+        }
+        return false
+    }
+
+    /** 壳的 `Init.getActivity()` 能否拿到 Activity（诊断用：拿不到就弹不出对话框）。 */
+    private fun activityAvailable(loader: ClassLoader): Boolean = try {
+        val initCls = Class.forName("com.github.catvod.spider.Init", false, loader)
+        initCls.getMethod("getActivity").invoke(null) != null
+    } catch (_: Throwable) {
+        false
+    }
     private fun invoke(method: String, args: List<String>, className: String = "", instanceKey: String = ""): Map<String, Any?> {
         val name = instanceKey.ifEmpty { className.ifEmpty { lastClassName ?: "" } }
         val holder = spiders[name] ?: return errMap("蜘蛛尚未加载：$name")
@@ -543,9 +706,10 @@ for (dir in dirs) {
         val prevTccl = Thread.currentThread().contextClassLoader
         Thread.currentThread().contextClassLoader = holder.loader
         return try {
+            var extra: Map<String, Any?> = emptyMap()
             val data = when (method) {
                 "homeContent" -> clazz.getMethod("homeContent", Boolean::class.javaPrimitiveType)
-                    .invoke(sp, true) as? String ?: ""
+                    .invoke(sp, args.getOrNull(0)?.toBooleanStrictOrNull() ?: true) as? String ?: ""
                 "homeVideoContent" -> clazz.getMethod("homeVideoContent").invoke(sp) as? String ?: ""
                 "categoryContent" -> {
                     val extend = LinkedHashMap<String, String>()
@@ -603,6 +767,33 @@ for (dir in dirs) {
                 }
                 "liveContent" -> clazz.getMethod("liveContent", String::class.java)
                     .invoke(sp, args.getOrNull(0) ?: "") as? String ?: ""
+                "action" -> {
+                    // TVBox 配置中心 / 扫码登录入口：蜘蛛自己弹原生对话框，宿主只调一次。
+                    // 但要把「有没有实现 action」「调用后有没有弹出对话框」带回 Dart ——
+                    // 上层据此决定要不要回落自绘面板（原生框已经弹出来时不能再叠一层）。
+                    val actionMethod = try {
+                        clazz.getMethod("action", String::class.java)
+                    } catch (_: NoSuchMethodException) {
+                        null
+                    }
+                    if (actionMethod == null) {
+                        extra = mapOf(
+                            "hasAction" to false,
+                            "dialogShown" to false,
+                            "activity" to activityAvailable(holder.loader),
+                        )
+                        ""
+                    } else {
+                        val before = windowCountOnMain()
+                        val text = (actionMethod.invoke(sp, args.getOrNull(0) ?: "") as? String) ?: ""
+                        extra = mapOf(
+                            "hasAction" to true,
+                            "dialogShown" to awaitNewWindow(before),
+                            "activity" to activityAvailable(holder.loader),
+                        )
+                        text
+                    }
+                }
                 "proxy" -> {
                     val params = LinkedHashMap<String, String>()
                     if (args.isNotEmpty() && args[0].isNotEmpty()) {
@@ -616,7 +807,12 @@ for (dir in dirs) {
                 }
                 else -> return errMap("未知方法: $method")
             }
-  if (method == "playerContent") mapOf("ok" to true, "data" to data, "debug" to com.github.catvod.crawler.SpiderDebug.drainRecent()) else           mapOf("ok" to true, "data" to data)
+            val base: Map<String, Any?> = if (method == "playerContent") {
+                mapOf("ok" to true, "data" to data, "debug" to com.github.catvod.crawler.SpiderDebug.drainRecent())
+            } else {
+                mapOf("ok" to true, "data" to data)
+            }
+            if (extra.isEmpty()) base else base + extra
         } catch (t: Throwable) {
             mapOf("ok" to false, "error" to errorChain(t))
         } finally {

@@ -413,9 +413,9 @@ Future<void> exitMiniPlayerWindow() async {
 /// 进全屏前先把标题栏样式声明为 `hidden`（外观仍是自绘无边框，这也正是启动时的
 /// 选项），插件才会走真正的全屏分支；退出后再恢复 frameless，避免残留系统边框。
 ///
-/// 窗口本身保持瞬时切换；播放器页会在切换前后用 Flutter 内容的压黑淡入
-/// 遮掉这次尺寸跳变（逐帧 Resize 整个引擎表面会明显卡顿）。不缩放视频，
-/// 避免原生切换异常时播放器停留在放大状态而无法与窗口等宽。
+/// 窗口本身保持瞬时切换：播放器页在 Windows 上不做压黑淡入（铺满屏幕时那一帧
+/// 纯黑就是「屏幕黑一下」），与 PotPlayer / VLC 等主流播放器的全屏行为一致。
+/// 逐帧 Resize 整个引擎表面会明显卡顿，所以也不做逐帧过渡。
 Future<void> setWindowFullscreen(bool fullscreen) async {
   if (!Platform.isWindows) {
     await windowManager.setFullScreen(fullscreen);

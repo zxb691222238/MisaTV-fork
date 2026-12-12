@@ -12,6 +12,7 @@ String ghProxyUrl(String url) {
     'api.github.com',
     'raw.githubusercontent.com',
     'objects.githubusercontent.com',
+    'avatars.githubusercontent.com',
   };
   if (!githubHosts.contains(host)) return text;
   if (text.startsWith(kGithubProxy)) return text;

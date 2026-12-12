@@ -235,7 +235,9 @@ class _SyncPageState extends State<SyncPage> {
         children: [
           Text(
             '同步观看历史、收藏与片头片尾设置。历史使用版本号 + 墓碑合并，'
-            '删除与清空不会被另一台设备的旧数据复活；收藏与片头片尾按更新时间取新。',
+            '删除与清空不会被另一台设备的旧数据复活；收藏与片头片尾按更新时间取新。'
+            '订阅的自定义名称同样按修改时间取新，只同步「链接 → 名称」，'
+            '不会自动导入对方独有的订阅。',
             style: theme.textTheme.bodySmall?.copyWith(
               color: theme.colorScheme.onSurface.withValues(alpha: 0.68),
             ),

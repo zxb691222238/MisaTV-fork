@@ -42,6 +42,7 @@ class VodItem {
     this.type = '',
     this.sourceKey = '',
     this.tag = '',
+    this.action = '',
     this.sourceName = '',
     this.sameFromOtherSources = 0,
   });
@@ -55,6 +56,10 @@ class VodItem {
   final String type;
   final String sourceKey;
   final String tag;
+
+  /// TVBox 原生配置中心：条目带 `action` 时点击不进详情，而是调
+  /// `spider.action(action)`，由蜘蛛返回 `web` 页面（见 [SpiderActionResult]）。
+  final String action;
   final String sourceName;
   final int sameFromOtherSources;
 
@@ -68,6 +73,9 @@ class VodItem {
     return value == '1' || value == 'folder';
   }
 
+  /// 带 `action` 的条目是操作项（登录 / 清除 / 打开配置页），不是影片。
+  bool get isAction => action.trim().isNotEmpty;
+
   Map<String, dynamic> toJson() => {
     'id': id,
     'name': name,
@@ -78,6 +86,7 @@ class VodItem {
     'type': type,
     'sourceKey': sourceKey,
     if (tag.isNotEmpty) 'tag': tag,
+    if (action.isNotEmpty) 'action': action,
     if (sourceName.isNotEmpty) 'sourceName': sourceName,
     if (sameFromOtherSources > 0) 'sameFromOtherSources': sameFromOtherSources,
   };
@@ -92,6 +101,7 @@ class VodItem {
     type: (j['type'] ?? '').toString(),
     sourceKey: (j['sourceKey'] ?? '').toString(),
     tag: (j['tag'] ?? '').toString(),
+    action: (j['action'] ?? '').toString(),
     sourceName: (j['sourceName'] ?? '').toString(),
     sameFromOtherSources: (j['sameFromOtherSources'] as num?)?.toInt() ?? 0,
   );
@@ -114,6 +124,7 @@ class VodDetail {
   const VodDetail({
     required this.id,
     required this.name,
+    this.detailRequestId = '',
     this.pic = '',
     this.type = '',
     this.year = '',
@@ -129,6 +140,10 @@ class VodDetail {
   });
 
   final String id;
+
+  /// ID supplied to the source when requesting detail.
+  final String detailRequestId;
+  String get detailLookupId => detailRequestId.isEmpty ? id : detailRequestId;
   final String name;
   final String pic;
   final String type;
@@ -145,6 +160,24 @@ class VodDetail {
   final List<VodItem> folders;
   final String sourceKey;
 
+  VodDetail copyWith({String? id, String? detailRequestId}) => VodDetail(
+    id: id ?? this.id,
+    detailRequestId: detailRequestId ?? this.detailRequestId,
+    name: name,
+    pic: pic,
+    type: type,
+    year: year,
+    area: area,
+    director: director,
+    actor: actor,
+    des: des,
+    remarks: remarks,
+    flags: flags,
+    episodes: episodes,
+    folders: folders,
+    sourceKey: sourceKey,
+  );
+
   List<Episode> episodeList(String flag) {
     if (episodes.containsKey(flag)) return episodes[flag]!;
     if (episodes.isNotEmpty) return episodes.values.first;
@@ -156,6 +189,7 @@ class VodDetail {
 
   Map<String, dynamic> toJson() => {
     'id': id,
+    if (detailRequestId.isNotEmpty) 'detailRequestId': detailRequestId,
     'name': name,
     'pic': pic,
     'type': type,
@@ -189,6 +223,7 @@ class VodDetail {
     }
     return VodDetail(
       id: (json['id'] ?? '').toString(),
+      detailRequestId: (json['detailRequestId'] ?? '').toString(),
       name: (json['name'] ?? '').toString(),
       pic: (json['pic'] ?? '').toString(),
       type: (json['type'] ?? '').toString(),
@@ -278,6 +313,7 @@ class PlayResult {
     this.headers = const {},
     this.message = '',
     this.externalLink = '',
+    this.guest = false,
   });
 
   final String url;
@@ -287,6 +323,12 @@ class PlayResult {
   final Map<String, String> headers;
   final String message;
   final String externalLink;
+
+  /// 直链来自网盘「免登录（游客态）」取链。
+  ///
+  /// 游客直链**不能带账号 Cookie**（夸克连 Referer 都不能带），所以中继必须
+  /// 跳过 provider 的 Cookie 注入与播放期 Cookie 会话，否则 CDN 直接 403。
+  final bool guest;
 
   bool get playable => externalLink.isEmpty && isPlayableMediaUrl(url);
 
@@ -298,6 +340,7 @@ class PlayResult {
     'headers': headers,
     'message': message,
     'externalLink': externalLink,
+    'guest': guest,
   };
 
   factory PlayResult.fromJson(Map<String, dynamic> json) => PlayResult(
@@ -313,6 +356,7 @@ class PlayResult {
     },
     message: (json['message'] ?? '').toString(),
     externalLink: (json['externalLink'] ?? '').toString(),
+    guest: json['guest'] == true,
   );
 }
 

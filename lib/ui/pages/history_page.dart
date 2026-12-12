@@ -5,6 +5,8 @@ import '../../core/utils/text_utils.dart';
 import '../../models/site_config.dart';
 import '../../models/user_data.dart';
 import '../../models/vod.dart';
+import '../../services/discover/cover_images.dart';
+import '../../services/player/history_playlist.dart';
 import '../../state/app_state.dart';
 import '../open_player.dart';
 import '../widgets/empty_state.dart';
@@ -374,6 +376,7 @@ class _HistoryPageState extends State<HistoryPage> {
     }
     VodDetail synthetic(String episodeUrl) => VodDetail(
       id: item.vodId,
+      detailRequestId: item.detailRequestId,
       name: item.name,
       pic: item.pic,
       remarks: item.remarks,
@@ -399,7 +402,8 @@ class _HistoryPageState extends State<HistoryPage> {
 
     // 快速续播：不再先 `await` 一次详情（JAR / 加固壳详情可能几十秒）。
     // 先把当前集交给播放器立即起播，完整选集由播放器后台补全。
-    Future<VodDetail?> loadFull() => app.sourceService.detail(site, item.vodId);
+    Future<VodDetail?> loadFull() =>
+        app.sourceService.detail(site, item.detailLookupId, name: item.name);
 
     // 1) 新版记录带原始集数地址：交给播放器重新取链（网盘临时地址不复用）。
     if (storedRaw.isNotEmpty) {
@@ -415,6 +419,7 @@ class _HistoryPageState extends State<HistoryPage> {
           episodes: detail.episodeList(item.flag),
           startPositionMs: item.positionMs,
           loadFullDetail: loadFull,
+          historyEpisodeIndex: item.episodeIndex,
         ),
       );
       return;
@@ -443,6 +448,7 @@ class _HistoryPageState extends State<HistoryPage> {
           ),
           startPositionMs: item.positionMs,
           loadFullDetail: loadFull,
+          historyEpisodeIndex: item.episodeIndex,
         ),
       );
       return;
@@ -452,7 +458,7 @@ class _HistoryPageState extends State<HistoryPage> {
     _toast(context, '取流地址已失效，正在重新获取播放地址…');
     VodDetail? fresh;
     try {
-      fresh = await app.sourceService.detail(site, item.vodId);
+      fresh = await loadFull();
     } catch (_) {
       fresh = null;
     }
@@ -462,23 +468,37 @@ class _HistoryPageState extends State<HistoryPage> {
       _toast(context, '重新获取失败，请回到详情页重新播放');
       return;
     }
-    final flag = freshDetail.flags.contains(item.flag)
-        ? item.flag
-        : freshDetail.flags.first;
-    final episodes = freshDetail.episodeList(flag);
-    if (episodes.isEmpty) {
-      _toast(context, '该剧集暂时没有可播线路');
-      return;
+    var match = locateHistoryEpisode(
+      freshDetail,
+      flag: item.flag,
+      name: item.episodeName,
+      rawUrl: '',
+      historyIndex: item.episodeIndex,
+    );
+    if (match == null) {
+      // 源站改线 / 重排集数后按线路名和集名都对不上：不能直接拒绝续播（那等于
+      // 历史记录彻底失效），退回「第一条线路 + 原集数下标」，并明确告诉用户
+      // 位置是按原集数推算的，可能差一集。
+      final fallbackEpisodes = freshDetail.episodeList(freshDetail.flags.first);
+      if (fallbackEpisodes.isEmpty) {
+        _toast(context, '未找到历史记录中的选集，请回到详情页重新播放');
+        return;
+      }
+      match = (
+        flag: freshDetail.flags.first,
+        index: item.episodeIndex.clamp(0, fallbackEpisodes.length - 1),
+      );
+      _toast(context, '源站选集已变动，已按原集数位置继续播放');
     }
-    final index = item.episodeIndex.clamp(0, episodes.length - 1);
+    final episodes = freshDetail.episodeList(match.flag);
     await openVodPlayer(
       context,
       app,
       PlayerSession(
-        detail: freshDetail,
+        detail: freshDetail.copyWith(id: item.vodId),
         site: site,
-        flag: flag,
-        episodeIndex: index,
+        flag: match.flag,
+        episodeIndex: match.index,
         episodes: episodes,
         startPositionMs: item.positionMs,
       ),
@@ -556,7 +576,7 @@ class _HistoryTile extends StatelessWidget {
                           ),
                         )
                       : Image.network(
-                          item.pic,
+                          doubanImageDisplayUrl(item.pic),
                           fit: BoxFit.cover,
                           cacheWidth: 200,
                           errorBuilder: (_, _, _) => Container(

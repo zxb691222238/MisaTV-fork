@@ -12,8 +12,13 @@ extension _PlayerFlowExt on _PlayerPageState {
       return;
     }
     final app = _app;
-    // 没开启时先启动：设备发现需要一个 UDP 监听 + HTTP 服务。
-    if (!app.flowReady) {
+    // 没在「主动寻找」时先启动：设备发现需要一个 UDP 监听 + HTTP 服务。
+    //
+    // ★ 判据必须是 active 而不是 flowReady（socket 已绑定）：本机只要开过
+    // 「接收设备流转」，listenOnly() 早就占住了 9981，flowReady 恒为真，
+    // 跳过 startFlow() 就永远不会广播 probe —— 面板一直「搜索中…」，
+    // 只能手动填 IP（实测所有端都搜不到设备就是这个原因）。
+    if (!app.lanDiscovery.active) {
       try {
         await app.startFlow();
       } catch (e) {
@@ -56,6 +61,8 @@ extension _PlayerFlowExt on _PlayerPageState {
       sourceKey: _detail.sourceKey,
       vodId: _detail.id,
       sentAtMs: DateTime.now().millisecondsSinceEpoch,
+      // 接收方退出播放后用它把进度回传回来（地址用请求来源 IP）。
+      replyPort: app.lanServer.port,
     );
     _toast('正在推送到 ${device.name}…');
     final error = await FlowClient.push(device: device, payload: payload);
@@ -185,8 +192,9 @@ class _FlowDeviceSheetState extends State<_FlowDeviceSheet> {
                     Text(
                       '目标设备只要在「功能 → 接收设备流转」里开启接收即可，'
                       '不需要打开播放器。\n'
-                      '若一直找不到，检查两台设备是否在同一网段、'
-                      '防火墙是否拦截了 UDP $LanDiscovery.discoveryPort。',
+                      '若一直找不到：确认两台设备在同一网段；安卓需保持应用在前台；'
+                      'Windows 首次收到回包时防火墙会弹窗，需要放行 '
+                      'UDP $LanDiscovery.discoveryPort。',
                       textAlign: TextAlign.center,
                       style: theme.textTheme.labelSmall?.copyWith(
                         color: theme.colorScheme.onSurface.withValues(

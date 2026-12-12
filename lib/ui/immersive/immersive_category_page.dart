@@ -214,7 +214,7 @@ class _ImmersiveCategoryPageState extends State<ImmersiveCategoryPage> {
                     maxCrossAxisExtent: m.posterMaxExtent,
                     mainAxisExtent: m.categoryCardExtent,
                     crossAxisSpacing: 20,
-                    mainAxisSpacing: 22,
+                    mainAxisSpacing: 20,
                   ),
                   delegate: SliverChildBuilderDelegate((context, index) {
                     final item = _items[index];

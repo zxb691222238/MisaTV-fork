@@ -18,6 +18,7 @@ import 'core/theme/app_theme.dart';
 import 'services/cms_source.dart';
 import 'services/jar_spider_service.dart';
 import 'services/js_spider_service.dart';
+import 'services/js_spider/node_cat_vod.dart';
 import 'services/live_service.dart';
 import 'services/local_store.dart';
 import 'services/player/external_playlist.dart';
@@ -95,6 +96,8 @@ Future<void> runStandalonePlayerWindow(String payloadPath) async {
     driveTokens: driveTokens,
   );
   sourceService.jar.refreshDriveSession = state.refreshDriveSession;
+  sourceService.jar.guestDriveEnabled = () =>
+      state.playerSettings.driveGuestLinks;
   await state.init(playerWindow: true);
   driveSeed.addAll(state.driveLocalSeed);
   state.addListener(
@@ -124,9 +127,12 @@ Future<void> runStandalonePlayerWindow(String payloadPath) async {
     purifyEnabled: () => state.playerSettings.m3u8Purify,
     davAuth: (id) => state.davService.authHeader(id),
     jvmProxyPort: () => sourceService.jar.activeHostProxyPort,
+    catVodPort: (id) => NodeCatVodService.shared.ensurePort(id),
+    guestDriveEnabled: () => state.playerSettings.driveGuestLinks,
     externalEpisodeResolver: externalPlaylist.resolveEpisode,
   );
   ProxyRules.relayBase = () => LocalRelay.instance.baseUrl;
+  NodeCatVodService.shared.relayBaseUrl = () => LocalRelay.instance.baseUrl;
 
   var closed = false;
   Future<void> shutdown() async {
@@ -269,8 +275,13 @@ class _StandalonePlayerAppState extends State<_StandalonePlayerApp>
           initialPlay: vod.initialPlay,
           startPositionMs: vod.startPositionMs,
           ephemeral: vod.ephemeral,
+          historyEpisodeIndex: vod.historyEpisodeIndex,
           loadFullDetail: vod.loadFullDetail
-              ? () => widget.state.sourceService.detail(vod.site, vod.detail.id)
+              ? () => widget.state.sourceService.detail(
+                  vod.site,
+                  vod.detail.detailLookupId,
+                  name: vod.detail.name,
+                )
               : null,
         ),
         onExit: widget.onExit,

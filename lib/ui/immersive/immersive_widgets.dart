@@ -10,30 +10,46 @@ import '../../models/vod.dart';
 import '../../services/discover/cover_images.dart';
 import '../../services/fonts/hero_fonts.dart';
 import '../detail_opener.dart';
+import '../spider_action_opener.dart';
+import '../widgets/hover_marquee_text.dart';
 import '../widgets/mouse_drag_scroll.dart';
 import 'designed_title.dart';
 import 'hero_title_style.dart';
 import 'immersive_metrics.dart';
+import 'immersive_tokens.dart';
 import 'title_tint.dart';
+import 'tv_keys.dart';
 
-/// 沉浸观影统一的大屏主题：强制深色 + 透明 Scaffold 背景。
+/// 沉浸观影统一的大屏主题：强制深色 + 近黑底。
 ThemeData immersiveTheme(BuildContext context) {
   final app = AppScope.of(context);
   final base = AppTheme.build(app.accentColor, Brightness.dark);
   return base.copyWith(
-    scaffoldBackgroundColor: Colors.black,
-    canvasColor: Colors.black,
-    dividerColor: Colors.white.withValues(alpha: 0.10),
+    scaffoldBackgroundColor: ImmersiveTokens.canvas,
+    canvasColor: ImmersiveTokens.canvas,
+    dividerColor: ImmersiveTokens.stroke,
     cardTheme: base.cardTheme.copyWith(
-      color: Colors.white.withValues(alpha: 0.05),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      color: ImmersiveTokens.surface1,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(ImmersiveTokens.radiusCard),
+      ),
     ),
     dialogTheme: base.dialogTheme.copyWith(
-      backgroundColor: const Color(0xFF141A15),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      backgroundColor: ImmersiveTokens.surface1,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(ImmersiveTokens.radiusSheet),
+      ),
+    ),
+    bottomSheetTheme: const BottomSheetThemeData(
+      backgroundColor: ImmersiveTokens.surface1,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(
+          top: Radius.circular(ImmersiveTokens.radiusSheet),
+        ),
+      ),
     ),
     snackBarTheme: base.snackBarTheme.copyWith(
-      backgroundColor: const Color(0xFF20261F),
+      backgroundColor: ImmersiveTokens.surface2,
     ),
   );
 }
@@ -113,30 +129,26 @@ class _ImmersiveFocusableState extends State<ImmersiveFocusable> {
         // 子按钮聚焦时回车应该触发子按钮，而不是整张卡。
         if (!node.hasPrimaryFocus) return KeyEventResult.ignored;
         if (event is! KeyDownEvent) return KeyEventResult.ignored;
-        final key = event.logicalKey;
-        if ((key == LogicalKeyboardKey.arrowLeft ||
-                key == LogicalKeyboardKey.arrowRight) &&
-            widget.onHorizontalStep != null) {
-          final handled = widget.onHorizontalStep!(
-            key == LogicalKeyboardKey.arrowLeft ? -1 : 1,
-          );
-          return handled ? KeyEventResult.handled : KeyEventResult.ignored;
+        // 按键→意图集中映射在 tv_keys.dart；这里保留空格激活，桌面键盘习惯不变。
+        final intent = tvIntentOf(event.logicalKey, tvSemantics: false);
+        switch (intent) {
+          case TvIntent.left:
+          case TvIntent.right:
+            final step = widget.onHorizontalStep;
+            if (step == null) return KeyEventResult.ignored;
+            final handled = step(intent == TvIntent.left ? -1 : 1);
+            return handled ? KeyEventResult.handled : KeyEventResult.ignored;
+          case TvIntent.ok:
+            _activate();
+            return KeyEventResult.handled;
+          case TvIntent.menu:
+            // 遥控器菜单键 / 键盘 C 键：和长按、右键一样打开上下文菜单。
+            if (widget.onLongPress == null) return KeyEventResult.ignored;
+            widget.onLongPress!();
+            return KeyEventResult.handled;
+          default:
+            return KeyEventResult.ignored;
         }
-        if (key == LogicalKeyboardKey.enter ||
-            key == LogicalKeyboardKey.select ||
-            key == LogicalKeyboardKey.gameButtonA ||
-            key == LogicalKeyboardKey.space) {
-          _activate();
-          return KeyEventResult.handled;
-        }
-        // 遥控器菜单键 / 键盘 C 键：和长按、右键一样打开上下文菜单。
-        if (widget.onLongPress != null &&
-            (key == LogicalKeyboardKey.contextMenu ||
-                key == LogicalKeyboardKey.keyC)) {
-          widget.onLongPress!();
-          return KeyEventResult.handled;
-        }
-        return KeyEventResult.ignored;
       },
       child: MouseRegion(
         cursor: widget.mouseCursor,
@@ -172,6 +184,16 @@ class _ImmersiveFocusableState extends State<ImmersiveFocusable> {
 /// 否则 Flutter 的 ImageCache 命中不了，预取等于白下。
 ImageProvider immersiveCoverProvider(String url, int decodeWidth) =>
     ResizeImage(NetworkImage(url), width: decodeWidth);
+
+/// 封面解码宽度：按容器**实际像素**来。
+///
+/// 以前统一夹到 1920，2K / 4K 屏上等于把 3840 像素的屏铺成 1920 的图再放大一倍，
+/// 一眼就能看出发虚。上限 4096 只是防止 8K 屏一次解出上百 MB 的位图。
+///
+/// 渲染（[ImmersiveBackdrop]）与预取（[ImmersiveHero]）必须用同一个函数，
+/// 否则 ResizeImage 的缓存 key 不同，预取等于白下。
+int immersiveDecodeWidth(double logicalWidth, double dpr) =>
+    (logicalWidth * dpr).round().clamp(320, 4096);
 
 /// 只在图片实际是横图时才显示：封面来源偶尔会把竖版海报标成 16:9，
 /// 直接铺到 Hero / 卡片上就是「竖版异形图」。
@@ -378,7 +400,7 @@ class _ImmersiveBackdropState extends State<ImmersiveBackdrop> {
             constraints.maxWidth.isFinite && constraints.maxWidth > 0
             ? constraints.maxWidth
             : 640.0;
-        final decodeWidth = (logicalWidth * dpr).round().clamp(320, 1920);
+        final decodeWidth = immersiveDecodeWidth(logicalWidth, dpr);
         return Stack(
           fit: StackFit.expand,
           children: [
@@ -611,202 +633,192 @@ class _ImmersiveCardState extends State<ImmersiveCard> {
       onFocusChange: (hasFocus) {
         if (hasFocus) widget.onFocus?.call();
       },
-      builder: (context, active) => AnimatedScale(
-        scale: active ? 1.055 : 1,
-        duration: const Duration(milliseconds: 180),
-        curve: Curves.easeOutCubic,
-        child: SizedBox(
-          width: widget.width,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              AnimatedContainer(
-                duration: const Duration(milliseconds: 160),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(
-                    color: active
-                        ? theme.colorScheme.primary
-                        : Colors.white.withValues(alpha: 0.08),
-                    width: active ? 2 : 1,
-                  ),
-                  boxShadow: active
-                      ? [
-                          BoxShadow(
-                            color: theme.colorScheme.primary.withValues(
-                              alpha: 0.28,
-                            ),
-                            blurRadius: 26,
-                            offset: const Offset(0, 10),
-                          ),
-                          const BoxShadow(
-                            color: Color(0x80000000),
-                            blurRadius: 12,
-                            offset: Offset(0, 6),
-                          ),
-                        ]
-                      : const [],
+      builder: (context, active) => SizedBox(
+        // 整卡不做聚焦放大：这些卡片都排在 GridView / 货架里，缩放 1.08 会让卡片
+        // 超出自己的格子，而滚动视口会把溢出部分裁掉 —— 最左侧那张的图片和文字
+        // 因此被切掉一截。放大改由下面 ClipRRect 里的封面承担：它被圆角框裁住，
+        // 无论放大多少都不会出框。
+        width: widget.width,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(ImmersiveTokens.radiusCard),
+                border: Border.all(
+                  color: active
+                      ? ImmersiveTokens.focusRing(theme.colorScheme.primary)
+                      : ImmersiveTokens.stroke,
+                  width: active ? ImmersiveTokens.ringWidth : 1,
                 ),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(12),
-                  child: AspectRatio(
-                    // 沉浸货架 / 搜索 / 历史 / 收藏统一用竖版海报，
-                    // 只有 Hero 与详情页背景才走横图补图逻辑。
-                    aspectRatio: 2 / 3,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        AnimatedScale(
-                          scale: active ? 1.035 : 1,
-                          duration: const Duration(milliseconds: 220),
-                          curve: Curves.easeOut,
-                          child: _ImmersivePoster(
-                            url: widget.fallback,
-                            headers: widget.imageHeaders,
-                            title: widget.title,
+                boxShadow: active
+                    ? [
+                        ...ImmersiveTokens.focusShadow(
+                          theme.colorScheme.primary,
+                        ),
+                        const BoxShadow(
+                          color: Color(0x80000000),
+                          blurRadius: 12,
+                          offset: Offset(0, 6),
+                        ),
+                      ]
+                    : const [],
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: AspectRatio(
+                  // 沉浸货架 / 搜索 / 历史 / 收藏统一用竖版海报，
+                  // 只有 Hero 与详情页背景才走横图补图逻辑。
+                  aspectRatio: 2 / 3,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      AnimatedScale(
+                        // 封面自己放大，被 ClipRRect 裁在卡片框内。
+                        scale: active ? 1.06 : 1,
+                        duration: const Duration(milliseconds: 220),
+                        curve: Curves.easeOut,
+                        child: _ImmersivePoster(
+                          url: widget.fallback,
+                          headers: widget.imageHeaders,
+                          title: widget.title,
+                        ),
+                      ),
+                      // 与常规 PosterCard 一致：悬停 / 键盘 / 遥控器聚焦时
+                      // 明确显示可激活。目录项用文件夹图标，资源项用播放图标。
+                      if (active)
+                        Positioned.fill(
+                          child: ColoredBox(
+                            color: Colors.black.withValues(alpha: 0.18),
+                            child: Center(
+                              child: CircleAvatar(
+                                radius: 22,
+                                backgroundColor: Colors.white24,
+                                child: Icon(
+                                  widget.badge == '分类'
+                                      ? Icons.folder_rounded
+                                      : Icons.play_arrow_rounded,
+                                  color: Colors.white,
+                                  size: 30,
+                                ),
+                              ),
+                            ),
                           ),
                         ),
-                        // 与常规 PosterCard 一致：悬停 / 键盘 / 遥控器聚焦时
-                        // 明确显示可激活。目录项用文件夹图标，资源项用播放图标。
-                        if (active)
-                          Positioned.fill(
-                            child: ColoredBox(
-                              color: Colors.black.withValues(alpha: 0.18),
-                              child: Center(
-                                child: CircleAvatar(
-                                  radius: 22,
-                                  backgroundColor: Colors.white24,
-                                  child: Icon(
-                                    widget.badge == '分类'
-                                        ? Icons.folder_rounded
-                                        : Icons.play_arrow_rounded,
-                                    color: Colors.white,
-                                    size: 30,
-                                  ),
-                                ),
-                              ),
+                      if (widget.showText)
+                        const DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [Colors.transparent, Color(0xB3000000)],
+                              stops: [0.55, 1],
                             ),
                           ),
-                        if (widget.showText)
-                          const DecoratedBox(
+                        ),
+                      if (widget.badge.isNotEmpty)
+                        Positioned(
+                          left: 10,
+                          top: 10,
+                          child: DecoratedBox(
                             decoration: BoxDecoration(
-                              gradient: LinearGradient(
-                                begin: Alignment.topCenter,
-                                end: Alignment.bottomCenter,
-                                colors: [Colors.transparent, Color(0xB3000000)],
-                                stops: [0.55, 1],
-                              ),
+                              color: Colors.black.withValues(alpha: 0.62),
+                              borderRadius: BorderRadius.circular(6),
                             ),
-                          ),
-                        if (widget.badge.isNotEmpty)
-                          Positioned(
-                            left: 10,
-                            top: 10,
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.62),
-                                borderRadius: BorderRadius.circular(6),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 3,
                               ),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 7,
-                                  vertical: 3,
-                                ),
-                                child: Text(
-                                  widget.badge,
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w700,
-                                  ),
+                              child: Text(
+                                widget.badge,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w700,
                                 ),
                               ),
                             ),
                           ),
-                        if (widget.progress > 0)
-                          Positioned(
-                            left: 0,
-                            right: 0,
-                            bottom: 0,
-                            child: ClipRRect(
-                              borderRadius: const BorderRadius.vertical(
-                                bottom: Radius.circular(12),
-                              ),
-                              child: LinearProgressIndicator(
-                                value: widget.progress.clamp(0.0, 1.0),
-                                minHeight: 4,
-                                backgroundColor: Colors.black.withValues(
-                                  alpha: 0.34,
-                                ),
+                        ),
+                      if (widget.progress > 0)
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          child: ClipRRect(
+                            borderRadius: const BorderRadius.vertical(
+                              bottom: Radius.circular(12),
+                            ),
+                            child: LinearProgressIndicator(
+                              value: widget.progress.clamp(0.0, 1.0),
+                              minHeight: 4,
+                              backgroundColor: Colors.black.withValues(
+                                alpha: 0.34,
                               ),
                             ),
                           ),
-                        if (widget.showText)
-                          Positioned(
-                            left: 12,
-                            right: 12,
-                            bottom: 10,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
+                        ),
+                      if (widget.showText)
+                        Positioned(
+                          left: 12,
+                          right: 12,
+                          bottom: 10,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                widget.title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.titleSmall?.copyWith(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w700,
+                                  shadows: const [
+                                    Shadow(blurRadius: 8, color: Colors.black),
+                                  ],
+                                ),
+                              ),
+                              if (widget.subtitle.isNotEmpty)
                                 Text(
-                                  widget.title,
-                                  maxLines: 2,
+                                  widget.subtitle,
+                                  maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: theme.textTheme.titleSmall?.copyWith(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w700,
-                                    shadows: const [
-                                      Shadow(
-                                        blurRadius: 8,
-                                        color: Colors.black,
-                                      ),
-                                    ],
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: Colors.white.withValues(alpha: 0.66),
                                   ),
                                 ),
-                                if (widget.subtitle.isNotEmpty)
-                                  Text(
-                                    widget.subtitle,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: theme.textTheme.labelSmall?.copyWith(
-                                      color: Colors.white.withValues(
-                                        alpha: 0.66,
-                                      ),
-                                    ),
-                                  ),
-                              ],
-                            ),
+                            ],
                           ),
-                      ],
-                    ),
+                        ),
+                    ],
                   ),
                 ),
               ),
-              if (!widget.showText) ...[
-                const SizedBox(height: 8),
+            ),
+            if (!widget.showText) ...[
+              const SizedBox(height: 8),
+              HoverMarqueeText(
+                widget.title,
+                externalHover: active,
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontSize: 15,
+                  height: 1.25,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              if (widget.subtitle.isNotEmpty)
                 Text(
-                  widget.title,
-                  maxLines: 2,
+                  widget.subtitle,
+                  maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.titleSmall?.copyWith(
-                    fontSize: 15,
-                    height: 1.25,
-                    fontWeight: FontWeight.w800,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: Colors.white.withValues(alpha: 0.58),
                   ),
                 ),
-                if (widget.subtitle.isNotEmpty)
-                  Text(
-                    widget.subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: Colors.white.withValues(alpha: 0.58),
-                    ),
-                  ),
-              ],
             ],
-          ),
+          ],
         ),
       ),
     );
@@ -861,163 +873,156 @@ class ImmersiveWideCard extends StatelessWidget {
       onFocusChange: (focused) {
         if (focused) onFocus?.call();
       },
-      builder: (context, active) => AnimatedScale(
-        scale: active ? 1.045 : 1,
-        duration: const Duration(milliseconds: 180),
-        curve: Curves.easeOutCubic,
-        child: SizedBox(
-          width: width,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(
-                    color: active
-                        ? theme.colorScheme.primary
-                        : Colors.white.withValues(alpha: 0.09),
-                    width: active ? 2.5 : 1,
-                  ),
-                  boxShadow: active
-                      ? [
-                          BoxShadow(
-                            color: theme.colorScheme.primary.withValues(
-                              alpha: 0.30,
-                            ),
-                            blurRadius: 28,
-                            offset: const Offset(0, 12),
-                          ),
-                        ]
-                      : const [],
+      builder: (context, active) => SizedBox(
+        // 整卡不做聚焦放大：横卡都排在横向货架里，缩放 1.08 会让卡片溢出货架的
+        // 可视范围而被滚动视口裁掉（最左侧那张最明显）。放大只发生在 ClipRRect
+        // 里的封面上，永远出不了卡片框。
+        width: width,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(
+                  ImmersiveTokens.radiusWideCard,
                 ),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(14),
-                  child: AspectRatio(
-                    aspectRatio: 16 / 9,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        AnimatedScale(
-                          scale: active ? 1.035 : 1,
-                          duration: const Duration(milliseconds: 240),
-                          curve: Curves.easeOut,
-                          child: _ImmersivePoster(
-                            url: fallback,
-                            headers: imageHeaders,
-                            title: title,
+                border: Border.all(
+                  color: active
+                      ? ImmersiveTokens.focusRing(theme.colorScheme.primary)
+                      : ImmersiveTokens.stroke,
+                  width: active ? ImmersiveTokens.ringWidth : 1,
+                ),
+                boxShadow: active
+                    ? ImmersiveTokens.focusShadow(theme.colorScheme.primary)
+                    : const [],
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(14),
+                child: AspectRatio(
+                  aspectRatio: 16 / 9,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      AnimatedScale(
+                        // 封面自己放大，被 ClipRRect 裁在卡片框内。
+                        scale: active ? 1.06 : 1,
+                        duration: const Duration(milliseconds: 240),
+                        curve: Curves.easeOut,
+                        child: _ImmersivePoster(
+                          url: fallback,
+                          headers: imageHeaders,
+                          title: title,
+                        ),
+                      ),
+                      const DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [
+                              Color(0x22000000),
+                              Colors.transparent,
+                              Color(0xE6000000),
+                            ],
+                            stops: [0, 0.42, 1],
                           ),
                         ),
-                        const DecoratedBox(
-                          decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.topCenter,
-                              end: Alignment.bottomCenter,
-                              colors: [
-                                Color(0x22000000),
-                                Colors.transparent,
-                                Color(0xE6000000),
-                              ],
-                              stops: [0, 0.42, 1],
-                            ),
-                          ),
-                        ),
-                        if (badge.isNotEmpty)
-                          Positioned(
-                            left: 12,
-                            top: 12,
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.68),
-                                borderRadius: BorderRadius.circular(7),
-                                border: Border.all(
-                                  color: Colors.white.withValues(alpha: 0.12),
-                                ),
-                              ),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 9,
-                                  vertical: 4,
-                                ),
-                                child: Text(
-                                  badge,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        if (active)
-                          const Positioned(
-                            right: 12,
-                            top: 12,
-                            child: CircleAvatar(
-                              radius: 18,
-                              backgroundColor: Color(0xE60D1410),
-                              child: Icon(
-                                Icons.play_arrow_rounded,
-                                color: Colors.white,
-                                size: 24,
-                              ),
-                            ),
-                          ),
+                      ),
+                      if (badge.isNotEmpty)
                         Positioned(
-                          left: 14,
-                          right: 14,
-                          bottom: 13,
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                title,
+                          left: 12,
+                          top: 12,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.68),
+                              borderRadius: BorderRadius.circular(7),
+                              border: Border.all(
+                                color: Colors.white.withValues(alpha: 0.12),
+                              ),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 9,
+                                vertical: 4,
+                              ),
+                              child: Text(
+                                badge,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.titleMedium?.copyWith(
+                                style: theme.textTheme.labelSmall?.copyWith(
                                   color: Colors.white,
                                   fontWeight: FontWeight.w800,
-                                  shadows: const [
-                                    Shadow(blurRadius: 10, color: Colors.black),
-                                  ],
                                 ),
                               ),
-                              if (subtitle.isNotEmpty)
-                                Text(
-                                  subtitle,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: theme.textTheme.labelMedium?.copyWith(
-                                    color: Colors.white.withValues(alpha: 0.72),
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                        if (progress > 0)
-                          Positioned(
-                            left: 0,
-                            right: 0,
-                            bottom: 0,
-                            child: LinearProgressIndicator(
-                              value: progress.clamp(0.0, 1.0),
-                              minHeight: 5,
-                              backgroundColor: Colors.white.withValues(
-                                alpha: 0.18,
-                              ),
-                              color: theme.colorScheme.primary,
                             ),
                           ),
-                      ],
-                    ),
+                        ),
+                      if (active)
+                        const Positioned(
+                          right: 12,
+                          top: 12,
+                          child: CircleAvatar(
+                            radius: 18,
+                            backgroundColor: Color(0xE60D1410),
+                            child: Icon(
+                              Icons.play_arrow_rounded,
+                              color: Colors.white,
+                              size: 24,
+                            ),
+                          ),
+                        ),
+                      Positioned(
+                        left: 14,
+                        right: 14,
+                        bottom: 13,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleMedium?.copyWith(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w800,
+                                shadows: const [
+                                  Shadow(blurRadius: 10, color: Colors.black),
+                                ],
+                              ),
+                            ),
+                            if (subtitle.isNotEmpty)
+                              Text(
+                                subtitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  color: Colors.white.withValues(alpha: 0.72),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      if (progress > 0)
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          child: LinearProgressIndicator(
+                            value: progress.clamp(0.0, 1.0),
+                            minHeight: 5,
+                            backgroundColor: Colors.white.withValues(
+                              alpha: 0.18,
+                            ),
+                            color: theme.colorScheme.primary,
+                          ),
+                        ),
+                    ],
                   ),
                 ),
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
@@ -1177,10 +1182,11 @@ class _ImmersiveShelfState extends State<ImmersiveShelf> {
               controller: _controller,
               scrollDirection: Axis.horizontal,
               clipBehavior: Clip.none,
-              padding: const EdgeInsets.fromLTRB(5, 10, 5, 14),
+              // 上下留白要容纳焦点放大（1.08）与发光，否则聚焦卡片会贴到相邻货架。
+              padding: const EdgeInsets.fromLTRB(5, 18, 5, 24),
               physics: const BouncingScrollPhysics(),
               itemCount: widget.itemCount,
-              separatorBuilder: (_, _) => const SizedBox(width: 18),
+              separatorBuilder: (_, _) => const SizedBox(width: 16),
               itemBuilder: widget.itemBuilder,
             ),
           ),
@@ -1230,6 +1236,8 @@ class ImmersiveHeroItem {
     this.description = '',
     this.fallback = '',
     this.actionLabel = '查看详情',
+    this.secondaryLabel = '',
+    this.onSecondaryTap,
     this.originalTitle = '',
     this.genres = const [],
     this.countries = const [],
@@ -1242,6 +1250,10 @@ class ImmersiveHeroItem {
   final String fallback;
   final String actionLabel;
   final VoidCallback onTap;
+
+  /// 次按钮：为空时不显示（遥控器可从主按钮右移到它）。
+  final String secondaryLabel;
+  final VoidCallback? onSecondaryTap;
 
   /// 豆瓣原名（日文 / 韩文 / 英文），按地区和类型选字体时使用。
   final String originalTitle;
@@ -1263,6 +1275,8 @@ class ImmersiveHeroItem {
       description: description ?? this.description,
       fallback: fallback,
       actionLabel: actionLabel,
+      secondaryLabel: secondaryLabel,
+      onSecondaryTap: onSecondaryTap,
       originalTitle: originalTitle ?? this.originalTitle,
       genres: genres ?? this.genres,
       countries: countries ?? this.countries,
@@ -1329,9 +1343,10 @@ class _ImmersiveHeroState extends State<ImmersiveHero> {
       if (items.isEmpty) return;
       final artwork = AppScope.of(context).artworkService;
       final dpr = MediaQuery.devicePixelRatioOf(context);
-      final decodeWidth = (MediaQuery.sizeOf(context).width * dpr)
-          .round()
-          .clamp(320, 1920);
+      final decodeWidth = immersiveDecodeWidth(
+        MediaQuery.sizeOf(context).width,
+        dpr,
+      );
       // 只预取当前及接下来 3 张：全局图片缓存是 48MB，1920 宽的 Hero
       // 解码后每张约 8MB，一次预取 8 张会把正在显示的图挤出去。
       final start = _index.clamp(0, items.length - 1);
@@ -1476,7 +1491,10 @@ class _ImmersiveHeroState extends State<ImmersiveHero> {
                             gradient: LinearGradient(
                               begin: Alignment.centerLeft,
                               end: Alignment.centerRight,
-                              colors: [Color(0xF20A0D0A), Color(0x000A0D0A)],
+                              colors: [
+                                ImmersiveTokens.heroScrimLeft,
+                                Color(0x00080C09),
+                              ],
                               stops: [0.0, 0.74],
                             ),
                           ),
@@ -1489,7 +1507,7 @@ class _ImmersiveHeroState extends State<ImmersiveHero> {
                               colors: [
                                 Color(0x66000000),
                                 Colors.transparent,
-                                Color(0xFF080B08),
+                                ImmersiveTokens.canvas,
                               ],
                               stops: [0, 0.32, 1],
                             ),
@@ -1554,6 +1572,10 @@ class _ImmersiveHeroState extends State<ImmersiveHero> {
                                       : (m.compact || m.short
                                             ? heroTextMaxWidth
                                             : 720),
+                                  // 手机上少给一行简介，把主按钮留在可视区内。
+                                  descriptionLines: m.compact || m.short
+                                      ? 2
+                                      : 3,
                                   onFocusChange: (value) {
                                     if (_interacting != value) {
                                       setState(() => _interacting = value);
@@ -1574,10 +1596,18 @@ class _ImmersiveHeroState extends State<ImmersiveHero> {
                                         children: [
                                           DesignedTitle(
                                             plan: plan,
+                                            scale: m.heroTitleScale,
                                             maxWidth: verticalTitleWidth,
-                                            maxHeight: (widget.height - 220)
-                                                .clamp(80.0, double.infinity)
-                                                .toDouble(),
+                                            maxHeight:
+                                                (widget.height -
+                                                        (m.compact || m.short
+                                                            ? 150
+                                                            : 220))
+                                                    .clamp(
+                                                      80.0,
+                                                      double.infinity,
+                                                    )
+                                                    .toDouble(),
                                             overline:
                                                 '今日推荐  ·  ${(index + 1).toString().padLeft(2, '0')} / ${items.length.toString().padLeft(2, '0')}',
                                           ),
@@ -1588,10 +1618,15 @@ class _ImmersiveHeroState extends State<ImmersiveHero> {
                                     else ...[
                                       DesignedTitle(
                                         plan: plan,
+                                        scale: m.heroTitleScale,
                                         maxWidth: heroTextMaxWidth,
-                                        maxHeight: (widget.height - 220)
-                                            .clamp(80.0, double.infinity)
-                                            .toDouble(),
+                                        maxHeight:
+                                            (widget.height -
+                                                    (m.compact || m.short
+                                                        ? 150
+                                                        : 220))
+                                                .clamp(80.0, double.infinity)
+                                                .toDouble(),
                                         overline:
                                             '今日推荐  ·  ${(index + 1).toString().padLeft(2, '0')} / ${items.length.toString().padLeft(2, '0')}  ·  $tagline',
                                       ),
@@ -1672,6 +1707,7 @@ class _HeroInfoColumn extends StatelessWidget {
     required this.item,
     required this.compact,
     required this.descriptionWidth,
+    this.descriptionLines = 3,
     this.onFocusChange,
     this.onStep,
     this.focusNode,
@@ -1680,6 +1716,9 @@ class _HeroInfoColumn extends StatelessWidget {
   final ImmersiveHeroItem item;
   final bool compact;
   final double descriptionWidth;
+
+  /// 简介最多显示几行（手机上收紧，保证主按钮留在可视区内）。
+  final int descriptionLines;
   final ValueChanged<bool>? onFocusChange;
   final bool Function(int direction)? onStep;
   final FocusNode? focusNode;
@@ -1714,7 +1753,8 @@ class _HeroInfoColumn extends StatelessWidget {
             constraints: BoxConstraints(maxWidth: descriptionWidth),
             child: Text(
               item.description,
-              maxLines: compact ? 2 : 3,
+              // 竖排标题时信息栏挤在条幅右侧，只给两行；其余按调用方给的行数。
+              maxLines: compact ? 2 : descriptionLines,
               overflow: TextOverflow.ellipsis,
               style: theme.textTheme.bodyLarge?.copyWith(
                 color: Colors.white.withValues(alpha: 0.78),
@@ -1725,79 +1765,132 @@ class _HeroInfoColumn extends StatelessWidget {
           ),
         ],
         const SizedBox(height: 22),
-        ImmersiveFocusable(
-          focusNode: focusNode,
-          onTap: item.onTap,
-          onFocusChange: onFocusChange,
-          onHorizontalStep: onStep,
-          builder: (context, active) => AnimatedScale(
-            scale: active ? 1.045 : 1,
-            duration: const Duration(milliseconds: 180),
-            curve: Curves.easeOutCubic,
-            child: Container(
-              height: 56,
-              padding: const EdgeInsets.only(left: 8, right: 20),
-              decoration: BoxDecoration(
-                color: active
-                    ? theme.colorScheme.primary
-                    : const Color(0xFFF4F6F2),
-                borderRadius: BorderRadius.circular(12),
-                boxShadow: active
-                    ? [
-                        BoxShadow(
-                          color: theme.colorScheme.primary.withValues(
-                            alpha: 0.36,
-                          ),
-                          blurRadius: 24,
-                          offset: const Offset(0, 8),
-                        ),
-                      ]
-                    : const [
-                        BoxShadow(
-                          color: Color(0x66000000),
-                          blurRadius: 14,
-                          offset: Offset(0, 6),
-                        ),
-                      ],
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  CircleAvatar(
-                    radius: 20,
-                    backgroundColor: active
-                        ? Colors.white.withValues(alpha: 0.18)
-                        : const Color(0xFF172018),
-                    child: Icon(
-                      Icons.play_arrow_rounded,
-                      size: 26,
-                      color: active
-                          ? theme.colorScheme.onPrimary
-                          : Colors.white,
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Text(
-                    item.actionLabel,
-                    style: theme.textTheme.titleMedium?.copyWith(
-                      color: active
-                          ? theme.colorScheme.onPrimary
-                          : const Color(0xFF111710),
-                      fontWeight: FontWeight.w900,
-                    ),
-                  ),
-                  const SizedBox(width: 18),
-                  Icon(
-                    Icons.arrow_forward_rounded,
-                    size: 20,
+        Wrap(
+          spacing: 14,
+          runSpacing: 12,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            ImmersiveFocusable(
+              focusNode: focusNode,
+              onTap: item.onTap,
+              onFocusChange: onFocusChange,
+              onHorizontalStep: onStep,
+              builder: (context, active) => AnimatedScale(
+                scale: active ? ImmersiveTokens.scaleButton : 1,
+                duration: ImmersiveTokens.focusDuration,
+                curve: ImmersiveTokens.focusCurve,
+                child: Container(
+                  height: 64,
+                  padding: const EdgeInsets.only(left: 8, right: 20),
+                  decoration: BoxDecoration(
                     color: active
-                        ? theme.colorScheme.onPrimary
-                        : const Color(0xFF111710),
+                        ? theme.colorScheme.primary
+                        : const Color(0xFFF4F6F2),
+                    borderRadius: BorderRadius.circular(
+                      ImmersiveTokens.radiusButton,
+                    ),
+                    boxShadow: active
+                        ? ImmersiveTokens.focusShadow(theme.colorScheme.primary)
+                        : const [
+                            BoxShadow(
+                              color: Color(0x66000000),
+                              blurRadius: 14,
+                              offset: Offset(0, 6),
+                            ),
+                          ],
                   ),
-                ],
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      CircleAvatar(
+                        radius: 20,
+                        backgroundColor: active
+                            ? Colors.white.withValues(alpha: 0.18)
+                            : const Color(0xFF172018),
+                        child: Icon(
+                          Icons.play_arrow_rounded,
+                          size: 26,
+                          color: active
+                              ? theme.colorScheme.onPrimary
+                              : Colors.white,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Text(
+                        item.actionLabel,
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          color: active
+                              ? theme.colorScheme.onPrimary
+                              : const Color(0xFF111710),
+                          fontWeight: FontWeight.w900,
+                        ),
+                      ),
+                      const SizedBox(width: 18),
+                      Icon(
+                        Icons.arrow_forward_rounded,
+                        size: 20,
+                        color: active
+                            ? theme.colorScheme.onPrimary
+                            : const Color(0xFF111710),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
-          ),
+            if (item.secondaryLabel.isNotEmpty && item.onSecondaryTap != null)
+              ImmersiveFocusable(
+                onTap: item.onSecondaryTap!,
+                builder: (context, active) => AnimatedScale(
+                  scale: active ? ImmersiveTokens.scaleButton : 1,
+                  duration: ImmersiveTokens.focusDuration,
+                  curve: ImmersiveTokens.focusCurve,
+                  child: Container(
+                    height: 64,
+                    padding: const EdgeInsets.symmetric(horizontal: 22),
+                    decoration: BoxDecoration(
+                      color: active
+                          ? theme.colorScheme.primary.withValues(alpha: 0.18)
+                          : Colors.white.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(
+                        ImmersiveTokens.radiusButton,
+                      ),
+                      border: Border.all(
+                        color: active
+                            ? ImmersiveTokens.focusRing(
+                                theme.colorScheme.primary,
+                              )
+                            : ImmersiveTokens.strokeStrong,
+                        width: active ? ImmersiveTokens.ringWidth : 1,
+                      ),
+                      boxShadow: active
+                          ? ImmersiveTokens.focusShadow(
+                              theme.colorScheme.primary,
+                            )
+                          : const [],
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.info_outline_rounded,
+                          size: 22,
+                          color: Colors.white.withValues(alpha: 0.92),
+                        ),
+                        const SizedBox(width: 10),
+                        Text(
+                          item.secondaryLabel,
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+          ],
         ),
       ],
     );
@@ -1822,6 +1915,20 @@ void openImmersiveItem(
     app.requestSearch(item.name);
     return;
   }
+  unawaited(
+    _openImmersiveItem(context, item, autoPlay: autoPlay, fromStart: fromStart),
+  );
+}
+
+Future<void> _openImmersiveItem(
+  BuildContext context,
+  VodItem item, {
+  required bool autoPlay,
+  required bool fromStart,
+}) async {
+  // 条目带 action：走 TVBox 原生配置中心（蜘蛛返回 web 页面 / msg 提示）。
+  if (await tryHandleSpiderAction(context, item)) return;
+  if (!context.mounted) return;
   // 详情页的具体实现由各入口注入（见 ui/detail_opener.dart）：
   // 全功能版是 pages/detail_page.dart，TV 版是 tv_detail_page.dart。
   // 这里只依赖注入点，避免把 4000 多行的常规详情页拖进 TV 构建。

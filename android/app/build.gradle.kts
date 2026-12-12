@@ -256,6 +256,13 @@ dependencies {
     implementation("com.google.code.gson:gson:2.10.1")
     implementation("org.jsoup:jsoup:1.16.1")
     implementation("com.alibaba:fastjson:1.2.83")
+
+    // 嗷呜系壳（*Amns）的网盘扫码登录要自己生成 / 解析二维码，用的是 ZXing 核心库
+    // （BarcodeFormat / EncodeHintType / MultiFormatWriter / RGBLuminanceSource …）。
+    // 宿主没有这个库时点「扫码登录」直接抛
+    // `NoClassDefFoundError: Failed resolution of: Lcom/google/zxing/EncodeHintType;`。
+    // 只要 core，不需要 android-embedded（它自带扫描界面，壳不用）。
+    implementation("com.google.zxing:core:3.5.3")
 }
 
 flutter {

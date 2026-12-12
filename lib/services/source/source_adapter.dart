@@ -1,4 +1,5 @@
 import '../../models/site_config.dart';
+import '../../models/spider_action.dart';
 import '../../models/vod.dart';
 
 /// 源类型家族：决定播放链路是否需要先走蜘蛛。
@@ -32,6 +33,12 @@ abstract class SourceAdapter {
 
   /// 直播蜘蛛（type=3）取直播订阅原文。
   Future<String> live(SourceBean site, String url);
+
+  /// 蜘蛛的 `action(action)`：TVBox 配置中心 / 扫码登录入口。
+  ///
+  /// 默认「没有结果」—— CMS / Kazumi 没有这个概念，调用方据此回落到自建面板。
+  Future<SpiderActionResult> action(SourceBean site, String action) async =>
+      const SpiderActionResult();
 
   /// 蜘蛛取播；返回 null 表示该类型没有蜘蛛播放链路，交给 URL 模板兜底。
   Future<PlayResult?> play(

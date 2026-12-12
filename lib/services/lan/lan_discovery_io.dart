@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
+
 import '../../core/logging/app_log.dart';
 
 /// 局域网里一台可被流转的设备。
@@ -83,6 +85,9 @@ class LanDiscovery {
   /// 「另一台设备怎么都搜不到」。这里额外向每块网卡所在 /24 的广播地址各发一份。
   final List<InternetAddress> _broadcastTargets = [];
 
+  /// 打开面板后的头几次补发：丢一个包就要再等 5 秒，面板会一直转圈。
+  final List<Timer> _burst = [];
+
   /// 本机 HTTP 端口（LanServer 启动后设置；为 0 时不公告）。
   int localPort = 0;
 
@@ -145,6 +150,7 @@ class LanDiscovery {
         },
       );
       _socket = socket;
+      unawaited(_WifiMulticastLock.acquire());
       unawaited(_refreshBroadcastTargets());
       return true;
     } catch (e) {
@@ -190,6 +196,20 @@ class LanDiscovery {
     _active = true;
     _timer = Timer.periodic(announceInterval, (_) => probeNow());
     probeNow();
+    // 头两次补发：UDP 丢一个包就要再等 5 秒，面板会一直转圈。
+    for (final timer in _burst) {
+      timer.cancel();
+    }
+    _burst
+      ..clear()
+      ..addAll([
+        Timer(const Duration(milliseconds: 800), () {
+          if (_active) probeNow();
+        }),
+        Timer(const Duration(seconds: 2), () {
+          if (_active) probeNow();
+        }),
+      ]);
     AppLog.i('lan', '设备发现已启动（主动寻找，UDP $discoveryPort）');
   }
 
@@ -200,6 +220,10 @@ class LanDiscovery {
   Future<void> stop() async {
     _timer?.cancel();
     _timer = null;
+    for (final timer in _burst) {
+      timer.cancel();
+    }
+    _burst.clear();
     _active = false;
     _devices.clear();
     AppLog.i('lan', '设备发现已转为被动监听');
@@ -208,6 +232,7 @@ class LanDiscovery {
   /// 彻底关闭（应用退出时调用）。
   Future<void> close() async {
     await stop();
+    await _WifiMulticastLock.release();
     _socket?.close();
     _socket = null;
     AppLog.i('lan', '设备发现已关闭');
@@ -241,8 +266,22 @@ class LanDiscovery {
           'platform': platform,
         }),
       );
-      // 只回给问的人，不做广播，避免打扰同网段其它设备。
+      // 只回给问的人，不做周期广播，避免打扰同网段其它设备。
       socket.send(payload, probe.address, discoveryPort);
+      // 再补一份到对方所在 /24 的广播地址：单播回包在多网卡 / 防火墙场景下
+      // 偶尔会被丢掉，而推送方的 socket 绑的是 anyIPv4，广播包同样能收到。
+      final parts = probe.address.address.split('.');
+      if (parts.length == 4) {
+        try {
+          socket.send(
+            payload,
+            InternetAddress('${parts[0]}.${parts[1]}.${parts[2]}.255'),
+            discoveryPort,
+          );
+        } catch (_) {
+          // 补发失败无所谓，单播那一份已经发过了。
+        }
+      }
     } catch (_) {
       // 单次应答失败无所谓，下次 probe 还会有机会。
     }
@@ -333,5 +372,36 @@ class LanDiscovery {
   void _emit() {
     if (_controller.isClosed) return;
     _controller.add(devices);
+  }
+}
+
+/// 安卓的 Wi-Fi 省电会过滤广播 / 组播 UDP：没有 MulticastLock 时，别的设备
+/// 发来的 `flow-probe` 经常收不到，表现就是「Windows 找不到安卓」。
+/// 其他平台是空实现；原生侧见 `MainActivity.kt` 的 WIFI_CHANNEL。
+class _WifiMulticastLock {
+  static const MethodChannel _channel = MethodChannel(
+    'com.kniephos.kniephos/wifi',
+  );
+  static bool _held = false;
+
+  static Future<void> acquire() async {
+    if (!Platform.isAndroid || _held) return;
+    try {
+      await _channel.invokeMethod<void>('acquireMulticastLock');
+      _held = true;
+      AppLog.i('lan', '已持有组播锁（安卓广播发现）');
+    } catch (e) {
+      AppLog.w('lan', '申请组播锁失败，可能收不到局域网广播：$e');
+    }
+  }
+
+  static Future<void> release() async {
+    if (!Platform.isAndroid || !_held) return;
+    _held = false;
+    try {
+      await _channel.invokeMethod<void>('releaseMulticastLock');
+    } catch (_) {
+      // 释放失败随系统回收，不影响使用。
+    }
   }
 }

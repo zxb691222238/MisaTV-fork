@@ -1,7 +1,7 @@
 import 'dart:async';
-import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../app.dart';
 import '../models/site_config.dart';
@@ -9,9 +9,13 @@ import '../models/vod.dart';
 import '../services/discover/cover_images.dart';
 import '../services/jar_spider/spider_failure.dart';
 import 'immersive/immersive_metrics.dart';
+import 'immersive/immersive_picker.dart';
+import 'immersive/immersive_tokens.dart';
 import 'immersive/immersive_widgets.dart';
+import 'immersive/tv_keys.dart';
 import 'open_player.dart';
 import 'pages/player_page.dart';
+import 'widgets/mouse_drag_scroll.dart';
 
 /// TV 版专用的电影感详情页。
 ///
@@ -39,12 +43,29 @@ class TvDetailPage extends StatefulWidget {
 }
 
 class _TvDetailPageState extends State<TvDetailPage> {
+  /// 集数超过这个值就改成横向货架：长网格在电视上要反复上下翻页。
+  static const int _episodeShelfThreshold = 12;
+
+  /// 横向货架里单集卡片的宽度与间距。
+  static const double _episodeTileWidth = 168;
+  static const double _episodeShelfGap = 12;
+
+  /// 滚动时在视口两端留出的余量：聚焦卡片不贴边，发光不被裁掉。
+  static const double _episodeShelfEdge = 24;
+
   VodDetail? _detail;
   String _flag = '';
   String? _error;
   bool _playing = false;
   int _initialEpisode = 0;
   final FocusNode _playFocus = FocusNode(debugLabel: 'tv-detail-play');
+  final ScrollController _episodeShelfController = ScrollController();
+
+  /// 货架卡片各自的焦点节点：显式管理左右移动，不依赖默认遍历。
+  final Map<int, FocusNode> _episodeNodes = <int, FocusNode>{};
+
+  /// 已经对齐过的「线路 + 集数 + 当前集」组合：避免每次重建都抢用户的滚动位置。
+  String _episodeShelfAlignedFor = '';
 
   @override
   void initState() {
@@ -55,7 +76,94 @@ class _TvDetailPageState extends State<TvDetailPage> {
   @override
   void dispose() {
     _playFocus.dispose();
+    for (final node in _episodeNodes.values) {
+      node.dispose();
+    }
+    _episodeShelfController.dispose();
     super.dispose();
+  }
+
+  FocusNode _episodeNode(int index) => _episodeNodes.putIfAbsent(
+    index,
+    () => FocusNode(debugLabel: 'tv-episode-$index'),
+  );
+
+  /// 当前获得焦点的集序号；焦点不在货架里时返回 null。
+  int? _focusedEpisodeIndex() {
+    for (final entry in _episodeNodes.entries) {
+      if (entry.value.hasPrimaryFocus) return entry.key;
+    }
+    return null;
+  }
+
+  /// 货架内左右键：自己算目标集、滚动、再聚焦。
+  ///
+  /// 目标卡片还没构建时先滚过去，等它建出来再聚焦；到达两端时停住，
+  /// 不让焦点跳到页面别处。
+  KeyEventResult _onShelfKey(KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final intent = tvIntentOf(event.logicalKey, tvSemantics: true);
+    if (intent != TvIntent.left && intent != TvIntent.right) {
+      // 上下键仍交给默认遍历：从货架回到上方按钮、进入下方内容。
+      return KeyEventResult.ignored;
+    }
+    final current = _focusedEpisodeIndex();
+    if (current == null) return KeyEventResult.ignored;
+    final target = current + (intent == TvIntent.right ? 1 : -1);
+    if (target < 0 || target >= _episodes.length) {
+      return KeyEventResult.handled;
+    }
+    _focusEpisode(target);
+    return KeyEventResult.handled;
+  }
+
+  /// 把第 [index] 集滚进视口并聚焦。
+  void _focusEpisode(int index) {
+    if (!_episodeShelfController.hasClients) return;
+    _scrollEpisodeIntoView(index);
+    final node = _episodeNode(index);
+    if (node.context != null) {
+      node.requestFocus();
+      return;
+    }
+    // 卡片还没构建：等这一帧布局完再聚焦，最多再等两帧。
+    _focusEpisodeWhenBuilt(index, 2);
+  }
+
+  /// 把第 [index] 集滚进视口（不抢焦点）。
+  void _scrollEpisodeIntoView(int index) {
+    final controller = _episodeShelfController;
+    if (!controller.hasClients) return;
+    final position = controller.position;
+    final pitch = _episodeTileWidth + _episodeShelfGap;
+    final start = index * pitch;
+    final end = start + _episodeTileWidth;
+    final viewStart = position.pixels;
+    final viewEnd = viewStart + position.viewportDimension;
+    var target = viewStart;
+    if (end > viewEnd - _episodeShelfEdge) {
+      target = end + _episodeShelfEdge - position.viewportDimension;
+    } else if (start < viewStart + _episodeShelfEdge) {
+      target = start - _episodeShelfEdge;
+    }
+    target = target.clamp(0.0, position.maxScrollExtent);
+    if ((target - position.pixels).abs() > 0.5) {
+      position.jumpTo(target);
+    }
+  }
+
+  void _focusEpisodeWhenBuilt(int index, int retries) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final node = _episodeNode(index);
+      if (node.context != null) {
+        node.requestFocus();
+        return;
+      }
+      if (retries > 0) _focusEpisodeWhenBuilt(index, retries - 1);
+    });
   }
 
   SourceBean? get _site =>
@@ -181,55 +289,95 @@ class _TvDetailPageState extends State<TvDetailPage> {
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
+  /// 菜单键：直接切换播放线路。
+  ///
+  /// 线路标签在页面上是一排小胶囊，线路多时遥控器要来回找；菜单键给一条
+  /// 直达路径，选择器里焦点自动落在当前线路。
+  Future<void> _showLinePicker() async {
+    final flags = _detail?.flags ?? const <String>[];
+    if (flags.length < 2) {
+      _toast('当前只有一个播放线路');
+      return;
+    }
+    final flag = await showImmersivePicker<String>(
+      context,
+      title: '切换播放线路',
+      options: [for (final item in flags) (label: item, value: item)],
+      selected: _flag,
+    );
+    if (!mounted || flag == null || flag == _flag) return;
+    setState(() {
+      _flag = flag;
+      _initialEpisode = 0;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final detail = _detail;
     final m = ImmersiveMetrics.of(context);
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          _TvBackdrop(
-            image: detail?.pic.isNotEmpty == true
-                ? detail!.pic
-                : widget.item.cleanPic,
-            title: detail?.name ?? widget.item.name,
-          ),
-          SafeArea(
-            child: CustomScrollView(
-              slivers: [
-                SliverToBoxAdapter(child: _buildTopBar(context, m)),
-                if (_error != null)
-                  SliverFillRemaining(
-                    hasScrollBody: false,
-                    child: _buildError(context),
-                  )
-                else if (detail == null)
-                  const SliverFillRemaining(
-                    hasScrollBody: false,
-                    child: Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          CircularProgressIndicator(strokeWidth: 3),
-                          SizedBox(height: 18),
-                          Text('正在准备影片…'),
-                        ],
-                      ),
-                    ),
-                  )
-                else ...[
-                  SliverToBoxAdapter(child: _buildOverview(context, detail, m)),
-                  if (detail.flags.length > 1)
-                    SliverToBoxAdapter(child: _buildFlags(context, detail, m)),
-                  SliverToBoxAdapter(child: _buildEpisodes(context, detail, m)),
-                ],
-                const SliverToBoxAdapter(child: SizedBox(height: 56)),
-              ],
+    return Focus(
+      // 菜单键切线路：卡片与按钮都不消费菜单键，事件会冒到这里。
+      onKeyEvent: (node, event) {
+        if (event is! KeyDownEvent) return KeyEventResult.ignored;
+        if (tvIntentOf(event.logicalKey, tvSemantics: true) != TvIntent.menu) {
+          return KeyEventResult.ignored;
+        }
+        unawaited(_showLinePicker());
+        return KeyEventResult.handled;
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            _TvBackdrop(
+              image: detail?.pic.isNotEmpty == true
+                  ? detail!.pic
+                  : widget.item.cleanPic,
+              title: detail?.name ?? widget.item.name,
             ),
-          ),
-        ],
+            SafeArea(
+              child: CustomScrollView(
+                slivers: [
+                  SliverToBoxAdapter(child: _buildTopBar(context, m)),
+                  if (_error != null)
+                    SliverFillRemaining(
+                      hasScrollBody: false,
+                      child: _buildError(context),
+                    )
+                  else if (detail == null)
+                    const SliverFillRemaining(
+                      hasScrollBody: false,
+                      child: Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            CircularProgressIndicator(strokeWidth: 3),
+                            SizedBox(height: 18),
+                            Text('正在准备影片…'),
+                          ],
+                        ),
+                      ),
+                    )
+                  else ...[
+                    SliverToBoxAdapter(
+                      child: _buildOverview(context, detail, m),
+                    ),
+                    if (detail.flags.length > 1)
+                      SliverToBoxAdapter(
+                        child: _buildFlags(context, detail, m),
+                      ),
+                    SliverToBoxAdapter(
+                      child: _buildEpisodes(context, detail, m),
+                    ),
+                  ],
+                  const SliverToBoxAdapter(child: SizedBox(height: 56)),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -482,13 +630,22 @@ class _TvDetailPageState extends State<TvDetailPage> {
                           ? Theme.of(context).colorScheme.primary
                                 .withValues(alpha: 0.20)
                           : Colors.white.withValues(alpha: 0.07),
-                      borderRadius: BorderRadius.circular(10),
+                      borderRadius: BorderRadius.circular(
+                        ImmersiveTokens.radiusButton,
+                      ),
                       border: Border.all(
                         color: active || _flag == flag
-                            ? Theme.of(context).colorScheme.primary
-                            : Colors.white.withValues(alpha: 0.10),
-                        width: active ? 2 : 1,
+                            ? ImmersiveTokens.focusRing(
+                                Theme.of(context).colorScheme.primary,
+                              )
+                            : ImmersiveTokens.stroke,
+                        width: active ? ImmersiveTokens.ringWidth : 1,
                       ),
+                      boxShadow: active
+                          ? ImmersiveTokens.focusShadow(
+                              Theme.of(context).colorScheme.primary,
+                            )
+                          : const [],
                     ),
                     child: Text(
                       flag,
@@ -515,6 +672,7 @@ class _TvDetailPageState extends State<TvDetailPage> {
   ) {
     final theme = Theme.of(context);
     final episodes = _episodes;
+    if (episodes.length > _episodeShelfThreshold) _alignEpisodeShelf();
     return Padding(
       padding: EdgeInsets.fromLTRB(m.gutter, 0, m.gutter, 12),
       child: Column(
@@ -554,6 +712,44 @@ class _TvDetailPageState extends State<TvDetailPage> {
                 color: Colors.white.withValues(alpha: 0.54),
               ),
             )
+          else if (episodes.length > _episodeShelfThreshold)
+            // 集数多时改成横向货架：遥控器左右键一路按过去，不必在长网格里
+            // 反复上下翻页。
+            //
+            // 焦点与滚动由 [_onShelfKey] / [_focusEpisode] 显式管理，不依赖默认
+            // 方向键遍历：懒加载列表里相邻卡片可能还没构建，默认遍历会找不到
+            // 下一项，焦点就跳出货架了。
+            Focus(
+              onKeyEvent: (node, event) => _onShelfKey(event),
+              child: SizedBox(
+                height: 82,
+                child: ScrollConfiguration(
+                  behavior: const MouseDragScrollBehavior(),
+                  child: ListView.separated(
+                    controller: _episodeShelfController,
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.only(top: 6, bottom: 12),
+                    itemCount: episodes.length,
+                    separatorBuilder: (_, _) =>
+                        const SizedBox(width: _episodeShelfGap),
+                    itemBuilder: (context, index) {
+                      final episode = episodes[index];
+                      return SizedBox(
+                        width: _episodeTileWidth,
+                        child: _TvEpisodeTile(
+                          focusNode: _episodeNode(index),
+                          label: episode.name.trim().isEmpty
+                              ? '第 ${index + 1} 集'
+                              : episode.name.trim(),
+                          selected: index == _defaultEpisode,
+                          onTap: () => _play(index),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            )
           else
             LayoutBuilder(
               builder: (context, constraints) {
@@ -588,6 +784,26 @@ class _TvDetailPageState extends State<TvDetailPage> {
         ],
       ),
     );
+  }
+
+  /// 货架首帧把当前集滚进视口：续播第 80 集时不必从头按 80 次右键。
+  ///
+  /// 只有真正滚成功才记下对齐标记：列表还没挂上（例如刚从网格切过来）时
+  /// 下一帧再试，最多 [retries] 次。
+  void _alignEpisodeShelf([int retries = 3]) {
+    final key = '$_flag|${_episodes.length}|$_defaultEpisode';
+    if (key == _episodeShelfAlignedFor) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || key == _episodeShelfAlignedFor) return;
+      if (!_episodeShelfController.hasClients) {
+        if (retries > 0) _alignEpisodeShelf(retries - 1);
+        return;
+      }
+      _episodeShelfAlignedFor = key;
+      final target = _defaultEpisode;
+      if (target <= 0) return;
+      _scrollEpisodeIntoView(target);
+    });
   }
 
   Widget _buildError(BuildContext context) {
@@ -626,21 +842,15 @@ class _TvBackdrop extends StatelessWidget {
             ),
           ),
         ),
-        if (url.isNotEmpty)
-          Positioned.fill(
-            child: ImageFiltered(
-              imageFilter: ImageFilter.blur(sigmaX: 30, sigmaY: 30),
-              child: Opacity(
-                opacity: 0.52,
-                child: Image.network(
-                  url,
-                  fit: BoxFit.cover,
-                  cacheWidth: 1100,
-                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
-                ),
-              ),
-            ),
+        // 背景优先用横版剧照（豆瓣 / TMDB 补图），比模糊的竖版海报更有影院感；
+        // 拿不到横图时 ImmersiveBackdrop 自己退到渐变占位。
+        Positioned.fill(
+          child: ImmersiveBackdrop(
+            title: title,
+            fallback: image,
+            fit: BoxFit.cover,
           ),
+        ),
         const DecoratedBox(
           decoration: BoxDecoration(
             gradient: LinearGradient(
@@ -803,13 +1013,13 @@ class _TvActionButton extends StatelessWidget {
       autofocus: autofocus,
       onTap: enabled ? onTap : () {},
       builder: (context, active) => AnimatedScale(
-        scale: active ? 1.05 : 1,
-        duration: const Duration(milliseconds: 160),
-        curve: Curves.easeOutCubic,
+        scale: active ? ImmersiveTokens.scaleButton : 1,
+        duration: ImmersiveTokens.focusDuration,
+        curve: ImmersiveTokens.focusCurve,
         child: Opacity(
           opacity: enabled ? 1 : 0.48,
           child: Container(
-            height: 56,
+            height: 64,
             padding: const EdgeInsets.symmetric(horizontal: 22),
             decoration: BoxDecoration(
               color: primary
@@ -817,23 +1027,15 @@ class _TvActionButton extends StatelessWidget {
                         ? theme.colorScheme.primary
                         : const Color(0xFFF2F5EF))
                   : Colors.white.withValues(alpha: active ? 0.18 : 0.09),
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: BorderRadius.circular(ImmersiveTokens.radiusButton),
               border: Border.all(
                 color: !primary && active
-                    ? theme.colorScheme.primary
+                    ? ImmersiveTokens.focusRing(theme.colorScheme.primary)
                     : Colors.transparent,
-                width: 2,
+                width: active ? ImmersiveTokens.ringWidth : 1,
               ),
               boxShadow: primary && active
-                  ? [
-                      BoxShadow(
-                        color: theme.colorScheme.primary.withValues(
-                          alpha: 0.32,
-                        ),
-                        blurRadius: 24,
-                        offset: const Offset(0, 8),
-                      ),
-                    ]
+                  ? ImmersiveTokens.focusShadow(theme.colorScheme.primary)
                   : null,
             ),
             child: Row(
@@ -874,21 +1076,24 @@ class _TvEpisodeTile extends StatelessWidget {
     required this.label,
     required this.onTap,
     this.selected = false,
+    this.focusNode,
   });
 
   final String label;
   final VoidCallback onTap;
   final bool selected;
+  final FocusNode? focusNode;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return ImmersiveFocusable(
+      focusNode: focusNode,
       onTap: onTap,
       builder: (context, active) => AnimatedScale(
-        scale: active ? 1.055 : 1,
-        duration: const Duration(milliseconds: 150),
-        curve: Curves.easeOutCubic,
+        scale: active ? ImmersiveTokens.scaleChip : 1,
+        duration: ImmersiveTokens.focusDuration,
+        curve: ImmersiveTokens.focusCurve,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 150),
           alignment: Alignment.center,
@@ -897,15 +1102,18 @@ class _TvEpisodeTile extends StatelessWidget {
             color: active
                 ? theme.colorScheme.primary.withValues(alpha: 0.24)
                 : Colors.white.withValues(alpha: selected ? 0.13 : 0.07),
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(ImmersiveTokens.radiusButton),
             border: Border.all(
               color: active
-                  ? theme.colorScheme.primary
+                  ? ImmersiveTokens.focusRing(theme.colorScheme.primary)
                   : (selected
                         ? theme.colorScheme.primary.withValues(alpha: 0.52)
-                        : Colors.white.withValues(alpha: 0.09)),
-              width: active ? 2 : 1,
+                        : ImmersiveTokens.stroke),
+              width: active ? ImmersiveTokens.ringWidth : 1,
             ),
+            boxShadow: active
+                ? ImmersiveTokens.focusShadow(theme.colorScheme.primary)
+                : const [],
           ),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,

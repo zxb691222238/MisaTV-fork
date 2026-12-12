@@ -62,8 +62,8 @@ class ImmersiveFavoritesPage extends StatelessWidget {
                     gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
                       maxCrossAxisExtent: m.posterMaxExtent,
                       mainAxisExtent: m.cardExtent,
-                      crossAxisSpacing: 18,
-                      mainAxisSpacing: 22,
+                      crossAxisSpacing: 16,
+                      mainAxisSpacing: 20,
                     ),
                     itemCount: items.length,
                     itemBuilder: (context, index) {
@@ -93,6 +93,19 @@ class ImmersiveFavoritesPage extends StatelessWidget {
                                 ),
                               );
                             },
+                            // 遥控器没有鼠标去点右上角的小按钮：长按 / 菜单键
+                            // 呼出同一组操作。
+                            onLongPress: () => showImmersiveActionMenu(
+                              context,
+                              title: item.name,
+                              actions: [
+                                (
+                                  icon: Icons.star_outline_rounded,
+                                  label: '取消收藏',
+                                  onTap: () => app.removeFavorite(item.key),
+                                ),
+                              ],
+                            ),
                           ),
                           Positioned(
                             right: 4,

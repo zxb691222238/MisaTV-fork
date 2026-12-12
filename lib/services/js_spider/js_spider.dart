@@ -79,7 +79,14 @@ class JsSpiderService {
     var items = MovieParser.toItems(body.movie, site.key);
     final classes = body.classes;
     if (items.isEmpty) {
-      final vodText = await _invoke(site, 'homeVod', const []);
+      // homeVod 只是兜底动作：真实猫源 bundle 大量不注册这个子路由（404），
+      // 抛错会把整个首页加载拖垮，这里按「没有推荐内容」处理。
+      String vodText = '';
+      try {
+        vodText = await _invoke(site, 'homeVod', const []);
+      } catch (_) {
+        vodText = '';
+      }
       if (vodText.trim().isNotEmpty) {
         final vodBody = MovieParser.parseJson(vodText);
         final vodItems = MovieParser.toItems(vodBody.movie, site.key);
@@ -170,6 +177,32 @@ class JsSpiderService {
     _throwIfError(text);
     return text;
   }
+
+  /// 调用蜘蛛的 `action`（TVBox 配置中心 / 扫码登录入口），返回原始 JSON。
+  Future<String> action(SourceBean site, String action) =>
+      _invoke(site, 'action', [action]);
+
+  /// 猫源 bundle 的直连地址（`http://127.0.0.1:<当前端口><路径>`）。
+  ///
+  /// bundle 自带页面里的接口用的是**根绝对路径**（如 `/website/...`），经本机
+  /// 中继的 `/nodecat/<id>/…` 前缀打开会全部 404，所以必须直连 bundle 自己。
+  /// 进程没起来时顺手拉起（只用本地脚本缓存，不联网）；拿不到端口返回 null。
+  Future<String?> catDirectUrl(SourceBean site, String path) async {
+    final uri = Uri.tryParse(site.api);
+    if (uri == null || uri.scheme != 'nodecat' || uri.host.isEmpty) {
+      return null;
+    }
+    final port = await NodeCatVodService.shared.ensurePort(uri.host);
+    if (port <= 0) return null;
+    return 'http://127.0.0.1:$port$path';
+  }
+
+  /// 重启指定猫源的 Node 进程（配置页写盘后调用）。
+  ///
+  /// bundle 可能把 `default.db.json` 缓存在内存里；不重启的话刚在 `/website` 登录的
+  /// 网盘，猫源自己的播放链路仍按旧配置走。下次调用会重新拉起进程并读到新配置。
+  Future<void> restartCat(String catId) =>
+      NodeCatVodService.shared.restart(catId);
 
   void _throwIfError(String text) {
     final t = text.trim();

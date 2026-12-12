@@ -13,6 +13,9 @@ class JarSpiderService {
 
   Future<void> Function(String provider)? refreshDriveSession;
 
+  /// 网盘「免登录直链」开关（Web 版没有蜘蛛，保持接口一致）。
+  bool Function()? guestDriveEnabled;
+
   Future<void> resetDriveState() async {}
 
   Future<void> stopPlayback() async {}
@@ -25,6 +28,13 @@ class JarSpiderService {
   static bool isLocalChunkPlayUrl(String url) => false;
 
   String globalJar = '';
+
+  bool supportsAListLogin(SourceBean site) => false;
+
+  Future<bool> prepareAListLogin(
+    SourceBean site,
+    Future<Map<String, String>?> Function(String origin) prompt,
+  ) async => true;
 
   Future<CmsResult> home(SourceBean site) async => const CmsResult();
 
@@ -46,6 +56,8 @@ class JarSpiderService {
     String id, {
     List<String> vipFlags = const [],
   }) async => null;
+
+  Future<String> action(SourceBean site, String action) async => '';
 
   /// Web 版没有壳内取流进程，探针直接视为就绪。
   Future<bool> warmUpLocalPlayUrl(

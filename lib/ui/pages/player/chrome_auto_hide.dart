@@ -11,6 +11,8 @@ import 'dart:async';
 ///    这时候整条栏消失会直接打断操作。
 /// 3. 鼠标离开后重新开始倒计时，与「唤出后不作任何操作」行为一致。
 /// 4. 收起后移动鼠标只负责显示光标，不重新唤出控制栏。
+/// 5. 遥控器焦点落在控制栏里时**同样不收起**：焦点跟着按钮走，栏一消失
+///    焦点就落到看不见的地方，方向键随即失灵。
 class PlayerChromeAutoHide {
   PlayerChromeAutoHide({
     required this.hideDelay,
@@ -32,15 +34,18 @@ class PlayerChromeAutoHide {
   /// 鼠标是否停在顶栏 / 底栏上。
   bool hovering = false;
 
+  /// 焦点是否在顶栏 / 底栏里（遥控器正在里面移动）。
+  bool focusHolding = false;
+
   /// 倒计时是否在走（供测试断言）。
   bool get isPending => _timer?.isActive ?? false;
 
   /// 控制栏刚显示 / 有交互时调用：重置倒计时。
   void schedule() {
     _timer?.cancel();
-    if (hovering) return;
+    if (hovering || focusHolding) return;
     _timer = Timer(hideDelay, () {
-      if (hovering || !isPlaying()) return;
+      if (hovering || focusHolding || !isPlaying()) return;
       onHide();
     });
   }
@@ -51,6 +56,17 @@ class PlayerChromeAutoHide {
     hovering = value;
     if (value) {
       // 进入：立刻取消，别让残留的计时器把栏收掉。
+      _timer?.cancel();
+      return;
+    }
+    schedule();
+  }
+
+  /// 焦点进入 / 离开顶栏与底栏：规则与 [setHovering] 完全对称。
+  void setFocusHolding(bool value) {
+    if (focusHolding == value) return;
+    focusHolding = value;
+    if (value) {
       _timer?.cancel();
       return;
     }

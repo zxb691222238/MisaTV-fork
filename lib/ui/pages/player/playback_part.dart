@@ -3,9 +3,9 @@ part of '../player_page.dart';
 /// 以下逻辑由 [player_page.dart] 的 part 拆分而来，仍可访问 State 私有成员。
 extension _PlayerPlaybackExt on _PlayerPageState {
   Future<void> _showPlaybackSettings() async {
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
+    await showPlayerSheet<void>(
+      context,
+      title: '播放设置',
       builder: (ctx) {
         final theme = Theme.of(ctx);
         Widget item({
@@ -14,102 +14,80 @@ extension _PlayerPlaybackExt on _PlayerPageState {
           required String subtitle,
           required VoidCallback onTap,
           bool enabled = true,
-        }) => ListTile(
-          enabled: enabled,
-          contentPadding: EdgeInsets.zero,
+        }) => PlayerSheetTile(
           leading: Icon(icon),
-          title: Text(title),
-          subtitle: Text(
-            subtitle,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-          ),
+          title: title,
+          subtitle: subtitle,
+          enabled: enabled,
           trailing: enabled ? const Icon(Icons.chevron_right_rounded) : null,
-          onTap: enabled
-              ? () {
-                  Navigator.of(ctx).pop();
-                  onTap();
-                }
-              : null,
+          onTap: () {
+            Navigator.of(ctx).pop();
+            onTap();
+          },
         );
-        return SafeArea(
-          child: ConstrainedBox(
-            // 小窗只有 480×292：整张面板必须可滚动，否则底部入口会被窗口
-            // 底边裁掉，根本点不到。
-            constraints: BoxConstraints(
-              maxHeight: MediaQuery.sizeOf(ctx).height * 0.92,
-            ),
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(20, 4, 20, 18),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('播放设置', style: theme.textTheme.titleLarge),
-                  const SizedBox(height: 8),
-                  item(
-                    icon: Icons.aspect_ratio_rounded,
-                    title: '画面比例',
-                    subtitle: _fit.label,
-                    onTap: _showFit,
-                  ),
-                  if (_mdkEnabled)
-                    item(
-                      icon: Icons.audiotrack_rounded,
-                      title: '音轨',
-                      subtitle: _audioOptions.length > 1
-                          ? _audioLabelOf(_activeAudio)
-                          : '当前视频只有一条音轨',
-                      enabled: _audioOptions.length > 1,
-                      onTap: _showAudioTracks,
-                    ),
-                  item(
-                    icon: Icons.chat_bubble_outline_rounded,
-                    title: '弹幕设置',
-                    subtitle: _danmakuSummary(),
-                    onTap: _showDanmakuPanel,
-                  ),
-                  item(
-                    icon: Icons.open_in_new_rounded,
-                    title: '外部播放器',
-                    subtitle: '自动检测 + 设置中添加的播放器',
-                    onTap: _showExternalPlayers,
-                  ),
-                  item(
-                    icon: Icons.download_rounded,
-                    title: '下载视频',
-                    subtitle: '保存到边播缓存目录下的 downloads 文件夹',
-                    onTap: _downloadCurrentVideo,
-                  ),
-                  SwitchListTile.adaptive(
-                    contentPadding: EdgeInsets.zero,
-                    value: _ephemeral,
-                    onChanged: (value) {
-                      _setState(() => _ephemeral = value);
-                      Navigator.of(ctx).pop();
-                      _toast(value ? '已开启无痕播放：本次不写观看历史' : '已关闭无痕播放');
-                    },
-                    secondary: const Icon(Icons.visibility_off_outlined),
-                    title: const Text('无痕播放'),
-                    subtitle: Text(
-                      _app.playerSettings.incognito
-                          ? '设置中的无痕模式已开启；这里的开关只对本次播放生效'
-                          : '本次播放不写入观看历史，也不更新断点进度',
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    '长按画面可临时 1.5x 快进，松开恢复原倍速；长按底栏「弹幕」可单独调整速度 / 屏占 / 屏蔽词；小窗按钮在顶栏。',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurface.withValues(
-                        alpha: 0.76,
-                      ),
-                      height: 1.5,
-                    ),
-                  ),
-                ],
+        return SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              item(
+                icon: Icons.aspect_ratio_rounded,
+                title: '画面比例',
+                subtitle: _fit.label,
+                onTap: _showFit,
               ),
-            ),
+              if (_mdkEnabled)
+                item(
+                  icon: Icons.audiotrack_rounded,
+                  title: '音轨',
+                  subtitle: _audioOptions.length > 1
+                      ? _audioLabelOf(_activeAudio)
+                      : '当前视频只有一条音轨',
+                  enabled: _audioOptions.length > 1,
+                  onTap: _showAudioTracks,
+                ),
+              item(
+                icon: Icons.chat_bubble_outline_rounded,
+                title: '弹幕设置',
+                subtitle: _danmakuSummary(),
+                onTap: _showDanmakuPanel,
+              ),
+              item(
+                icon: Icons.open_in_new_rounded,
+                title: '外部播放器',
+                subtitle: '自动检测 + 设置中添加的播放器',
+                onTap: _showExternalPlayers,
+              ),
+              item(
+                icon: Icons.download_rounded,
+                title: '下载视频',
+                subtitle: '保存到边播缓存目录下的 downloads 文件夹',
+                onTap: _downloadCurrentVideo,
+              ),
+              PlayerSheetSwitchTile(
+                value: _ephemeral,
+                onChanged: (value) {
+                  _setState(() => _ephemeral = value);
+                  Navigator.of(ctx).pop();
+                  _toast(value ? '已开启无痕播放：本次不写观看历史' : '已关闭无痕播放');
+                },
+                secondary: const Icon(Icons.visibility_off_outlined),
+                title: const Text('无痕播放'),
+                subtitle: Text(
+                  _app.playerSettings.incognito
+                      ? '功能中的无痕模式已开启；这里的开关只对本次播放生效'
+                      : '本次播放不写入观看历史，也不更新断点进度',
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '长按画面可临时 1.5x 快进，松开恢复原倍速；长按底栏「弹幕」可单独调整速度 / 屏占 / 屏蔽词；小窗按钮在顶栏。',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurface.withValues(alpha: 0.76),
+                  height: 1.5,
+                ),
+              ),
+            ],
           ),
         );
       },
@@ -117,35 +95,23 @@ extension _PlayerPlaybackExt on _PlayerPageState {
   }
 
   Future<void> _showFit() async {
-    await showModalBottomSheet<void>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('画面比例', style: Theme.of(ctx).textTheme.titleLarge),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final fit in playerFits)
-                    ChoiceChip(
-                      label: Text(fit.label),
-                      selected: _fit == fit,
-                      onSelected: (_) {
-                        Navigator.of(ctx).pop();
-                        unawaited(_setFit(fit));
-                      },
-                    ),
-                ],
-              ),
-            ],
-          ),
-        ),
+    await showPlayerSheet<void>(
+      context,
+      title: '画面比例',
+      builder: (ctx) => Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: [
+          for (final fit in playerFits)
+            ChoiceChip(
+              label: Text(fit.label),
+              selected: _fit == fit,
+              onSelected: (_) {
+                Navigator.of(ctx).pop();
+                unawaited(_setFit(fit));
+              },
+            ),
+        ],
       ),
     );
   }
@@ -157,51 +123,39 @@ extension _PlayerPlaybackExt on _PlayerPageState {
 
   Future<void> _showAudioTracks() async {
     if (_audioOptions.length < 2) return;
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      builder: (ctx) => SafeArea(
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxHeight: MediaQuery.sizeOf(ctx).height * 0.9,
-          ),
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('音轨', style: Theme.of(ctx).textTheme.titleLarge),
-                const SizedBox(height: 6),
-                Text(
-                  '按封装内顺序列出，语言来自媒体元数据。',
-                  style: Theme.of(ctx).textTheme.bodySmall,
-                ),
-                const SizedBox(height: 10),
-                for (final option in _audioOptions)
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: Icon(
-                      _activeAudio == option.index
-                          ? Icons.check_circle_rounded
-                          : Icons.audiotrack_rounded,
-                      color: _activeAudio == option.index
-                          ? Theme.of(ctx).colorScheme.primary
-                          : null,
-                    ),
-                    title: Text(_audioLabel(option)),
-                    subtitle: Text(
-                      '${option.codec.toUpperCase()}'
-                      '${option.channels > 0 ? ' · ${option.channels} 声道' : ''}',
-                    ),
-                    onTap: () {
-                      Navigator.of(ctx).pop();
-                      _selectAudio(option);
-                    },
-                  ),
-              ],
+    await showPlayerSheet<void>(
+      context,
+      title: '音轨',
+      builder: (ctx) => SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '按封装内顺序列出，语言来自媒体元数据。',
+              style: Theme.of(ctx).textTheme.bodySmall,
             ),
-          ),
+            const SizedBox(height: 10),
+            for (final option in _audioOptions)
+              PlayerSheetTile(
+                leading: Icon(
+                  _activeAudio == option.index
+                      ? Icons.check_circle_rounded
+                      : Icons.audiotrack_rounded,
+                  color: _activeAudio == option.index
+                      ? Theme.of(ctx).colorScheme.primary
+                      : null,
+                ),
+                title: _audioLabel(option),
+                subtitle:
+                    '${option.codec.toUpperCase()}'
+                    '${option.channels > 0 ? ' · ${option.channels} 声道' : ''}',
+                onTap: () {
+                  Navigator.of(ctx).pop();
+                  _selectAudio(option);
+                },
+              ),
+          ],
         ),
       ),
     );
@@ -375,6 +329,8 @@ extension _PlayerPlaybackExt on _PlayerPageState {
   }
 
   Future<void> _showSkipSettings() async {
+    // 遥控器上打不了字：电视语义下换成 ±10 秒步进器。
+    if (_tvSemantics) return _showSkipSettingsStepper();
     final introCtrl = TextEditingController(
       text: _skipIntro > 0 ? '$_skipIntro' : '',
     );
@@ -514,5 +470,110 @@ if (_skipIntro > 0) '片头 $_skipIntro 秒',
       ];
     final base = parts.join(' / ');
     return _skipInheritedFrom.isEmpty ? base : '$base（本资源共用）';
+  }
+
+  /// 遥控器版的跳过设置：输入框在电视上没法用，换成 ±10 秒步进器。
+  Future<void> _showSkipSettingsStepper() async {
+    var intro = _skipIntro;
+    var outro = _skipOutro;
+    final action = await showPlayerSheet<String>(
+      context,
+      title: '跳过片头 / 片尾',
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheet) {
+          Widget stepper(String label, int value, ValueChanged<int> onChanged) {
+            return PlayerSheetTile(
+              leading: const Icon(Icons.timer_outlined),
+              title: label,
+              subtitle: value > 0 ? '$value 秒' : '不跳过',
+              onTap: () {},
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: '减少 10 秒',
+                    onPressed: () =>
+                        setSheet(() => onChanged(clampSkipSeconds(value - 10))),
+                    icon: const Icon(Icons.remove_rounded),
+                  ),
+                  IconButton(
+                    tooltip: '增加 10 秒',
+                    onPressed: () =>
+                        setSheet(() => onChanged(clampSkipSeconds(value + 10))),
+                    icon: const Icon(Icons.add_rounded),
+                  ),
+                ],
+              ),
+            );
+          }
+
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (_skipInheritedFrom.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(
+                    '本资源所有剧集共用该设置（当前值来自「$_skipInheritedFrom」）。',
+                    style: Theme.of(ctx).textTheme.bodySmall,
+                  ),
+                ),
+              stepper('片头跳过秒数', intro, (v) => intro = v),
+              stepper('片尾跳过秒数', outro, (v) => outro = v),
+              PlayerSheetTile(
+                leading: const Icon(Icons.flag_outlined),
+                title: '片头设为当前进度',
+                subtitle: _fmt(_position),
+                onTap: () => setSheet(
+                  () => intro = clampSkipSeconds(_position.inSeconds),
+                ),
+              ),
+              PlayerSheetTile(
+                leading: const Icon(Icons.flag_circle_outlined),
+                title: '片尾设为当前剩余',
+                subtitle: _fmt(
+                  _duration > _position ? _duration - _position : Duration.zero,
+                ),
+                onTap: () => setSheet(() {
+                  final remain = _duration - _position;
+                  outro = clampSkipSeconds(
+                    remain.isNegative ? 0 : remain.inSeconds,
+                  );
+                }),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(
+                    onPressed: () => Navigator.of(ctx).pop('clear'),
+                    child: const Text('清除本资源'),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    onPressed: () => Navigator.of(ctx).pop('save'),
+                    child: const Text('保存'),
+                  ),
+                ],
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (action == null) return;
+    if (action == 'clear') {
+      await _saveSkipSegments(0, 0);
+      if (!mounted) return;
+      _toast('已清除该资源所有剧集的跳过设置');
+      return;
+    }
+    await _saveSkipSegments(intro, outro);
+    if (!mounted) return;
+    _toast('已保存：片头 ${intro}s / 片尾 ${outro}s（本资源全部剧集）');
+    if (intro > 0 && _position.inSeconds < intro) {
+      _seekTo(Duration(seconds: intro));
+    }
   }
 }

@@ -14,6 +14,10 @@ import '../../app.dart';
 import '../../core/app_variant.dart';
 import '../parse_play.dart';
 import 'player/chrome_auto_hide.dart';
+import 'player/player_key_map.dart';
+import 'player/player_sheet.dart';
+import '../immersive/immersive_tokens.dart';
+import '../immersive/tv_keys.dart';
 import '../../core/logging/app_log.dart';
 import '../../core/logging/log_redact.dart';
 import '../../core/platform/sleep_inhibitor.dart';
@@ -28,12 +32,12 @@ import '../widgets/danmaku_overlay.dart';
 import '../widgets/hover_marquee_text.dart';
 import '../widgets/hyms_captcha_dialog.dart';
 import '../widgets/mouse_drag_scroll.dart';
+import '../widgets/party_chat_overlay.dart';
 import '../widgets/player_overlay_settings.dart';
 import '../widgets/player_key_help.dart';
 import '../widgets/sleep_timer_sheet.dart';
 import '../widgets/volume_hud.dart';
 import '../widgets/volume_sheet.dart';
-import '../widgets/watch_party_panel.dart';
 import '../../services/drive/drive_line_hint.dart';
 import '../../services/download/video_download_service.dart';
 import '../../services/torrent/magnet.dart';
@@ -41,6 +45,7 @@ import '../../services/boss_key/boss_key_service.dart';
 import '../../services/artwork/artwork_service.dart';
 import '../../services/player/auto_line_switch.dart';
 import '../../services/player/drive_slow_switch.dart';
+import '../../services/player/history_playlist.dart';
 import '../../services/player/network_speed_smoother.dart';
 import '../../services/player/external_players.dart';
 import '../../services/player/skip_segments.dart';
@@ -98,6 +103,8 @@ class PlayerSession {
     this.startPositionMs = 0,
     this.ephemeral = false,
     this.loadFullDetail,
+    this.onClosedProgress,
+    this.historyEpisodeIndex,
   });
 
   final VodDetail detail;
@@ -119,6 +126,14 @@ class PlayerSession {
   /// 历史续播不再先 `await` 一次详情（JAR / 加固壳详情可能几十秒），
   /// 先带着原始集数地址进播放器，由这里异步补全线路与选集。
   final Future<VodDetail?> Function()? loadFullDetail;
+
+  /// 退出播放器时回调最后一次进度（只回调一次）。
+  ///
+  /// 流转接收端用它把进度回传给推送方：接收端是 [ephemeral]，不写本机历史。
+  final void Function(int positionMs, int durationMs)? onClosedProgress;
+
+  /// 原线路下标，独立于快速起播单集列表中的下标。
+  final int? historyEpisodeIndex;
 }
 
 class PlayerPage extends StatefulWidget {
@@ -158,6 +173,8 @@ class _PlayerPageState extends State<PlayerPage>
   late String _flag = widget.session.flag;
   late List<Episode> _episodes = widget.session.episodes;
   late bool _ephemeral = widget.session.ephemeral;
+  final _episodeSheetRevision = ValueNotifier(0);
+  bool _closedProgressReported = false;
   bool _opened = false;
   bool _controls = true;
   bool _cursorVisible = true;
@@ -233,6 +250,64 @@ class _PlayerPageState extends State<PlayerPage>
 
   /// 沉浸观影下窗口本来就全屏，离开播放器时不能把外层沉浸全屏退掉。
   bool _immersiveMode = false;
+
+  /// 是否按标准 TV 遥控器语义解释按键。
+  ///
+  /// TV 版与沉浸观影（大屏外壳）下遥控器才是主要输入设备：OK = 播放/暂停并
+  /// 唤出控制栏、菜单键 = 聚合面板、方向键在控制栏里移动焦点。普通版保持
+  /// 桌面键盘语义（Enter = 全屏），行为完全不变。
+  bool get _tvSemantics => kMisaTv || _immersiveMode;
+
+  /// 播放器根焦点：按键唯一入口 [_onKey] 挂在它上面。
+  final FocusNode _rootFocus = FocusNode(debugLabel: 'player-root');
+
+  /// 控制栏哨兵：包住顶栏 / 中央按钮 / 底栏，用 `hasFocus` 判断焦点是否在栏内。
+  final FocusNode _chromeFocus = FocusNode(debugLabel: 'player-chrome');
+
+  /// 遥控器按 OK 唤出控制栏后，焦点落在这里（中央播放键）。
+  final FocusNode _chromeEntry = FocusNode(debugLabel: 'player-chrome-entry');
+
+  /// 进度条焦点：聚焦时左右键 ±10 秒，长按（按键重复）连续快进 / 快退。
+  final FocusNode _progressFocus = FocusNode(debugLabel: 'player-progress');
+  bool _progressFocused = false;
+
+  /// 鼠标在进度条上的横向位置（相对轨道左端的像素）；null = 鼠标不在进度条上。
+  ///
+  /// 只用来画悬停时间提示：桌面端没有遥控器，用户指着某一处要知道那是第几秒。
+  double? _progressHoverX;
+
+  /// Slider 轨道两端的内缩量（= SliderTheme.overlayShape 的半径）。
+  /// 悬停位置换算成时间、以及把提示摆到指针上方时都要按它对齐。
+  static const _progressInset = 12.0;
+
+  void _updateProgressHover(double? dx) {
+    final current = _progressHoverX;
+    if (dx == null) {
+      if (current == null) return;
+      setState(() => _progressHoverX = null);
+      return;
+    }
+    // 亚像素抖动不重建：鼠标停在原地时指针事件仍会持续上报。
+    if (current != null && (dx - current).abs() < 1) return;
+    setState(() => _progressHoverX = dx);
+  }
+
+  /// 悬停位置对应的播放时间。
+  Duration _progressHoverTime(double dx, double width) {
+    final track = width - _progressInset * 2;
+    if (track <= 0 || _duration.inMilliseconds <= 0) return Duration.zero;
+    final ratio = ((dx - _progressInset) / track).clamp(0.0, 1.0);
+    return Duration(milliseconds: (_duration.inMilliseconds * ratio).round());
+  }
+
+  /// Slider 自带的键盘微调会占住上下键，把焦点卡在进度条上；遥控器语义下
+  /// 只需要外层的 [_progressFocus]，所以让 Slider 的节点不参与焦点遍历
+  /// （鼠标点上去仍会聚焦，桌面键盘习惯不变）。
+  final FocusNode _sliderFocus = FocusNode(
+    debugLabel: 'player-slider',
+    skipTraversal: true,
+  );
+
   bool _landscapeUiApplied = false;
   static const MethodChannel _androidDeviceChannel = MethodChannel(
     'com.kniephos.kniephos/sleep_inhibitor',
@@ -272,7 +347,7 @@ class _PlayerPageState extends State<PlayerPage>
   Timer? _driveSlowTimer;
   int _driveSlowEpisode = -1;
   int _driveSlowSwitchedEpisode = -1;
-  bool _driveSwitchInFlight = false;
+  Completer<void>? _driveSwitchDone;
 
   /// 已经确认「网盘直链读不出尾部索引」的线路（`站点|线路`）。
   ///
@@ -291,11 +366,9 @@ class _PlayerPageState extends State<PlayerPage>
   /// 已经搜索并尝试过的其他源（同一源只换一次）。
   final Set<String> _autoTriedSources = {};
 
-  /// 自动换线流程进行中（防止多个失败回调同时换线）。
-  bool _autoSwitching = false;
-
-  /// 自动换线运行代次：用户手动操作会作废旧的一轮。
-  int _autoRunSeq = 0;
+  /// 自动换线的完成信号，用户手动操作会作废旧的一轮。
+  Completer<void>? _autoSwitchDone;
+  bool get _autoSwitching => _autoSwitchDone != null;
 
   /// 当前这次打开是否已经触发过自动换线（内核 error 回调会重复）。
   bool _autoErrorHandled = false;
@@ -347,8 +420,16 @@ class _PlayerPageState extends State<PlayerPage>
   /// 当前这一集已解析出的播放地址（投屏时据此解出真实上游地址）。
   PlayResult? _currentPlay;
 
-  /// `_currentPlay` 对应的集数下标；切集取链过程中它仍指旧集，避免被外部播放器误用。
+  /// `_currentPlay` 在线路中的集数下标，换线路或换源时清空。
   int? _currentPlayIndex;
+
+  PlayResult? get _cachedCurrentPlay {
+    final play = _currentPlay;
+    if (play == null || !play.playable || _currentPlayIndex != _index) {
+      return null;
+    }
+    return play;
+  }
 
   /// 静音前的音量，取消静音时恢复。
   double _lastVolume = 1.0;
@@ -376,6 +457,7 @@ class _PlayerPageState extends State<PlayerPage>
         _controls = false;
         _cursorVisible = false;
       });
+      _releaseChromeFocus();
     },
   );
 
@@ -399,6 +481,13 @@ class _PlayerPageState extends State<PlayerPage>
   /// 一起看：已消费的远端状态序号，避免同一条暂停 / 拖动被重复应用。
   int _partyActionAppliedSeq = 0;
 
+  /// 一起看：已应用的手动同步序号（房间内任何人点「同步进度」都会 +1）。
+  int _partySyncAppliedSeq = 0;
+
+  /// 一起看：刚做过显式进度对齐（自己拖动 / 跟随对方拖动）时，
+  /// 这之前不再被对方的**普通**状态拽回旧位置（对方还没跟上时尤其明显）。
+  int _partySeekHoldUntil = 0;
+
   /// 播放器「详情」悬浮层开关与每秒刷新时钟 / 网速的计时器。
   bool _detailsVisible = false;
   Timer? _detailsTimer;
@@ -406,6 +495,12 @@ class _PlayerPageState extends State<PlayerPage>
   /// 「详情」用的媒体信息缓存：只在 1 秒采样时读一次 fvp，避免播放器
   /// 每帧回调都把瞬时码率直接画到屏幕上（会剧烈跳动、出现关键帧尖峰）。
   _MediaStats? _mediaStats;
+
+  /// 顶栏显示的当前视频分辨率（`宽×高`）；未知时为空串。
+  ///
+  /// 只在播放器尺寸变化时重算：[_onPlayerValue] 每次回调都会 setState，
+  /// 直接在 build 里读 fvp 的 MediaInfo 太浪费。
+  String _resolutionLabel = '';
 
   /// 平滑后的展示值，避免 libmdk 实时码率的尖峰直接上屏。
   final NetworkSpeedSmoother _netSmoother = NetworkSpeedSmoother();
@@ -423,6 +518,14 @@ class _PlayerPageState extends State<PlayerPage>
           defaultTargetPlatform == TargetPlatform.linux ||
           defaultTargetPlatform == TargetPlatform.macOS ||
           defaultTargetPlatform == TargetPlatform.android);
+
+  /// 安卓端视频输出走 SurfaceView（平台视图），不走 Flutter 纹理。
+  ///
+  /// 纹理模式要把每一帧经 ImageReader 拷进 Flutter 的 GPU 管线，和 UI 合成
+  /// 不同步：帧率被 UI 渲染拖低，画面还会撕裂。SurfaceView 有独立显示层，
+  /// 由 SurfaceFlinger 按屏幕刷新直接合成，帧率与显示同步、不会撕裂。
+  /// fvp 与官方 ExoPlayer 实现都支持这个 viewType。
+  bool get _useSurfaceView => _isAndroid;
 
   /// 安卓端在用户开启 FFmpeg 内核时显式注册 fvp：fvp 默认只在桌面接管
   /// video_player，移动端需要主动 registerWith 才会走 libmdk/FFmpeg 解码。
@@ -510,7 +613,9 @@ class _PlayerPageState extends State<PlayerPage>
   @override
   void initState() {
     super.initState();
-    // Windows 全屏切换只压黑暗入，不缩放视频；其他平台保留原缩放过渡。
+    _chromeFocus.addListener(_syncChromeFocusHolding);
+    _progressFocus.addListener(_onProgressFocusChanged);
+    // 全屏过渡动画：Windows 走瞬切（见 [_fsInstant]），这里只为其他平台准备。
     _fsAnim = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 260),
@@ -530,6 +635,7 @@ class _PlayerPageState extends State<PlayerPage>
           _controls = false;
           _cursorVisible = false;
         });
+        _releaseChromeFocus();
       }
     });
     // 设备流转要靠它判断「是否正在播放」，决定直接播还是先弹确认。
@@ -581,6 +687,8 @@ class _PlayerPageState extends State<PlayerPage>
     _lastAppliedBufferMin = _app.playerSettings.bufferMinSec;
     _lastAppliedBufferMax = _app.playerSettings.bufferMaxSec;
     _immersiveMode = _app.playerSettings.immersiveMode;
+    // 进度条只在遥控器语义下参与焦点遍历（左右 ±10 秒）；桌面版不新增焦点目标。
+    _progressFocus.canRequestFocus = _tvSemantics;
     // 移动端播放时自动横屏：进入播放器即请求横屏，并隐藏系统栏（沉浸模式）
     // 避免系统状态栏/导航栏的白色条盖住播放器按键；退出时（dispose）恢复。
     //
@@ -617,61 +725,93 @@ class _PlayerPageState extends State<PlayerPage>
     _detailsVisible = _app.playerSettings.overlayVisible;
     if (_detailsVisible) _startDetailsTimer();
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await _openEpisode(
+      if (!mounted) return;
+      final opening = _openEpisode(
         index: widget.session.episodeIndex,
         play: widget.session.initialPlay,
         startMs: widget.session.startPositionMs,
       );
-      // 首播已经用「当前一集」发起取链后再补全选集：提前替换 _episodes
-      // 会让在途的 _openEpisode 用错下标。
-      if (mounted && widget.session.loadFullDetail != null) {
-        unawaited(_hydrateDetailFromSession());
-      }
+      await _hydrateDetailFromSession(opening);
     });
   }
 
   /// 后台补全历史快速起播时的完整选集。
   ///
-  /// 只在用户还没有切线路 / 切集时应用；hydrate 失败保持单集会话，
-  /// 不打断当前播放。
-  Future<void> _hydrateDetailFromSession() async {
-    final loader = widget.session.loadFullDetail;
-    if (loader == null) return;
-    final siteAtStart = _site.key;
-    final flagAtStart = _flag;
-    final episodeAtStart = episodeSignature(_episodeName);
-    VodDetail? full;
+  /// 等首播及同集重试结束，再把取流进程让给详情请求。
+  Future<void> _hydrateDetailFromSession(Future<bool> opening) async {
+    final session = widget.session;
+    final loader = session.loadFullDetail;
+    final openSeq = _openSeq;
+    await opening;
+    if (loader == null ||
+        session.episodeIndex < 0 ||
+        session.episodeIndex >= session.episodes.length) {
+      return;
+    }
+    bool isCurrent() =>
+        mounted &&
+        _openSeq == openSeq &&
+        identical(_site, session.site) &&
+        _flag == session.flag &&
+        identical(_episodes, session.episodes);
+    final episode = session.episodes[session.episodeIndex];
+    VodDetail? detail;
+    while (isCurrent()) {
+      // 详情请求期间也可能触发低速换路，等播放器用原选集完成重开。
+      final recovery = _driveSwitchDone ?? _autoSwitchDone;
+      if (recovery != null) {
+        await recovery.future;
+        continue;
+      }
+      if (detail != null) break;
+      detail = await _loadHistoryDetail(loader);
+      if (detail == null) return;
+    }
+    if (detail == null || !isCurrent()) return;
+    final match = locateHistoryEpisode(
+      detail,
+      flag: session.flag,
+      name: episode.name,
+      rawUrl: session.initialPlay == null ? episode.url : '',
+      historyIndex: session.historyEpisodeIndex,
+    );
+    if (match == null) return;
+    final episodes = detail.episodeList(match.flag);
+    final updatedDetail = detail.copyWith(id: session.detail.id);
+    setState(() {
+      if (_currentPlayIndex == _index) _currentPlayIndex = match.index;
+      if (_driveSlowEpisode == _index) _driveSlowEpisode = match.index;
+      if (_driveSlowSwitchedEpisode == _index) {
+        _driveSlowSwitchedEpisode = match.index;
+      }
+      if (_directRetriedEpisode == _index) _directRetriedEpisode = match.index;
+      if (_serveRetriedEpisode == _index) _serveRetriedEpisode = match.index;
+      if (_mediaRetriedEpisode == _index) _mediaRetriedEpisode = match.index;
+      _detail = updatedDetail;
+      _flag = match.flag;
+      _episodes = episodes;
+      _index = match.index;
+    });
+    _episodeSheetRevision.value++;
+    AppLog.i('player', '历史续播已补全选集 ${episodes.length} 集 flag=$_flag');
+  }
+
+  Future<VodDetail?> _loadHistoryDetail(
+    Future<VodDetail?> Function() loader,
+  ) async {
     try {
-      full = await loader();
+      return await loader();
     } catch (e) {
       AppLog.w('player', '历史续播补全选集失败（保持单集）', e);
-      return;
+      return null;
     }
-    if (!mounted || full == null) return;
-    final detail = full;
-    // 用户已经切线路 / 切集 / 换源：不要用旧详情把选择覆盖回去。
-    if (_site.key != siteAtStart ||
-        _flag != flagAtStart ||
-        episodeSignature(_episodeName) != episodeAtStart) {
-      return;
-    }
-    if (!detail.flags.contains(_flag)) return;
-    final episodes = detail.episodeList(_flag);
-    if (episodes.length <= 1) return;
-    final index = matchEpisodeIndex(episodes, _episodeName, _index);
-    if (index < 0) return;
-    setState(() {
-      _detail = detail;
-      _episodes = episodes;
-      _index = index;
-    });
-    AppLog.i('player', '历史续播已补全选集 ${episodes.length} 集 flag=$_flag');
   }
 
   void _onPlayerValue() {
     final controller = _controller;
     if (controller == null || !mounted) return;
     final value = controller.value;
+    _syncResolutionLabel(value);
     // libmdk 对未知时长的直播会给一个接近 Duration 上限的时长；识别到以后
     // 不再显示进度、弹幕与片头片尾逻辑。
     final live = _live || value.duration > const Duration(hours: 24);
@@ -747,17 +887,19 @@ class _PlayerPageState extends State<PlayerPage>
     bool allowLogin = true,
     bool bypassRelay = false,
     bool autoAttempt = false,
+    int? retryOf,
   }) async {
     final app = _app;
     if (!mounted || index < 0 || index >= _episodes.length) return false;
+    // 同集重试沿用本次打开的序号，外部切集、换线或重试会作废旧请求。
+    if (retryOf != null && retryOf != _openSeq) return false;
     if (!autoAttempt) {
       // 用户手动切集 / 重试：作废正在进行的自动换线，并允许重新尝试全部线路。
       _manualSeq++;
       _autoErrorHandled = false;
       _autoTriedAttempts.clear();
       _autoTriedSources.clear();
-      _autoRunSeq++;
-      _autoSwitching = false;
+      _autoSwitchDone = null;
       final done = _autoSearchDone;
       if (done != null && !done.isCompleted) done.complete();
       final sub = _autoSearchSub;
@@ -778,7 +920,7 @@ class _PlayerPageState extends State<PlayerPage>
     // 同一集正在取链时重复点击直接忽略：否则会并发拉多个常驻取流进程、
     // 同时初始化多个 controller，最后真的会同时播放好几份。
     if (play == null && _loadingIndex == index) return false;
-    final seq = ++_openSeq;
+    final seq = retryOf ?? ++_openSeq;
     if (play == null) {
       _loadingIndex = index;
       setState(() {
@@ -862,16 +1004,16 @@ class _PlayerPageState extends State<PlayerPage>
             hint,
             message: target.message,
           );
-          if (!mounted) return false;
+          if (seq != _openSeq || !mounted) return false;
           if (ready) {
             _loadingIndex = null;
-            await _openEpisode(
+            return _openEpisode(
               index: index,
               startMs: startMs,
               allowLogin: false,
               autoAttempt: autoAttempt,
+              retryOf: seq,
             );
-            return false;
           }
         }
       }
@@ -968,6 +1110,7 @@ class _PlayerPageState extends State<PlayerPage>
       _activeAudio = null;
       _errorLogged = false;
       _mediaStats = null;
+      _resolutionLabel = '';
       _netSmoother.reset();
       // 换集/换线路：中继的累计字节归零，否则上一集的流量会算进本集速度。
       PlaySpeedMeter.instance.reset();
@@ -1091,6 +1234,10 @@ class _PlayerPageState extends State<PlayerPage>
       final controller = VideoPlayerController.networkUrl(
         Uri.parse(source.url),
         httpHeaders: source.headers,
+        // 安卓走 SurfaceView：独立显示层，帧率与屏幕刷新同步、不撕裂。
+        viewType: _useSurfaceView
+            ? VideoViewType.platformView
+            : VideoViewType.textureView,
       );
       _controller = controller;
       controller.addListener(_onPlayerValue);
@@ -1184,14 +1331,22 @@ class _PlayerPageState extends State<PlayerPage>
       }
       _applyVideoAspect(controller);
       if (!_ephemeral) {
+        final session = widget.session;
+        final temporaryHistoryPlaylist =
+            session.loadFullDetail != null &&
+            identical(_episodes, session.episodes);
         await app.recordHistory(
           detail: _detail,
           site: _site,
           flag: _flag,
           episodeName: _episodeName,
-          episodeIndex: _index,
+          episodeIndex: temporaryHistoryPlaylist
+              ? session.historyEpisodeIndex ?? _index
+              : _index,
           url: target.url,
-          rawUrl: _episodes[_index].url,
+          rawUrl: temporaryHistoryPlaylist && session.initialPlay != null
+              ? ''
+              : _episodes[_index].url,
           headers: target.headers,
           positionMs: appliedStart,
         );
@@ -1262,39 +1417,39 @@ class _PlayerPageState extends State<PlayerPage>
           _error = '';
         });
         _toast('大文件直链读取超时，正在改用壳内取流');
-        unawaited(() async {
-          final again = await app.sourceService.replayViaServe(
-            site: _site,
-            config: app.config ?? const SiteConfig(),
-            flag: _flag,
-            rawUrl: _episodes[index].url,
+        final again = await app.sourceService.replayViaServe(
+          site: _site,
+          config: app.config ?? const SiteConfig(),
+          flag: _flag,
+          rawUrl: _episodes[index].url,
+        );
+        if (seq != _openSeq || !mounted) return false;
+        if (again == null || !again.playable) {
+          AppLog.w('player', '壳内取流也未取到，改走直连（本集不再重试壳内）index=$index');
+          // ★ 这里**不能**把 `_serveRetriedEpisode` 重置回 -1。
+          //
+          //   实测 2026-11-18 11:02:43 → 11:03:02 出现过死循环：壳内取流失败
+          //   → 重置标记 → 用直链重开 → 看门狗 2.5 秒又判死 → 再次尝试壳内
+          //   → 又失败……每 6.5 秒一轮，用户看到的是「一直在转圈」。
+          //
+          //   现在保留标记：本集的壳内取流已经试过且失败了，就老实用直链，
+          //   由看门狗之外的正常流程处理（`bypassRelay: true` 让 libmdk 自己
+          //   去顺序读，5.7GB 虽然慢但不至于原地打转）。
+          _driveServePreferred.remove('${_site.key}|$_flag');
+          return _openEpisode(
+            index: index,
+            play: target,
+            startMs: startMs,
+            bypassRelay: true,
+            retryOf: seq,
           );
-          if (!mounted) return;
-          if (again == null || !again.playable) {
-            AppLog.w('player', '壳内取流也未取到，改走直连（本集不再重试壳内）index=$index');
-            // ★ 这里**不能**把 `_serveRetriedEpisode` 重置回 -1。
-            //
-            //   实测 2026-11-18 11:02:43 → 11:03:02 出现过死循环：壳内取流失败
-            //   → 重置标记 → 用直链重开 → 看门狗 2.5 秒又判死 → 再次尝试壳内
-            //   → 又失败……每 6.5 秒一轮，用户看到的是「一直在转圈」。
-            //
-            //   现在保留标记：本集的壳内取流已经试过且失败了，就老实用直链，
-            //   由看门狗之外的正常流程处理（`bypassRelay: true` 让 libmdk 自己
-            //   去顺序读，5.7GB 虽然慢但不至于原地打转）。
-            _driveServePreferred.remove('${_site.key}|$_flag');
-            unawaited(
-              _openEpisode(
-                index: index,
-                play: target,
-                startMs: startMs,
-                bypassRelay: true,
-              ),
-            );
-            return;
-          }
-          unawaited(_openEpisode(index: index, play: again, startMs: startMs));
-        }());
-        return false;
+        }
+        return _openEpisode(
+          index: index,
+          play: again,
+          startMs: startMs,
+          retryOf: seq,
+        );
       }
       final controller = _controller;
       _controller = null;
@@ -1337,19 +1492,14 @@ class _PlayerPageState extends State<PlayerPage>
           _error = '';
         });
         _toast('线路加载超时，正在尝试直连播放');
-        unawaited(
-          Future<void>.delayed(const Duration(milliseconds: 500), () {
-            if (mounted) {
-              _openEpisode(
-                index: index,
-                play: target,
-                startMs: startMs,
-                bypassRelay: true,
-              );
-            }
-          }),
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        return _openEpisode(
+          index: index,
+          play: target,
+          startMs: startMs,
+          bypassRelay: true,
+          retryOf: seq,
         );
-        return false;
       }
       if (!autoAttempt && localSpiderUrl && _mediaRetriedEpisode != index) {
         _mediaRetriedEpisode = index;
@@ -1361,12 +1511,8 @@ class _PlayerPageState extends State<PlayerPage>
           _error = '';
         });
         _toast('取流进程未就绪，正在重新取链');
-        unawaited(
-          Future<void>.delayed(const Duration(milliseconds: 800), () {
-            if (mounted) _openEpisode(index: index, startMs: startMs);
-          }),
-        );
-        return false;
+        await Future<void>.delayed(const Duration(milliseconds: 800));
+        return _openEpisode(index: index, startMs: startMs, retryOf: seq);
       }
       // 远程直链被防盗链拒绝（403 / 过期签名）时，fvp 同样只报
       // `invalid or unsupported media`。历史续播复用的是上一次解析出的地址，
@@ -1395,12 +1541,8 @@ class _PlayerPageState extends State<PlayerPage>
           _error = '';
         });
         _toast('播放地址可能已过期，正在重新获取');
-        unawaited(
-          Future<void>.delayed(const Duration(milliseconds: 500), () {
-            if (mounted) _openEpisode(index: index, startMs: startMs);
-          }),
-        );
-        return false;
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        return _openEpisode(index: index, startMs: startMs, retryOf: seq);
       }
       _mediaRetriedEpisode = -1;
       // DASH(MPD) 线路：内置内核（libmdk + 随包 ffmpeg 只有 muxer、没有 dashdec）
@@ -1514,9 +1656,10 @@ class _PlayerPageState extends State<PlayerPage>
     _driveSlowTimer = Timer.periodic(DriveSlowSwitchPolicy.sampleInterval, (
       timer,
     ) {
+      final index = _driveSlowEpisode;
       if (!mounted ||
+          index < 0 ||
           _index != index ||
-          _driveSlowEpisode != index ||
           _error.isNotEmpty ||
           _handedToExternalPlayer) {
         timer.cancel();
@@ -1561,7 +1704,7 @@ class _PlayerPageState extends State<PlayerPage>
     required PlayResult target,
     required int startMs,
   }) async {
-    if (_driveSwitchInFlight ||
+    if (_driveSwitchDone != null ||
         _driveSlowSwitchedEpisode == index ||
         !_site.isJarSpider ||
         !PlayPageUnwrap.isRangeThrottledDriveCdn(target.url) ||
@@ -1569,10 +1712,12 @@ class _PlayerPageState extends State<PlayerPage>
         index >= _episodes.length) {
       return;
     }
-    _driveSwitchInFlight = true;
+    final done = _driveSwitchDone = Completer<void>();
+    final openSeq = _openSeq;
+    final lineKey = '${_site.key}|$_flag';
     _driveSlowSwitchedEpisode = index;
     _serveRetriedEpisode = index;
-    _driveServePreferred.add('${_site.key}|$_flag');
+    _driveServePreferred.add(lineKey);
     final resume = _controller?.value.position.inMilliseconds ?? startMs;
     AppLog.w(
       'player',
@@ -1587,16 +1732,22 @@ class _PlayerPageState extends State<PlayerPage>
         flag: _flag,
         rawUrl: _episodes[index].url,
       );
-      if (!mounted || _index != index) return;
+      if (!mounted || _openSeq != openSeq) return;
       if (again == null || !again.playable) {
-        _driveServePreferred.remove('${_site.key}|$_flag');
+        _driveServePreferred.remove(lineKey);
         AppLog.w('player', '壳内取流未取到，保持当前直链 index=$index');
         _toast('壳内取流未取到，继续使用当前直链');
         return;
       }
-      unawaited(_openEpisode(index: index, play: again, startMs: resume));
+      await _openEpisode(
+        index: index,
+        play: again,
+        startMs: resume,
+        retryOf: openSeq,
+      );
     } finally {
-      _driveSwitchInFlight = false;
+      _driveSwitchDone = null;
+      done.complete();
     }
   }
 
@@ -1640,8 +1791,7 @@ class _PlayerPageState extends State<PlayerPage>
   Future<void> _scheduleAutoSwitch(String reason, {int startMs = 0}) async {
     if (_autoSwitching || !mounted) return;
     if (!_app.playerSettings.autoSwitchLine || _ephemeral) return;
-    _autoSwitching = true;
-    final run = ++_autoRunSeq;
+    final done = _autoSwitchDone = Completer<void>();
     final manual = _manualSeq;
     try {
       // 旧 controller 必须在下一只初始化前彻底释放；否则 fvp/libmdk 的
@@ -1678,7 +1828,8 @@ class _PlayerPageState extends State<PlayerPage>
       }
       await _tryOtherSources(reason: reason, startMs: startMs, manual: manual);
     } finally {
-      if (run == _autoRunSeq) _autoSwitching = false;
+      if (identical(_autoSwitchDone, done)) _autoSwitchDone = null;
+      done.complete();
     }
   }
 
@@ -1864,6 +2015,7 @@ class _PlayerPageState extends State<PlayerPage>
       _flag = flag;
       _episodes = episodes;
       _index = index;
+      _currentPlayIndex = null;
       _driveSlowSwitchedEpisode = -1;
       _resolving = true;
       _buffering = true;
@@ -1880,6 +2032,7 @@ class _PlayerPageState extends State<PlayerPage>
       _activeAudio = null;
       _errorLogged = false;
       _mediaStats = null;
+      _resolutionLabel = '';
       _netSmoother.reset();
       _live = false;
     });
@@ -1977,6 +2130,7 @@ class _PlayerPageState extends State<PlayerPage>
       _flag = flag;
       _episodes = episodes;
       _index = index;
+      _currentPlayIndex = null;
       _error = '';
       _directRetriedEpisode = -1;
       _mediaRetriedEpisode = -1;
@@ -2015,6 +2169,7 @@ class _PlayerPageState extends State<PlayerPage>
       _controls = true;
       _cursorVisible = true;
     });
+    _syncChromeFocusHolding();
     _chromeAutoHide.schedule();
   }
 
@@ -2024,12 +2179,26 @@ class _PlayerPageState extends State<PlayerPage>
   /// 离开：重新开始倒计时，行为与「唤出后不作任何操作」一致。
   void _onChromeHover(bool hovering) => _chromeAutoHide.setHovering(hovering);
 
-  /// 鼠标移动**不再**唤出控制栏（控制栏改为单击唤出）。
+  /// 鼠标移动的处理。
   ///
-  /// 只负责光标：控制栏收起时光标也跟着隐藏，此时移动鼠标必须能看见指针，
-  /// 否则用户既看不到控制栏、也看不到自己在点哪里。静止 3 秒后再收起。
+  /// 开了「鼠标移动唤出控制栏」（默认）时：移动即唤出顶栏 / 底栏，静止后由
+  /// [_chromeAutoHide] 收起——无边框播放器窗口只有顶栏能拖动，必须先点一下才能
+  /// 看到顶栏的旧行为等于「想移动窗口得先点一下」。
+  ///
+  /// 关掉该项时保持旧行为：只负责光标，控制栏收起时光标也跟着隐藏，此时移动
+  /// 鼠标必须能看见指针，否则用户既看不到控制栏、也看不到自己在点哪里。
   void _onPointerMove() {
-    if (!mounted || _controls) return;
+    if (!mounted) return;
+    if (_app.playerSettings.chromeOnMouseMove) {
+      if (_controls) {
+        // 已在显示：移动鼠标算一次交互，重新开始自动收起倒计时。
+        _chromeAutoHide.schedule();
+        return;
+      }
+      _showControls();
+      return;
+    }
+    if (_controls) return;
     if (!_cursorVisible) setState(() => _cursorVisible = true);
     _hideTimer?.cancel();
     _hideTimer = Timer(const Duration(seconds: 3), () {
@@ -2083,6 +2252,7 @@ class _PlayerPageState extends State<PlayerPage>
         _controls = false;
         _cursorVisible = false;
       });
+      _releaseChromeFocus();
     } else {
       _showControls();
     }
@@ -2111,17 +2281,23 @@ class _PlayerPageState extends State<PlayerPage>
   void _togglePlay() {
     final controller = _controller;
     if (controller == null) return;
-    if (controller.value.isPlaying) {
+    final willPause = controller.value.isPlaying;
+    if (willPause) {
       controller.pause();
-      // 一起看：观众的暂停会同步给房主；继续播放不上报，由房主决定何时恢复。
-      unawaited(
-        _publishPartyAction(
-          positionSeconds: controller.value.position.inMilliseconds / 1000.0,
-          paused: true,
-        ),
-      );
     } else {
       controller.play();
+    }
+    // 一起看：暂停 / 继续播放**双向同步**（房主与观众都强制上报）。
+    // 房主走 _publishPartyState(force)，观众走 _publishPartyAction（带 doSeek）。
+    final seconds = controller.value.position.inMilliseconds / 1000.0;
+    if (_app.watchParty.active && !_live) {
+      if (_app.watchParty.hosting) {
+        unawaited(_publishPartyState(force: true, positionSeconds: seconds));
+      } else {
+        unawaited(
+          _publishPartyAction(positionSeconds: seconds, paused: willPause),
+        );
+      }
     }
     _showControls();
   }
@@ -2162,14 +2338,9 @@ class _PlayerPageState extends State<PlayerPage>
     if (safe < Duration.zero) safe = Duration.zero;
     if (total > Duration.zero && safe > total) safe = total;
     controller.seekTo(safe);
-    // 一起看：观众拖动进度会同步给房主；播放 / 暂停状态按本地当下状态带上
-    // （房主只跟随暂停，不会因为这条消息被拉起来播放）。
-    unawaited(
-      _publishPartyAction(
-        positionSeconds: safe.inMilliseconds / 1000.0,
-        paused: !(_playing || controller.value.isPlaying),
-      ),
-    );
+    // 一起看：显式拖动必须带 doSeek 上报（房主与观众都要发），否则对方只能
+    // 等 1.5 秒心跳被动对齐，还会被随后到达的旧位置广播拽回去。
+    unawaited(_publishPartySeek(safe));
   }
 
   /// 手机全屏横向滑动：按屏幕宽度映射成进度，松手才真正 seek。
@@ -2535,11 +2706,11 @@ class _PlayerPageState extends State<PlayerPage>
     _fsToggling = true;
     final next = !_fullscreen;
     try {
-      // 先把过渡动画归零，窗口切换后的第一帧从黑场开始，
-      // 不再出现「先满帧闪一下、再开始动画」的突兀感。
+      // Windows 瞬切：不重置动画，画面不会先黑一帧。其他平台保留压黑淡入，
+      // 先把过渡动画归零，窗口切换后的第一帧从黑场开始。
       setState(() {
         _fullscreen = next;
-        _fsAnim.value = 0;
+        if (!_fsInstant) _fsAnim.value = 0;
       });
       if (_isMobile) {
         await SystemChrome.setEnabledSystemUIMode(
@@ -2553,7 +2724,7 @@ class _PlayerPageState extends State<PlayerPage>
       if (mounted) _toast('全屏切换未完成，请重试');
     } finally {
       // 原生窗口调用失败也不能把淡入动画停在黑场；成功与失败都统一归位。
-      if (mounted) {
+      if (mounted && !_fsInstant) {
         await WidgetsBinding.instance.endOfFrame;
         if (mounted) _fsAnim.forward();
       }
@@ -2567,6 +2738,13 @@ class _PlayerPageState extends State<PlayerPage>
           defaultTargetPlatform == TargetPlatform.iOS);
 
   bool get _isDesktop => !kIsWeb && !_isMobile;
+
+  /// Windows 全屏切换是**瞬时**的：窗口一次切到位，画面全程可见。
+  ///
+  /// 旧实现用「整屏压黑 + 260ms 淡入」去遮窗口尺寸跳变，但全屏窗口铺满屏幕时
+  /// 那一帧纯黑就是「屏幕黑一下」，比尺寸跳变本身更突兀。主流播放器
+  /// （PotPlayer / VLC / mpv）全屏都是瞬切、不压黑，这里对齐它们。
+  bool get _fsInstant => defaultTargetPlatform == TargetPlatform.windows;
 
   Future<void> _toggleAlwaysOnTop() async {
     if (!_isDesktop) return;
@@ -2609,6 +2787,7 @@ class _PlayerPageState extends State<PlayerPage>
     try {
       await _saveProgress();
     } catch (_) {}
+    _reportClosedProgress();
     final exit = widget.onExit;
     if (exit != null) {
       await exit();
@@ -2617,10 +2796,27 @@ class _PlayerPageState extends State<PlayerPage>
     if (mounted) Navigator.of(context).pop();
   }
 
+  /// 把最后一次进度交给 [PlayerSession.onClosedProgress]（只报一次）。
+  ///
+  /// 流转接收端靠它把进度回传给推送方；没真正起播（时长为 0）时不报，
+  /// 否则会把推送方的历史拽回 0。
+  void _reportClosedProgress() {
+    final hook = widget.session.onClosedProgress;
+    if (hook == null || _closedProgressReported) return;
+    if (!_opened || _duration.inMilliseconds <= 0) return;
+    _closedProgressReported = true;
+    try {
+      hook(_position.inMilliseconds, _duration.inMilliseconds);
+    } catch (_) {
+      // 回传失败不影响退出播放。
+    }
+  }
+
   void _requestExit() => unawaited(_exitPage());
 
   @override
   void dispose() {
+    _episodeSheetRevision.dispose();
     // 离开播放器：清掉「正在播放」标志，流转进来时就不会再弹打断确认。
     _app.isPlayingSomething = false;
     // 离开播放器即作废睡眠定时器：它的作用域就是这一集，不该在后台继续倒计时。
@@ -2644,6 +2840,7 @@ class _PlayerPageState extends State<PlayerPage>
       _partyBound = false;
     }
     if (_opened) _saveProgress();
+    _reportClosedProgress();
     // 网盘取流地址指向常驻 JVM 自己的内存服务，离开播放器就回收该进程。
     // 但地址已交给外部播放器时不能回收：Yaozhi MPV / PotPlayer 还在读 /chunk。
     if (_opened && !_handedToExternalPlayer) {
@@ -2651,6 +2848,13 @@ class _PlayerPageState extends State<PlayerPage>
     }
     _hideTimer?.cancel();
     _chromeAutoHide.dispose();
+    _chromeFocus.removeListener(_syncChromeFocusHolding);
+    _progressFocus.removeListener(_onProgressFocusChanged);
+    _rootFocus.dispose();
+    _chromeFocus.dispose();
+    _chromeEntry.dispose();
+    _progressFocus.dispose();
+    _sliderFocus.dispose();
     _saveTimer?.cancel();
     _detailsTimer?.cancel();
     _driveSlowTimer?.cancel();
@@ -2731,61 +2935,131 @@ class _PlayerPageState extends State<PlayerPage>
     super.dispose();
   }
 
+  /// 播放器按键入口：面板优先 → 控制栏焦点优先 → 根焦点。
+  ///
+  /// 分三层的原因：遥控器的方向键 / OK / 返回在三种位置上的语义完全不同，
+  /// 旧实现只有根焦点一层，方向键被无条件吞掉，遥控器进不了控制栏。
+  /// 映射本身抽在 `player/player_key_map.dart`，便于单测。
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
-    final key = event.logicalKey;
-    if (key == LogicalKeyboardKey.space) {
-      _togglePlay();
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowLeft) {
-      _seekBy(const Duration(seconds: -10));
-      _showControls();
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowRight) {
-      _seekBy(const Duration(seconds: 10));
-      _showControls();
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowUp) {
-      unawaited(_setVolume(_volume + 0.05, persist: true));
-      _flashVolumeHud();
-      _showControls();
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowDown) {
-      unawaited(_setVolume(_volume - 0.05, persist: true));
-      _flashVolumeHud();
-      _showControls();
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.keyM) {
-      _toggleMute();
-      _flashVolumeHud();
-      _showControls();
-      return KeyEventResult.handled;
-    }
-    // F / Enter 都切换全屏：Enter 是遥控器与客厅键盘上最顺手的那个键。
-    if (key == LogicalKeyboardKey.keyF ||
-        key == LogicalKeyboardKey.enter ||
-        key == LogicalKeyboardKey.numpadEnter) {
-      _toggleFullscreen();
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.escape) {
-      if (_fullscreen) {
+    final layer = _panelOpen > 0
+        ? PlayerKeyLayer.panel
+        : (_controls && _chromeFocus.hasFocus
+              ? PlayerKeyLayer.chrome
+              : PlayerKeyLayer.root);
+    final action = playerKeyActionOf(
+      event.logicalKey,
+      tvSemantics: _tvSemantics,
+      layer: layer,
+    );
+    switch (action) {
+      case PlayerKeyAction.none:
+        return KeyEventResult.ignored;
+      case PlayerKeyAction.closePanel:
+        Navigator.of(context).maybePop();
+        return KeyEventResult.handled;
+      case PlayerKeyAction.togglePlay:
+        _togglePlay();
+        _showControls();
+        // 遥控器按 OK 的目的就是操作控制栏：把焦点带进去，方向键才有东西可移。
+        if (_tvSemantics) _focusChromeEntry();
+        return KeyEventResult.handled;
+      case PlayerKeyAction.stop:
+        _controller?.pause();
+        _showControls();
+        return KeyEventResult.handled;
+      case PlayerKeyAction.seekBackward:
+        _seekBy(const Duration(seconds: -10));
+        _showControls();
+        return KeyEventResult.handled;
+      case PlayerKeyAction.seekForward:
+        _seekBy(const Duration(seconds: 10));
+        _showControls();
+        return KeyEventResult.handled;
+      case PlayerKeyAction.volumeUp:
+        unawaited(_setVolume(_volume + 0.05, persist: true));
+        _flashVolumeHud();
+        _showControls();
+        return KeyEventResult.handled;
+      case PlayerKeyAction.volumeDown:
+        unawaited(_setVolume(_volume - 0.05, persist: true));
+        _flashVolumeHud();
+        _showControls();
+        return KeyEventResult.handled;
+      case PlayerKeyAction.toggleMute:
+        _toggleMute();
+        _flashVolumeHud();
+        _showControls();
+        return KeyEventResult.handled;
+      case PlayerKeyAction.toggleFullscreen:
         _toggleFullscreen();
-      } else {
-        _requestExit();
-      }
-      return KeyEventResult.handled;
+        return KeyEventResult.handled;
+      case PlayerKeyAction.back:
+        if (_fullscreen) {
+          _toggleFullscreen();
+        } else {
+          _requestExit();
+        }
+        return KeyEventResult.handled;
+      case PlayerKeyAction.openMenu:
+        unawaited(_showPlayerMenu());
+        return KeyEventResult.handled;
+      case PlayerKeyAction.showHelp:
+        unawaited(showPlayerKeyHelp(context, live: false, tv: _tvSemantics));
+        return KeyEventResult.handled;
+      case PlayerKeyAction.nextEpisode:
+        if (!_live && _index + 1 < _episodes.length) {
+          unawaited(_switchTo(_index + 1));
+        }
+        return KeyEventResult.handled;
+      case PlayerKeyAction.previousEpisode:
+        if (!_live && _index > 0) unawaited(_switchTo(_index - 1));
+        return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.keyH || key == LogicalKeyboardKey.f1) {
-      unawaited(showPlayerKeyHelp(context, live: false));
-      return KeyEventResult.handled;
+  }
+
+  /// 当前打开的面板层数（由 `showPlayerSheet` 维护）。
+  int get _panelOpen => playerSheetDepth.value;
+
+  /// 焦点进入 / 离开控制栏时同步自动隐藏：遥控器正在栏里移动，栏不能消失。
+  void _syncChromeFocusHolding() =>
+      _chromeAutoHide.setFocusHolding(_controls && _chromeFocus.hasFocus);
+
+  /// 把焦点交给控制栏里的第一个按钮（中央播放键）。
+  void _focusChromeEntry() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_controls) return;
+      _chromeEntry.requestFocus();
+    });
+  }
+
+  /// 收起控制栏时焦点一并回到根节点，否则遥控器方向键会打在看不见的按钮上。
+  void _releaseChromeFocus() {
+    if (_chromeFocus.hasFocus) _rootFocus.requestFocus();
+    _syncChromeFocusHolding();
+  }
+
+  void _onProgressFocusChanged() {
+    if (!mounted) return;
+    if (_progressFocused == _progressFocus.hasFocus) return;
+    setState(() => _progressFocused = _progressFocus.hasFocus);
+  }
+
+  /// 进度条聚焦时的左右键：±10 秒；按住不放（KeyRepeatEvent）连续快进 / 快退。
+  KeyEventResult _onProgressKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
     }
-    return KeyEventResult.ignored;
+    switch (tvIntentOf(event.logicalKey, tvSemantics: true)) {
+      case TvIntent.left:
+        _seekBy(const Duration(seconds: -10));
+        return KeyEventResult.handled;
+      case TvIntent.right:
+        _seekBy(const Duration(seconds: 10));
+        return KeyEventResult.handled;
+      default:
+        return KeyEventResult.ignored;
+    }
   }
 
   /// 播放失败时按片名回主界面做一次全源搜索，方便直接换到其他源。
@@ -2880,6 +3154,25 @@ class _PlayerPageState extends State<PlayerPage>
       _updateDetailsStats();
       if (mounted) setState(() {});
     });
+  }
+
+  /// 同步顶栏的分辨率文案。
+  ///
+  /// 优先用 `VideoPlayerValue.size`；fvp 偶尔不给尺寸，这时只在还没有值时读一次
+  /// libmdk 的 MediaInfo 兜底（[_onPlayerValue] 回调很密，不能每次都读）。
+  void _syncResolutionLabel(VideoPlayerValue value) {
+    final w = value.size.width.round();
+    final h = value.size.height.round();
+    if (w > 0 && h > 0) {
+      final next = '$w×$h';
+      if (next != _resolutionLabel) _resolutionLabel = next;
+      return;
+    }
+    if (_resolutionLabel.isNotEmpty) return;
+    final stats = _readMediaStats();
+    final sw = stats?.width ?? 0;
+    final sh = stats?.height ?? 0;
+    if (sw > 0 && sh > 0) _resolutionLabel = '$sw×$sh';
   }
 
   /// 每秒采样一次 fvp MediaInfo，并更新平滑后的网速展示值。
@@ -3174,10 +3467,8 @@ class _PlayerPageState extends State<PlayerPage>
     if (_openingMpv) return;
     _openingMpv = true;
     try {
-      final cached = _currentPlay;
-      final useCached =
-          cached != null && _currentPlayIndex == _index && cached.playable;
-      final play = useCached ? cached : await _resolve(_index);
+      final cached = _cachedCurrentPlay;
+      final play = cached ?? await _resolve(_index);
       if (play == null || !play.playable) {
         _toast(
           play?.message.isNotEmpty == true ? play!.message : '当前地址无法交给 MPV 播放',
@@ -3189,7 +3480,7 @@ class _PlayerPageState extends State<PlayerPage>
       final source = _app.preparePlay(play, forceRelay: true);
       AppLog.i(
         'player',
-        '交给 Yaozhi MPV 前${useCached ? '复用当前播放地址' : '重新取链'} '
+        '交给 Yaozhi MPV 前${cached != null ? '复用当前播放地址' : '重新取链'} '
             'index=$_index 原地址=${redactUrl(play.url)} '
             'MPV地址=${redactUrl(source.url)} len=${source.url.length}',
       );
@@ -3284,11 +3575,14 @@ class _PlayerPageState extends State<PlayerPage>
           // 只做合成层过渡，不对整页做 Opacity/saveLayer，
           // 4K 视频全屏时也不会掉帧。
           final t = Curves.easeOutCubic.transform(_fsAnim.value);
-          final dim = 1 - t;
-          // Windows 无边框窗口只压黑暗入，不缩放视频：原生切换成功、失败或
-          // 动画尚未完成时，视频都始终与 Flutter 客户区保持 1:1。其他平台
-          // 保留原有的缩放过渡。
-          final content = defaultTargetPlatform == TargetPlatform.windows
+          // Windows：瞬切，不压黑也不缩放 —— 画面全程可见，与 PotPlayer / VLC
+          // 等主流播放器一致。全屏窗口铺满屏幕时，一帧纯黑就是「屏幕黑一下」，
+          // 比窗口尺寸跳变本身更突兀，所以这里不再盖黑场。
+          final dim = _fsInstant ? 0.0 : 1 - t;
+          // 过渡动画静止时 scale 恒为 1.0，不必再包一层 Transform：省掉视频上
+          // 的变换层（安卓 SurfaceView 平台视图被套变换会多一层 mutator）。
+          final animating = _fsAnim.value < 1;
+          final content = _fsInstant || !animating
               ? (child ?? const SizedBox.expand())
               : Transform.scale(
                   scale: _fullscreen ? 1.045 - 0.045 * t : 0.955 + 0.045 * t,
@@ -3303,10 +3597,15 @@ class _PlayerPageState extends State<PlayerPage>
                 IgnorePointer(
                   child: ColoredBox(color: Colors.black.withValues(alpha: dim)),
                 ),
+              // 一起看：聊天悬浮窗放在最上层（控制栏也盖不住它），
+              // 控制栏隐藏时自动压暗。
+              if (_app.watchParty.active && !_live)
+                PartyChatFab(app: _app, controlsVisible: _controls),
             ],
           );
         },
         child: Focus(
+          focusNode: _rootFocus,
           autofocus: true,
           onKeyEvent: _onKey,
           child: Listener(
@@ -3341,6 +3640,12 @@ class _PlayerPageState extends State<PlayerPage>
                 onLongPressStart: (_) => _startHoldRate(),
                 onLongPressEnd: (_) => _endHoldRate(),
                 onLongPressCancel: _endHoldRate,
+                // 小窗 + 「允许拖动小窗」开关打开：按住画面直接拖窗口。
+                // 桌面端拖动进度 / 音量是移动端专属（这里为 null），不冲突；
+                // 单击唤出控制栏、双击全屏、长按倍速仍照常。
+                onPanStart: _mini && _app.playerSettings.miniWindowDragAnywhere
+                    ? (_) => startWindowDrag()
+                    : null,
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
@@ -3362,6 +3667,10 @@ class _PlayerPageState extends State<PlayerPage>
                       density: _app.danmakuSettings.density,
                       regionRatio: _app.danmakuSettings.regionRatio,
                     ),
+                    // 一起看：聊天消息像弹幕一样滚过（独立泳道 + 胶囊底，
+                    // 与弹幕区分开）。
+                    if (_app.watchParty.active && !_live && !_mini)
+                      PartyChatDanmaku(app: _app),
                     if (_bufferingHint || _resolving)
                       const Center(
                         child: CircularProgressIndicator(color: Colors.white),
@@ -3433,42 +3742,64 @@ class _PlayerPageState extends State<PlayerPage>
                       duration: const Duration(milliseconds: 220),
                       child: IgnorePointer(
                         ignoring: !_controls,
-                        child: Stack(
-                          children: [
-                            _topBar(context),
-                            if (!_mini)
-                              Center(
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    if (!_live)
+                        // 哨兵：只用来判断焦点是否落在控制栏子树里（方向键据此
+                        // 交回焦点遍历），自己不参与焦点遍历。
+                        child: Focus(
+                          focusNode: _chromeFocus,
+                          canRequestFocus: false,
+                          skipTraversal: true,
+                          child: Stack(
+                            children: [
+                              _topBar(context),
+                              if (!_mini)
+                                Center(
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (!_live)
+                                        _roundButton(
+                                          icon: _isMobile
+                                              ? Icons.skip_previous_rounded
+                                              : Icons.replay_10_rounded,
+                                          onTap: _isMobile
+                                              ? (_index > 0
+                                                    ? () =>
+                                                          _switchTo(_index - 1)
+                                                    : null)
+                                              : () => _seekBy(
+                                                  const Duration(seconds: -10),
+                                                ),
+                                        ),
+                                      if (!_live) const SizedBox(width: 22),
                                       _roundButton(
-                                        icon: Icons.skip_previous_rounded,
-                                        onTap: _index > 0
-                                            ? () => _switchTo(_index - 1)
-                                            : null,
+                                        icon: _playing
+                                            ? Icons.pause_rounded
+                                            : Icons.play_arrow_rounded,
+                                        size: 72,
+                                        focusNode: _chromeEntry,
+                                        onTap: _togglePlay,
                                       ),
-                                    if (!_live) const SizedBox(width: 22),
-                                    _roundButton(
-                                      icon: _playing
-                                          ? Icons.pause_rounded
-                                          : Icons.play_arrow_rounded,
-                                      size: 64,
-                                      onTap: _togglePlay,
-                                    ),
-                                    if (!_live) const SizedBox(width: 22),
-                                    if (!_live)
-                                      _roundButton(
-                                        icon: Icons.skip_next_rounded,
-                                        onTap: _index + 1 < _episodes.length
-                                            ? () => _switchTo(_index + 1)
-                                            : null,
-                                      ),
-                                  ],
+                                      if (!_live) const SizedBox(width: 22),
+                                      if (!_live)
+                                        _roundButton(
+                                          icon: _isMobile
+                                              ? Icons.skip_next_rounded
+                                              : Icons.forward_10_rounded,
+                                          onTap: _isMobile
+                                              ? (_index + 1 < _episodes.length
+                                                    ? () =>
+                                                          _switchTo(_index + 1)
+                                                    : null)
+                                              : () => _seekBy(
+                                                  const Duration(seconds: 10),
+                                                ),
+                                        ),
+                                    ],
+                                  ),
                                 ),
-                              ),
-                            _bottomBar(context),
-                          ],
+                              _bottomBar(context),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -3521,6 +3852,7 @@ class _PlayerPageState extends State<PlayerPage>
             ),
           ),
           // 播放器页没有自绘标题栏，顶栏这一行同时作为窗口拖拽区。
+          // 沉浸观影与全屏都是独占屏幕，拖动没有意义（会把全屏窗口拽成普通窗口）。
           child: windowDragArea(
             Row(
               children: [
@@ -3545,7 +3877,8 @@ class _PlayerPageState extends State<PlayerPage>
                         ),
                       ),
                       HoverMarqueeText(
-                        '${_live ? '直播' : (_episodeName.isEmpty ? '正片' : _episodeName)} · ${_site.displayName} · $_flag',
+                        '${_live ? '直播' : (_episodeName.isEmpty ? '正片' : _episodeName)} · ${_site.displayName} · $_flag'
+                        '${_resolutionLabel.isEmpty ? '' : ' · $_resolutionLabel'}',
                         style: const TextStyle(
                           color: Colors.white70,
                           fontSize: 12,
@@ -3628,7 +3961,7 @@ class _PlayerPageState extends State<PlayerPage>
                   ),
               ],
             ),
-            enabled: !_fullscreen,
+            enabled: !_fullscreen && !_app.playerSettings.immersiveMode,
           ),
         ),
       ),
@@ -3672,6 +4005,57 @@ class _PlayerPageState extends State<PlayerPage>
   }
 
   /// 小窗底栏只保留暂停和下一集，避免 480×292 里塞满按钮。
+  /// 进度条悬停提示：指针处一条细竖线 + 上方的时间气泡。
+  ///
+  /// 桌面端没有遥控器，用户指着某一处得知道那是第几秒，才好决定要不要点。
+  /// 位置按轨道内缩（[_progressInset]）换算，和 Slider 的可见轨道对齐；
+  /// 气泡宽度固定并夹在轨道范围内，贴边时不会溢出屏幕。
+  List<Widget> _progressHoverOverlay(double hoverX, double width) {
+    if (width <= 0 || _duration.inMilliseconds <= 0) return const [];
+    final x = hoverX.clamp(0.0, width);
+    const bubbleWidth = 64.0;
+    final left = (x - bubbleWidth / 2).clamp(
+      0.0,
+      (width - bubbleWidth).clamp(0.0, double.infinity),
+    );
+    return [
+      Positioned(
+        left: (x - 1).clamp(0.0, (width - 2).clamp(0.0, double.infinity)),
+        width: 2,
+        top: 0,
+        bottom: 0,
+        child: IgnorePointer(
+          child: ColoredBox(color: Colors.white.withValues(alpha: 0.55)),
+        ),
+      ),
+      Positioned(
+        left: left,
+        width: bubbleWidth,
+        top: 0,
+        child: IgnorePointer(
+          // 气泡画在轨道上方：不占布局，直接往上挪。
+          child: Transform.translate(
+            offset: const Offset(0, -30),
+            child: Center(
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.82),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: Colors.white24),
+                ),
+                child: Text(
+                  _fmt(_progressHoverTime(x, width)),
+                  style: const TextStyle(color: Colors.white, fontSize: 12),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ];
+  }
+
   Widget _miniBottomBar(BuildContext context) {
     final canNext = !_live && _index + 1 < _episodes.length;
     return Positioned(
@@ -3778,56 +4162,83 @@ class _PlayerPageState extends State<PlayerPage>
                             // 左键按下（拖动 / 跳转）就放弃还没执行的右键取点。
                             _cancelPendingSkipPick();
                           },
-                          child: Stack(
-                            alignment: Alignment.center,
-                            children: [
-                              // 已缓冲区间：画在轨道下方，位置与 Slider 可见轨道对齐
-                              // （两端各内缩 overlay 半径 12）。
-                              Positioned.fill(
-                                child: IgnorePointer(
-                                  child: CustomPaint(
-                                    painter: _BufferedBarPainter(
-                                      played: total <= 0
-                                          ? 0
-                                          : (value / total).clamp(0.0, 1.0),
-                                      buffered: total <= 0
-                                          ? 0
-                                          : (_bufferedEndMs() / total).clamp(
-                                              0.0,
-                                              1.0,
-                                            ),
-                                      inset: 12,
+                          child: Focus(
+                            focusNode: _progressFocus,
+                            onKeyEvent: _onProgressKey,
+                            child: MouseRegion(
+                              // 悬停时间提示：指针指到哪一段，就显示那一段的时间。
+                              onHover: (event) {
+                                if (event.kind != PointerDeviceKind.mouse) {
+                                  return;
+                                }
+                                _updateProgressHover(event.localPosition.dx);
+                              },
+                              onExit: (_) => _updateProgressHover(null),
+                              child: Stack(
+                                // 提示要画在轨道上方，不能被 Stack 裁掉。
+                                clipBehavior: Clip.none,
+                                alignment: Alignment.center,
+                                children: [
+                                  // 已缓冲区间：画在轨道下方，位置与 Slider 可见轨道对齐
+                                  // （两端各内缩 overlay 半径 12）。
+                                  Positioned.fill(
+                                    child: IgnorePointer(
+                                      child: CustomPaint(
+                                        painter: _BufferedBarPainter(
+                                          played: total <= 0
+                                              ? 0
+                                              : (value / total).clamp(0.0, 1.0),
+                                          buffered: total <= 0
+                                              ? 0
+                                              : (_bufferedEndMs() / total)
+                                                    .clamp(0.0, 1.0),
+                                          inset: 12,
+                                          thickness: _progressFocused ? 8 : 6,
+                                        ),
+                                      ),
                                     ),
                                   ),
-                                ),
-                              ),
-                              SliderTheme(
-                                data: SliderTheme.of(context).copyWith(
-                                  trackHeight: 3,
-                                  thumbShape: const RoundSliderThumbShape(
-                                    enabledThumbRadius: 6,
-                                  ),
-                                  overlayShape: const RoundSliderOverlayShape(
-                                    overlayRadius: 12,
-                                  ),
-                                  activeTrackColor: Colors.white,
-                                  inactiveTrackColor: Colors.white24,
-                                  thumbColor: Colors.white,
-                                ),
-                                child: Slider(
-                                  value: value,
-                                  max: total.toDouble(),
-                                  onChanged: (v) => setState(
-                                    () => _position = Duration(
-                                      milliseconds: v.round(),
+                                  SliderTheme(
+                                    data: SliderTheme.of(context).copyWith(
+                                      // 遥控器聚焦时加粗轨道，焦点落在进度条上要一眼可见。
+                                      trackHeight: _progressFocused ? 8 : 6,
+                                      thumbShape: const RoundSliderThumbShape(
+                                        enabledThumbRadius: 6,
+                                      ),
+                                      overlayShape:
+                                          const RoundSliderOverlayShape(
+                                            overlayRadius: 12,
+                                          ),
+                                      activeTrackColor: _progressFocused
+                                          ? Theme.of(context)
+                                                .colorScheme
+                                                .primary
+                                          : Colors.white,
+                                      inactiveTrackColor: Colors.white24,
+                                      thumbColor: Colors.white,
+                                    ),
+                                    child: Slider(
+                                      focusNode: _sliderFocus,
+                                      value: value,
+                                      max: total.toDouble(),
+                                      onChanged: (v) => setState(
+                                        () => _position = Duration(
+                                          milliseconds: v.round(),
+                                        ),
+                                      ),
+                                      onChangeEnd: (v) => _seekTo(
+                                        Duration(milliseconds: v.round()),
+                                      ),
                                     ),
                                   ),
-                                  onChangeEnd: (v) => _seekTo(
-                                    Duration(milliseconds: v.round()),
-                                  ),
-                                ),
+                                  if (_progressHoverX != null)
+                                    ..._progressHoverOverlay(
+                                      _progressHoverX!,
+                                      constraints.maxWidth,
+                                    ),
+                                ],
                               ),
-                            ],
+                            ),
                           ),
                         ),
                       ),
@@ -3967,10 +4378,10 @@ class _PlayerPageState extends State<PlayerPage>
                                   ),
                                 if (_app.watchParty.active)
                                   _barAction(
-                                    icon: Icons.groups_rounded,
-                                    label: '一起看',
+                                    icon: Icons.sync_rounded,
+                                    label: '同步进度',
                                     active: true,
-                                    onTap: _showPartyPanel,
+                                    onTap: _requestPartySync,
                                     compact: compact,
                                   ),
                                 if (!_live && _isMobile) ...[
@@ -4139,12 +4550,14 @@ class _PlayerPageState extends State<PlayerPage>
     required IconData icon,
     VoidCallback? onTap,
     double size = 52,
+    FocusNode? focusNode,
   }) {
     return Material(
       color: Colors.black.withValues(alpha: 0.42),
       shape: const CircleBorder(),
       child: InkWell(
         customBorder: const CircleBorder(),
+        focusNode: focusNode,
         onTap: onTap,
         child: SizedBox(
           width: size,
@@ -4172,168 +4585,338 @@ class _PlayerPageState extends State<PlayerPage>
     VoidCallback? onLongPress,
     bool active = false,
     bool compact = false,
+    FocusNode? focusNode,
+    bool autofocus = false,
   }) {
-    final color = active ? Colors.white : Colors.white70;
-    return InkWell(
-      borderRadius: BorderRadius.circular(8),
+    return _PlayerBarAction(
+      icon: icon,
+      label: label,
       onTap: onTap,
       onLongPress: onLongPress,
-      child: Padding(
-        padding: EdgeInsets.symmetric(horizontal: compact ? 6 : 8, vertical: 8),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, color: color, size: 18),
-            if (!compact) ...[
-              const SizedBox(width: 4),
-              Text(label, style: TextStyle(color: color, fontSize: 12)),
-            ],
-          ],
+      active: active,
+      compact: compact,
+      focusNode: focusNode,
+      autofocus: autofocus,
+    );
+  }
+
+  /// 聚合面板：遥控器菜单键的入口。
+  Future<void> _showPlayerMenu() {
+    return showPlayerMenuSheet(
+      context,
+      entries: [
+        PlayerMenuEntry(
+          icon: Icons.format_list_bulleted_rounded,
+          title: '选集',
+          subtitle: _episodeName.isEmpty ? '正片' : _episodeName,
+          onTap: _showEpisodes,
         ),
+        PlayerMenuEntry(
+          icon: Icons.swap_horiz_rounded,
+          title: '线路',
+          subtitle: _flag.isEmpty ? '默认线路' : _flag,
+          onTap: _showLines,
+        ),
+        PlayerMenuEntry(
+          icon: Icons.aspect_ratio_rounded,
+          title: '画面比例',
+          subtitle: _fit.label,
+          onTap: _showFit,
+        ),
+        PlayerMenuEntry(
+          icon: Icons.audiotrack_rounded,
+          title: '音轨',
+          subtitle: _audioOptions.length > 1
+              ? _audioLabelOf(_activeAudio)
+              : '当前视频只有一条音轨',
+          enabled: _audioOptions.length > 1,
+          onTap: _showAudioTracks,
+        ),
+        PlayerMenuEntry(
+          icon: Icons.subtitles_outlined,
+          title: '字幕',
+          subtitle: _subtitleStatus.isEmpty ? '未载入' : _subtitleStatus,
+          onTap: _showSubtitlePanel,
+        ),
+        PlayerMenuEntry(
+          icon: Icons.chat_bubble_outline_rounded,
+          title: '弹幕',
+          subtitle: _danmakuSummary(),
+          onTap: _showDanmakuPanel,
+        ),
+        PlayerMenuEntry(
+          icon: Icons.speed_rounded,
+          title: '倍速',
+          subtitle: '${_rate.toStringAsFixed(_rate % 1 == 0 ? 0 : 2)}x',
+          onTap: _showSpeed,
+        ),
+        PlayerMenuEntry(
+          icon: Icons.content_cut_rounded,
+          title: '跳过',
+          subtitle: _skipSummary(),
+          onTap: _showSkipSettings,
+        ),
+        PlayerMenuEntry(
+          icon: Icons.tune_rounded,
+          title: '设置',
+          subtitle: '画面比例 / 弹幕 / 外部播放器 / 下载',
+          onTap: _showPlaybackSettings,
+        ),
+      ],
+    );
+  }
+
+  /// 聚合面板里的「线路」：单独换线路，不用先进选集再点线路按钮。
+  Future<void> _showLines() async {
+    final flags = <String>[..._detail.flags];
+    if (flags.isEmpty) flags.add(_flag);
+    await showPlayerSheet<void>(
+      context,
+      title: '线路',
+      builder: (ctx) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final flag in flags)
+            PlayerSheetTile(
+              leading: Icon(
+                flag == _flag
+                    ? Icons.check_circle_rounded
+                    : Icons.swap_horiz_rounded,
+                color: flag == _flag ? Theme.of(ctx).colorScheme.primary : null,
+              ),
+              title: flag.isEmpty ? '默认线路' : flag,
+              onTap: () {
+                Navigator.of(ctx).pop();
+                if (flag == _flag) return;
+                final index = matchEpisodeIndex(
+                  _detail.episodeList(flag),
+                  _episodeName,
+                  _index,
+                );
+                unawaited(_switchLine(flag, index));
+              },
+            ),
+        ],
       ),
     );
   }
 
   Future<void> _showEpisodes() async {
-    var sheetFlag = _flag;
+    String? selectedFlag;
     final lineScroll = ScrollController();
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
+    // 倒序只影响展示顺序，真实下标用 order 映射回去；默认顺序。
+    var reversed = false;
+    // 用户点过页码后固定；没点过就跟着「当前集所在页」走。
+    int? pageOverride;
+    final activeKey = GlobalKey();
+    var located = false;
+    await showPlayerSheet<void>(
+      context,
+      title: '选集',
       builder: (ctx) {
-        return StatefulBuilder(
-          builder: (ctx, setSheet) {
+        return ListenableBuilder(
+          listenable: _episodeSheetRevision,
+          builder: (ctx, _) {
             final theme = Theme.of(ctx);
             final flags = <String>[..._detail.flags];
             if (flags.isEmpty) flags.add(_flag);
-            if (flags.length == 1 && flags.first != sheetFlag) {
-              flags.insert(0, sheetFlag);
-            }
+            final sheetFlag = flags.contains(selectedFlag)
+                ? selectedFlag!
+                : _flag;
             final episodes = _detail.episodeList(sheetFlag);
             // 当前线路高亮正在播放的集；切到别的线路后按集名 / 集号找到同一集。
             final activeIndex = sheetFlag == _flag
                 ? _index
                 : matchEpisodeIndex(episodes, _episodeName, _index);
-            return SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('选集', style: theme.textTheme.titleLarge),
-                    if (flags.length > 1) ...[
-                      const SizedBox(height: 12),
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.only(top: 6),
-                            child: Text('线路', style: theme.textTheme.bodySmall),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: ScrollConfiguration(
-                              behavior: const MouseDragScrollBehavior(),
-                              child: Scrollbar(
-                                controller: lineScroll,
-                                thumbVisibility: true,
-                                interactive: true,
-                                scrollbarOrientation:
-                                    ScrollbarOrientation.bottom,
-                                child: SingleChildScrollView(
-                                  controller: lineScroll,
-                                  scrollDirection: Axis.horizontal,
-                                  padding: const EdgeInsets.only(bottom: 8),
-                                  child: Row(
-                                    children: [
-                                      for (final flag in flags)
-                                        Padding(
-                                          padding: const EdgeInsets.only(
-                                            right: 8,
-                                          ),
-                                          child: _lineChip(
-                                            ctx,
-                                            label: flag.isEmpty ? '默认线路' : flag,
-                                            selected: flag == sheetFlag,
-                                            onTap: () {
-                                              if (flag == sheetFlag) return;
-                                              setSheet(() => sheetFlag = flag);
-                                            },
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                ),
+            final order = <int>[
+              for (var i = 0; i < episodes.length; i++)
+                reversed ? episodes.length - 1 - i : i,
+            ];
+            // 与详情页一致：每页 50 集，长剧不用一次铺几百个按钮。
+            const pageSize = 50;
+            final pageCount = order.isEmpty
+                ? 1
+                : (order.length / pageSize).ceil();
+            final activePos = activeIndex >= 0 && activeIndex < episodes.length
+                ? order.indexOf(activeIndex)
+                : 0;
+            var page = pageOverride ?? (activePos ~/ pageSize);
+            if (page >= pageCount) page = pageCount - 1;
+            if (page < 0) page = 0;
+            final start = page * pageSize;
+            final end = start + pageSize > order.length
+                ? order.length
+                : start + pageSize;
+            final visible = order.sublist(start, end);
+            // 打开面板后把当前集滚进可视区（只做一次，切页 / 倒序后不再抢滚动）。
+            if (!located) {
+              located = true;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                final target = activeKey.currentContext;
+                if (target == null) return;
+                unawaited(
+                  Scrollable.ensureVisible(
+                    target,
+                    alignment: 0.5,
+                    duration: const Duration(milliseconds: 200),
+                  ),
+                );
+              });
+            }
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (flags.length > 1) ...[
+                  const SizedBox(height: 4),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text('线路', style: theme.textTheme.bodySmall),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: ScrollConfiguration(
+                          behavior: const MouseDragScrollBehavior(),
+                          child: Scrollbar(
+                            controller: lineScroll,
+                            thumbVisibility: true,
+                            interactive: true,
+                            scrollbarOrientation: ScrollbarOrientation.bottom,
+                            child: SingleChildScrollView(
+                              controller: lineScroll,
+                              scrollDirection: Axis.horizontal,
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: Row(
+                                children: [
+                                  for (final flag in flags)
+                                    Padding(
+                                      padding: const EdgeInsets.only(right: 8),
+                                      child: _lineChip(
+                                        ctx,
+                                        label: flag.isEmpty ? '默认线路' : flag,
+                                        selected: flag == sheetFlag,
+                                        onTap: () {
+                                          if (flag == sheetFlag) return;
+                                          selectedFlag = flag;
+                                          pageOverride = null;
+                                          _episodeSheetRevision.value++;
+                                        },
+                                      ),
+                                    ),
+                                ],
                               ),
                             ),
                           ),
-                        ],
+                        ),
                       ),
                     ],
-                    const SizedBox(height: 12),
-                    Text(
-                      '${sheetFlag.isEmpty ? '默认线路' : sheetFlag} · '
-                      '共 ${episodes.length} 集',
-                      style: theme.textTheme.bodySmall,
-                    ),
-                    const SizedBox(height: 14),
-                    Flexible(
-                      child: GridView.builder(
-                        shrinkWrap: true,
-                        gridDelegate:
-                            const SliverGridDelegateWithMaxCrossAxisExtent(
-                              maxCrossAxisExtent: 120,
-                              mainAxisExtent: 44,
-                              crossAxisSpacing: 8,
-                              mainAxisSpacing: 8,
-                            ),
-                        itemCount: episodes.length,
-                        itemBuilder: (_, index) {
-                          final active = index == activeIndex;
-                          return InkWell(
-                            borderRadius: BorderRadius.circular(10),
-                            onTap: () {
-                              Navigator.of(ctx).pop();
-                              if (sheetFlag == _flag) {
-                                if (index != _index) _switchTo(index);
-                              } else {
-                                _switchLine(sheetFlag, index);
-                              }
-                            },
-                            child: Container(
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(
-                                color: active
-                                    ? theme.colorScheme.primary.withValues(
-                                        alpha: 0.2,
-                                      )
-                                    : theme.colorScheme.surfaceContainerHighest
-                                          .withValues(alpha: 0.45),
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(
-                                  color: active
-                                      ? theme.colorScheme.primary
-                                      : Colors.transparent,
-                                ),
-                              ),
-                              child: HoverMarqueeText(
-                                episodes[index].name,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: active
-                                      ? FontWeight.w800
-                                      : FontWeight.w500,
-                                ),
-                              ),
-                            ),
-                          );
-                        },
+                  ),
+                ],
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '${sheetFlag.isEmpty ? '默认线路' : sheetFlag} · '
+                        '共 ${episodes.length} 集',
+                        style: theme.textTheme.bodySmall,
                       ),
+                    ),
+                    // 右上角顺序切换：几百集的剧不用每次从头往下拖。
+                    _lineChip(
+                      ctx,
+                      label: reversed ? '倒序' : '顺序',
+                      selected: reversed,
+                      onTap: () {
+                        reversed = !reversed;
+                        pageOverride = null;
+                        _episodeSheetRevision.value++;
+                      },
                     ),
                   ],
                 ),
-              ),
+                const SizedBox(height: 12),
+                if (pageCount > 1) ...[
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (var p = 0; p < pageCount; p++)
+                        _lineChip(
+                          ctx,
+                          label:
+                              '${p * pageSize + 1}-'
+                              '${(p + 1) * pageSize > order.length ? order.length : (p + 1) * pageSize}',
+                          selected: p == page,
+                          onTap: () {
+                            pageOverride = p;
+                            _episodeSheetRevision.value++;
+                          },
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                Flexible(
+                  child: GridView.builder(
+                    shrinkWrap: true,
+                    gridDelegate:
+                        const SliverGridDelegateWithMaxCrossAxisExtent(
+                          maxCrossAxisExtent: 120,
+                          mainAxisExtent: 44,
+                          crossAxisSpacing: 8,
+                          mainAxisSpacing: 8,
+                        ),
+                    itemCount: visible.length,
+                    itemBuilder: (_, i) {
+                      final index = visible[i];
+                      final active = index == activeIndex;
+                      return InkWell(
+                        key: active ? activeKey : null,
+                        borderRadius: BorderRadius.circular(10),
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          if (sheetFlag == _flag) {
+                            if (index != _index) _switchTo(index);
+                          } else {
+                            _switchLine(sheetFlag, index);
+                          }
+                        },
+                        child: Container(
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: active
+                                ? theme.colorScheme.primary.withValues(
+                                    alpha: 0.2,
+                                  )
+                                : theme.colorScheme.surfaceContainerHighest
+                                      .withValues(alpha: 0.45),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: active
+                                  ? theme.colorScheme.primary
+                                  : Colors.transparent,
+                            ),
+                          ),
+                          child: HoverMarqueeText(
+                            episodes[index].name,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: active
+                                  ? FontWeight.w800
+                                  : FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
             );
           },
         );
@@ -4373,6 +4956,90 @@ class _PlayerPageState extends State<PlayerPage>
           style: TextStyle(
             fontSize: 12,
             fontWeight: selected ? FontWeight.w800 : FontWeight.w500,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 底栏的「图标 + 文字」动作：支持长按，遥控器聚焦时画令牌焦点环。
+///
+/// [compact] 为真时只画图标：窄窗口 / 分屏下把横向空间让出来，
+/// 否则这一排固定宽度按钮会把窗口最小宽度顶到 900+，用户就没法分屏。
+/// 悬停仍有 tooltip（多数由调用方的 Tooltip 包裹），功能不丢。
+class _PlayerBarAction extends StatefulWidget {
+  const _PlayerBarAction({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.onLongPress,
+    this.active = false,
+    this.compact = false,
+    this.focusNode,
+    this.autofocus = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final VoidCallback? onLongPress;
+  final bool active;
+  final bool compact;
+  final FocusNode? focusNode;
+  final bool autofocus;
+
+  @override
+  State<_PlayerBarAction> createState() => _PlayerBarActionState();
+}
+
+class _PlayerBarActionState extends State<_PlayerBarAction> {
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = widget.active ? Colors.white : Colors.white70;
+    final accent = Theme.of(context).colorScheme.primary;
+    // 普通模式（安卓 / Windows 常规播放器）没有遥控器：焦点环只会碍眼，
+    // 只在遥控器语义（TV 版 / 沉浸模式）下画。
+    final ring = _focused && playerSheetTvSemantics(context);
+    return AnimatedContainer(
+      duration: ImmersiveTokens.focusDuration,
+      curve: ImmersiveTokens.focusCurve,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(ImmersiveTokens.radiusButton),
+        border: Border.all(
+          color: ring ? ImmersiveTokens.focusRing(accent) : Colors.transparent,
+          width: ImmersiveTokens.ringWidth,
+        ),
+        boxShadow: ring ? ImmersiveTokens.focusShadow(accent) : null,
+      ),
+      child: InkWell(
+        focusNode: widget.focusNode,
+        autofocus: widget.autofocus,
+        onFocusChange: (value) {
+          if (mounted) setState(() => _focused = value);
+        },
+        borderRadius: BorderRadius.circular(ImmersiveTokens.radiusButton),
+        onTap: widget.onTap,
+        onLongPress: widget.onLongPress,
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: widget.compact ? 6 : 8,
+            vertical: 8,
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(widget.icon, color: color, size: 18),
+              if (!widget.compact) ...[
+                const SizedBox(width: 4),
+                Text(
+                  widget.label,
+                  style: TextStyle(color: color, fontSize: 12),
+                ),
+              ],
+            ],
           ),
         ),
       ),
@@ -4431,6 +5098,7 @@ class _BufferedBarPainter extends CustomPainter {
     required this.played,
     required this.buffered,
     required this.inset,
+    this.thickness = 3,
   });
 
   /// 已播放比例（0–1）。
@@ -4442,6 +5110,9 @@ class _BufferedBarPainter extends CustomPainter {
   /// 轨道两端的缩进（= SliderTheme.overlayShape 的半径）。
   final double inset;
 
+  /// 缓冲条粗细：与 Slider 轨道保持一致，否则加粗轨道后缓冲条会被盖住。
+  final double thickness;
+
   @override
   void paint(Canvas canvas, Size size) {
     final track = size.width - inset * 2;
@@ -4449,7 +5120,8 @@ class _BufferedBarPainter extends CustomPainter {
     final left = inset + track * played;
     final right = inset + track * buffered;
     final centerY = size.height / 2;
-    final rect = Rect.fromLTRB(left, centerY - 1.5, right, centerY + 1.5);
+    final half = thickness / 2;
+    final rect = Rect.fromLTRB(left, centerY - half, right, centerY + half);
     canvas.drawRRect(
       RRect.fromRectAndRadius(rect, const Radius.circular(2)),
       Paint()..color = Colors.white.withValues(alpha: 0.45),
@@ -4460,5 +5132,6 @@ class _BufferedBarPainter extends CustomPainter {
   bool shouldRepaint(covariant _BufferedBarPainter oldDelegate) =>
       oldDelegate.played != played ||
       oldDelegate.buffered != buffered ||
-      oldDelegate.inset != inset;
+      oldDelegate.inset != inset ||
+      oldDelegate.thickness != thickness;
 }

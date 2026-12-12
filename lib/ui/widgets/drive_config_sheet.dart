@@ -36,14 +36,20 @@ Future<void> showDriveConfigActionSheet(
   BuildContext context,
   AppState app,
   VodItem item,
-  SourceBean site,
-) {
+  SourceBean site, {
+  List<String> classNames = const [],
+}) {
   return showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
     showDragHandle: true,
-    builder: (_) =>
-        DriveConfigPanel(app: app, site: site, item: item, showDone: true),
+    builder: (_) => DriveConfigPanel(
+      app: app,
+      site: site,
+      item: item,
+      showDone: true,
+      classNames: classNames,
+    ),
   );
 }
 
@@ -58,6 +64,7 @@ class DriveConfigPanel extends StatefulWidget {
     required this.site,
     this.item,
     this.showDone = false,
+    this.classNames = const [],
   });
 
   final AppState app;
@@ -67,12 +74,15 @@ class DriveConfigPanel extends StatefulWidget {
   /// 底部弹层里显示「完成」；作为首页嵌入时不需要。
   final bool showDone;
 
+  /// 源首页分类名（用于「订阅配置中心没有的网盘不展示」）；空 = 全部展示。
+  final List<String> classNames;
+
   @override
   State<DriveConfigPanel> createState() => _DriveConfigPanelState();
 }
 
 class _DriveConfigPanelState extends State<DriveConfigPanel> {
-  /// 面板里列出的凭据：能扫码的三家 + 只能手动粘贴的 115 / 哔哩。
+  /// 面板里能管理的全部凭据：能扫码的几家 + 只能手动粘贴 Cookie 的其余网盘。
   static const _providers = [
     'quark',
     'uc',
@@ -81,7 +91,23 @@ class _DriveConfigPanelState extends State<DriveConfigPanel> {
     'bili',
     'thunder',
     'guangya',
+    // wex 系配置中心（PanConfig）额外提供的网盘：只能手动粘贴 Cookie。
+    'pan189',
+    'pan123',
+    'pan139',
+    'pan1me',
+    'panlian',
+    'guanying',
+    'woniu',
   ];
+
+  /// 实际展示的 provider：源分类名能解析出网盘时只列那些，否则列全部。
+  List<String> get _visibleProviders {
+    final filtered = driveProvidersOfClasses(widget.classNames);
+    if (filtered == null) return _providers;
+    final list = _providers.where(filtered.contains).toList();
+    return list.isEmpty ? _providers : list;
+  }
 
   String get _actionText {
     final item = widget.item;
@@ -118,8 +144,9 @@ class _DriveConfigPanelState extends State<DriveConfigPanel> {
 
   List<String> get _orderedProviders {
     final target = _targetProvider;
-    if (target == null || !_providers.contains(target)) return _providers;
-    return [target, ..._providers.where((p) => p != target)];
+    final visible = _visibleProviders;
+    if (target == null || !visible.contains(target)) return visible;
+    return [target, ...visible.where((p) => p != target)];
   }
 
   String get _hint {
@@ -186,6 +213,102 @@ class _DriveConfigPanelState extends State<DriveConfigPanel> {
     if (!mounted) return;
     setState(() {});
     _toast('已清除 $name 登录');
+  }
+
+  /// 点某块网盘卡片：弹出该网盘的操作（登录 / 粘贴 Cookie / 清除）。
+  Future<void> _showProviderActions(String provider) async {
+    final name = driveProviderNames[provider] ?? provider;
+    final account = widget.app.driveAccounts[provider];
+    final loggedIn = (account?.cookie ?? '').trim().isNotEmpty;
+    final webLogin = driveSupportsWebLogin(provider);
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              title: Text(name),
+              subtitle: Text(loggedIn ? '已登录' : '未登录'),
+            ),
+            const Divider(height: 1),
+            ListTile(
+              leading: Icon(
+                webLogin ? Icons.login_rounded : Icons.content_paste_rounded,
+              ),
+              title: Text(
+                webLogin
+                    ? (loggedIn ? '更新登录' : '登录')
+                    : (loggedIn ? '更新 Cookie' : '粘贴 Cookie'),
+              ),
+              onTap: () => Navigator.of(ctx).pop('login'),
+            ),
+            if (webLogin)
+              ListTile(
+                leading: const Icon(Icons.content_paste_rounded),
+                title: const Text('手动输入 Cookie'),
+                onTap: () => Navigator.of(ctx).pop('cookie'),
+              ),
+            if (loggedIn)
+              ListTile(
+                leading: const Icon(Icons.delete_outline_rounded),
+                title: Text('清除 $name 登录'),
+                onTap: () => Navigator.of(ctx).pop('clear'),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'login':
+        await _login(provider);
+      case 'cookie':
+        await _manualCookie(provider);
+      case 'clear':
+        await _clear(provider);
+    }
+  }
+
+  /// 点 UC TV 授权块：弹出扫码授权 / 清除授权。
+  Future<void> _showUcTvActions() async {
+    final uc = widget.app.driveAccounts['uc'];
+    final hasToken = (uc?.extra['uctvToken'] ?? '').trim().isNotEmpty;
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(
+              title: Text('UC TV 授权'),
+              subtitle: Text('用于非会员 UC 原画'),
+            ),
+            const Divider(height: 1),
+            ListTile(
+              leading: const Icon(Icons.qr_code_rounded),
+              title: Text(hasToken ? '重新扫码授权' : '扫码授权'),
+              onTap: () => Navigator.of(ctx).pop('login'),
+            ),
+            if (hasToken)
+              ListTile(
+                leading: const Icon(Icons.delete_outline_rounded),
+                title: const Text('清除授权'),
+                onTap: () => Navigator.of(ctx).pop('clear'),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'login':
+        await _ucTvLogin();
+      case 'clear':
+        await _clearUcTv();
+    }
   }
 
   Future<void> _ucTvLogin() async {
@@ -325,21 +448,28 @@ class _DriveConfigPanelState extends State<DriveConfigPanel> {
               ),
             ],
             const SizedBox(height: 16),
-            for (final provider in providers) ...[
-              _DriveAccountRow(
-                provider: provider,
-                name: driveProviderNames[provider] ?? provider,
-                account: widget.app.driveAccounts[provider],
-                onLogin: () => _login(provider),
-                onCookie: () => _manualCookie(provider),
-                onClear: () => _clear(provider),
-              ),
-              const SizedBox(height: 10),
-            ],
-            _UcTvRow(
-              account: widget.app.driveAccounts['uc'],
-              onLogin: _ucTvLogin,
-              onClear: _clearUcTv,
+            // 网盘按「小块」网格展示（像直播频道），点一块弹出该网盘的操作。
+            GridView.count(
+              crossAxisCount: 3,
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              mainAxisSpacing: 10,
+              crossAxisSpacing: 10,
+              childAspectRatio: 2.4,
+              children: [
+                for (final provider in providers)
+                  _DriveAccountTile(
+                    provider: provider,
+                    name: driveProviderNames[provider] ?? provider,
+                    account: widget.app.driveAccounts[provider],
+                    onTap: () => _showProviderActions(provider),
+                  ),
+                // UC TV 授权也作为网格里的一块（和网盘同样式），点它弹操作。
+                _UcTvTile(
+                  account: widget.app.driveAccounts['uc'],
+                  onTap: _showUcTvActions,
+                ),
+              ],
             ),
             if (widget.showDone) ...[
               const SizedBox(height: 16),
@@ -358,22 +488,18 @@ class _DriveConfigPanelState extends State<DriveConfigPanel> {
   }
 }
 
-class _DriveAccountRow extends StatelessWidget {
-  const _DriveAccountRow({
+class _DriveAccountTile extends StatelessWidget {
+  const _DriveAccountTile({
     required this.provider,
     required this.name,
     required this.account,
-    required this.onLogin,
-    required this.onCookie,
-    required this.onClear,
+    required this.onTap,
   });
 
   final String provider;
   final String name;
   final DriveAccount? account;
-  final VoidCallback onLogin;
-  final VoidCallback onCookie;
-  final VoidCallback onClear;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -383,11 +509,11 @@ class _DriveAccountRow extends StatelessWidget {
     final loggedIn = cookie.isNotEmpty;
     final optional = provider == 'bili';
     final status = guest
-        ? (optional ? 'Cookie 已失效，可重新粘贴' : '访客态，需要重新登录')
+        ? (optional ? 'Cookie 已失效' : '访客态')
         : loggedIn
         ? '已登录'
         : optional
-        ? '未配置（仅能播 360P / 480P）'
+        ? '未配置'
         : '未登录';
     final statusColor = guest
         ? (optional
@@ -396,128 +522,107 @@ class _DriveAccountRow extends StatelessWidget {
         : loggedIn
         ? theme.colorScheme.primary
         : theme.colorScheme.onSurface.withValues(alpha: 0.55);
-    return Container(
-      padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.4),
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: Row(
-        children: [
-          Icon(
-            loggedIn ? Icons.cloud_done_rounded : Icons.cloud_off_rounded,
-            color: statusColor,
-            size: 20,
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  name,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
+    return Material(
+      color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.4),
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          child: Row(
+            children: [
+              Icon(
+                loggedIn ? Icons.cloud_done_rounded : Icons.cloud_off_rounded,
+                color: statusColor,
+                size: 18,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    Text(
+                      status,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: statusColor,
+                      ),
+                    ),
+                  ],
                 ),
-                Text(
-                  status,
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: statusColor,
-                  ),
-                ),
-              ],
-            ),
+              ),
+            ],
           ),
-          IconButton(
-            tooltip: '手动输入 Cookie',
-            onPressed: onCookie,
-            icon: const Icon(Icons.content_paste_rounded, size: 19),
-          ),
-          OutlinedButton(
-            onPressed: onLogin,
-            child: Text(
-              driveSupportsWebLogin(provider)
-                  ? (loggedIn ? '更新' : '登录')
-                  : (loggedIn ? '更新 Cookie' : '粘贴 Cookie'),
-            ),
-          ),
-          if (loggedIn)
-            IconButton(
-              tooltip: '清除 $name 登录',
-              onPressed: onClear,
-              icon: const Icon(Icons.delete_outline_rounded, size: 20),
-            ),
-        ],
+        ),
       ),
     );
   }
 }
 
-class _UcTvRow extends StatelessWidget {
-  const _UcTvRow({
-    required this.account,
-    required this.onLogin,
-    required this.onClear,
-  });
+class _UcTvTile extends StatelessWidget {
+  const _UcTvTile({required this.account, required this.onTap});
 
   final DriveAccount? account;
-  final VoidCallback onLogin;
-  final VoidCallback onClear;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final token = (account?.extra['uctvToken'] ?? '').trim();
     final hasToken = token.isNotEmpty;
-    return Container(
-      padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.4),
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: Row(
-        children: [
-          Icon(
-            Icons.tv_rounded,
-            color: hasToken
-                ? theme.colorScheme.primary
-                : theme.colorScheme.onSurface.withValues(alpha: 0.5),
-            size: 20,
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'UC TV 授权',
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
+    final statusColor = hasToken
+        ? theme.colorScheme.primary
+        : theme.colorScheme.onSurface.withValues(alpha: 0.55);
+    return Material(
+      color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.4),
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          child: Row(
+            children: [
+              Icon(Icons.tv_rounded, color: statusColor, size: 18),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'UC TV 授权',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    Text(
+                      hasToken ? '已授权' : '未授权',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: statusColor,
+                      ),
+                    ),
+                  ],
                 ),
-                Text(
-                  hasToken ? '已授权' : '未授权',
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: hasToken
-                        ? theme.colorScheme.primary
-                        : theme.colorScheme.onSurface.withValues(alpha: 0.55),
-                  ),
-                ),
-              ],
-            ),
+              ),
+            ],
           ),
-          OutlinedButton(
-            onPressed: onLogin,
-            child: Text(hasToken ? '重新授权' : '扫码授权'),
-          ),
-          if (hasToken)
-            IconButton(
-              tooltip: '清除 UC TV 授权',
-              onPressed: onClear,
-              icon: const Icon(Icons.delete_outline_rounded, size: 20),
-            ),
-        ],
+        ),
       ),
     );
   }

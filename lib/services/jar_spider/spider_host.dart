@@ -125,8 +125,15 @@ class JarSpiderHost {
   final List<String> _errors = [];
   final JvmStderrFilter _stderrFilter = JvmStderrFilter();
   StreamSubscription<String>? _errSub;
+  StreamSubscription<String>? _outSub;
   bool _closed = false;
   bool _exited = false;
+
+  /// 首个非事件行（`SpiderHost --hold` 打完结果后 println 的那一行）。
+  final Completer<String> _result = Completer<String>();
+
+  /// 宿主主动推来的事件（配置中心原生对话框的显示 / 关闭）。
+  void Function(Map<String, dynamic> event)? onEvent;
 
   /// 宿主代理实际端口（`-Dtvbox.proxy.port`；壳返回的 `do=pan` / `do=proxy` 地址要按它对齐）。
   int proxyPort = 0;
@@ -162,12 +169,18 @@ class JarSpiderHost {
         host._errors.add(out);
       }
     }, onError: (Object _) {});
+    // stdout 常驻订阅：首个非事件行作为结果（对齐旧 `_stdout.first`），带 `ev` 的行
+    // 转给 onEvent（配置中心对话框在结果之后才异步弹出，必须继续读）。
+    host._outSub = host._stdout.listen(host._onLine, onError: (Object _) {});
     unawaited(
       process.exitCode.then((_) {
         host._exited = true;
         for (final out in host._stderrFilter.flush()) {
           if (host._errors.length > 60) host._errors.removeAt(0);
           host._errors.add(out);
+        }
+        if (!host._result.isCompleted) {
+          host._result.completeError(StateError('常驻取流进程无输出（可能已崩溃）'));
         }
       }, onError: (Object _) {}),
     );
@@ -176,17 +189,50 @@ class JarSpiderHost {
     return host;
   }
 
+  void _onLine(String line) {
+    final text = line.trim();
+    if (text.isEmpty) return;
+    dynamic decoded;
+    try {
+      decoded = jsonDecode(text);
+    } catch (_) {
+      decoded = null;
+    }
+    if (decoded is Map && decoded['ev'] != null) {
+      final handler = onEvent;
+      if (handler != null) {
+        try {
+          handler(Map<String, dynamic>.from(decoded));
+        } catch (_) {
+          // 事件处理失败不能影响结果行。
+        }
+      }
+      return;
+    }
+    if (!_result.isCompleted) _result.complete(text);
+  }
+
   /// 读第一行结果（`SpiderHost --hold` 在挂住之前会先 println + flush）。
   Future<String> firstResult(Duration timeout) async {
     try {
-      final line = await _stdout.first.timeout(timeout);
-      return line.trim();
+      return await _result.future.timeout(timeout);
     } on TimeoutException {
       await close();
       throw TimeoutException('常驻取流进程超时未返回');
     } on StateError {
       await close();
       throw StateError('常驻取流进程无输出（可能已崩溃）');
+    }
+  }
+
+  /// 向宿主发一条 UI 命令（点击节点 / 输入文本 / 点对话框按钮 / 关闭对话框）。
+  Future<void> sendUiCommand(Map<String, dynamic> command) async {
+    if (!alive) return;
+    try {
+      _stdin.writeln(jsonEncode(command));
+      await _stdin.flush();
+    } catch (_) {
+      // 进程已退出：命令丢弃，调用方从 dialogDismissed / 超时感知。
     }
   }
 
@@ -208,6 +254,7 @@ class JarSpiderHost {
         _process.kill();
       } catch (_) {}
     }
+    await _outSub?.cancel();
     await _errSub?.cancel();
   }
 
@@ -229,6 +276,9 @@ class JarSpiderHost {
     } catch (_) {}
     // 取消流订阅必须带超时：JVM 被 kill 后管道仍可能挂着未读完的数据，
     // 无超时的 cancel() 会永远等下去，把「开始退出清理」卡死在这里。
+    try {
+      await _outSub?.cancel().timeout(const Duration(milliseconds: 500));
+    } catch (_) {}
     try {
       await _errSub?.cancel().timeout(const Duration(milliseconds: 500));
     } catch (_) {}
@@ -297,6 +347,10 @@ class JarServeHost {
 
   /// 最近一次成功应答时间：空闲较久后复用前先做一次轻量健康检查。
   DateTime lastUsedAt = DateTime.now();
+
+  /// 宿主主动推来的事件（无对应请求 id）：配置中心原生对话框的显示 / 关闭等。
+  /// 调用方设置后，`_onLine` 会把带 `ev` 字段的行转给它，而不是当成请求应答。
+  void Function(Map<String, dynamic> event)? onEvent;
 
   bool get alive => !_closed && !_exited;
   int get pid => _process.pid;
@@ -434,6 +488,19 @@ class JarServeHost {
       return;
     }
     if (decoded is! Map) return;
+    // 事件行（对话框显示 / 关闭等）：没有对应请求，转给 onEvent。
+    final ev = decoded['ev'];
+    if (ev != null) {
+      final handler = onEvent;
+      if (handler != null) {
+        try {
+          handler(Map<String, dynamic>.from(decoded));
+        } catch (_) {
+          // 事件处理失败不能影响后续请求应答。
+        }
+      }
+      return;
+    }
     final id = (decoded['id'] ?? '').toString();
     final completer = _pending.remove(id);
     if (completer == null || completer.isCompleted) return;
@@ -445,6 +512,17 @@ class JarServeHost {
         data: (decoded['data'] ?? '').toString(),
       ),
     );
+  }
+
+  /// 向宿主发一条 UI 命令（点击节点 / 输入文本 / 点对话框按钮 / 关闭对话框）。
+  Future<void> sendUiCommand(Map<String, dynamic> command) async {
+    if (!alive) return;
+    try {
+      _stdin.writeln(jsonEncode(command));
+      await _stdin.flush();
+    } catch (_) {
+      // 进程已退出：命令丢弃，调用方会从 dialogDismissed / 超时感知。
+    }
   }
 
   void _failAll(String message) {

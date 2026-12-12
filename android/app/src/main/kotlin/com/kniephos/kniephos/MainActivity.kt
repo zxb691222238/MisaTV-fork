@@ -1,9 +1,11 @@
 package com.kniephos.kniephos
 
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
 import android.os.Bundle
@@ -31,6 +33,7 @@ class MainActivity : FlutterActivity() {
         private const val SLEEP_CHANNEL = "com.kniephos.kniephos/sleep_inhibitor"
         private const val UPDATE_CHANNEL = "com.kniephos.kniephos/update_install"
         private const val IMPORT_CHANNEL = "com.kniephos.kniephos/file_import"
+        private const val WIFI_CHANNEL = "com.kniephos.kniephos/wifi"
         private const val OPEN_DOCUMENT_TREE_REQUEST = 0x4B4E
         private const val MAX_IMPORT_ENTRIES = 20_000
         private const val MAX_IMPORT_FILE_BYTES = 256L * 1024 * 1024
@@ -51,6 +54,39 @@ class MainActivity : FlutterActivity() {
     private val importExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingDirectoryImport: MethodChannel.Result? = null
+
+    /// 局域网设备发现用的组播锁：安卓 Wi-Fi 省电会过滤广播 / 组播 UDP，
+    /// 不持有这个锁时别的设备发来的发现探测经常收不到。
+    ///
+    /// 类型只能写 Any? 并用反射调用：compileSdk 36（Flutter 3.47 默认）里
+    /// 已经取不到 newMulticastLock 与 MulticastLock，直接引用会让 CI 的
+    /// Kotlin 编译整体失败。反射在仍提供该 API 的设备上照常工作；取不到时
+    /// 抛异常，由 Dart 侧记一条警告——功能降级，不影响启动。
+    private var multicastLock: Any? = null
+
+    private fun acquireMulticastLock(): Boolean {
+        val wifi = applicationContext
+            .getSystemService(Context.WIFI_SERVICE) as WifiManager
+        val lock = multicastLock ?: wifi.javaClass
+            .getMethod("newMulticastLock", String::class.java)
+            .invoke(wifi, "MisaTVLanDiscovery")
+            .also {
+                it.javaClass
+                    .getMethod("setReferenceCounted", Boolean::class.javaPrimitiveType)
+                    .invoke(it, false)
+            }
+        val held = lock.javaClass.getMethod("isHeld").invoke(lock) as Boolean
+        if (!held) lock.javaClass.getMethod("acquire").invoke(lock)
+        multicastLock = lock
+        return true
+    }
+
+    private fun releaseMulticastLock() {
+        val lock = multicastLock ?: return
+        val held = lock.javaClass.getMethod("isHeld").invoke(lock) as Boolean
+        if (held) lock.javaClass.getMethod("release").invoke(lock)
+        multicastLock = null
+    }
 
     private fun installSpiderThreadCrashGuard() {
         if (spiderGuardInstalled) return
@@ -105,6 +141,46 @@ class MainActivity : FlutterActivity() {
             src.copyTo(dst, overwrite = true)
             return dst.absolutePath
         }
+    }
+
+    /// 把日志文件交给系统分享面板，由用户自己选用哪个应用发出去。
+    ///
+    /// 先拷到 `cacheDir/share/` 再走 FileProvider：日志落在应用支持目录里，不同 ROM
+    /// 上它的实际位置（filesDir / 外部 files）并不一致，拷到 cache 最稳，也不必把内部
+    /// 路径直接暴露给接收方。拷贝在主线程做（单文件 ≤ 8 MB，用户刚点过按钮）。
+    private fun shareLogFile(srcPath: String, displayName: String): String {
+        val src = File(srcPath)
+        if (!src.exists() || !src.isFile) {
+            throw IllegalArgumentException("日志文件不存在：$srcPath")
+        }
+        val safeName = displayName
+            .replace(Regex("[\\\\/\\u0000-\\u001F]"), "_")
+            .ifEmpty { "misatv.log" }
+        val dir = File(cacheDir, "share").apply { mkdirs() }
+        val dst = File(dir, safeName)
+        src.copyTo(dst, overwrite = true)
+        val uri = FileProvider.getUriForFile(
+            this,
+            "$packageName.update_fileprovider",
+            dst,
+        )
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, safeName)
+            putExtra(Intent.EXTRA_TITLE, safeName)
+            clipData = ClipData.newRawUri(safeName, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(send, "发送日志").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            startActivity(chooser)
+        } catch (t: Throwable) {
+            throw IllegalStateException("没有可用的分享应用", t)
+        }
+        return dst.absolutePath
     }
 
     private fun installApk(path: String): String {
@@ -387,8 +463,10 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         pendingDirectoryImport = null
         importExecutor.shutdownNow()
-        try {
-            loudnessEnhancer?.enabled = false
+        
+      try {
+            releaseMulticastLock()
+        loudnessEnhancer?.enabled = false
             loudnessEnhancer?.release()
             loudnessEnhancer = null
         } catch (_: Throwable) {}
@@ -436,6 +514,16 @@ class MainActivity : FlutterActivity() {
                             result.success(saved)
                         } catch (t: Throwable) {
                             result.error("EXPORT_FAILED", t.message ?: t.toString(), null)
+                        }
+                    }
+                    "shareLogFile" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        val name = call.argument<String>("name") ?: "misatv.log"
+                        try {
+                            shareLogFile(path, name)
+                            result.success(true)
+                        } catch (t: Throwable) {
+                            result.error("SHARE_FAILED", t.message ?: t.toString(), null)
                         }
                     }
                     "getScreenBrightness" -> {
@@ -494,6 +582,37 @@ class MainActivity : FlutterActivity() {
                     return@setMethodCallHandler
                 }
                 startDirectoryImport(call.argument<String>("parentPath"), result)
+            }
+
+        // 局域网设备发现：持有 / 释放组播锁（见 Dart 侧 _WifiMulticastLock）。
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, WIFI_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "acquireMulticastLock" -> {
+                        try {
+                            result.success(acquireMulticastLock())
+                        } catch (t: Throwable) {
+                            result.error(
+                                "MULTICAST_LOCK_FAILED",
+                                t.message ?: t.toString(),
+                                null,
+                            )
+                        }
+                    }
+                    "releaseMulticastLock" -> {
+                        try {
+                            releaseMulticastLock()
+                            result.success(true)
+                        } catch (t: Throwable) {
+                            result.error(
+                                "MULTICAST_LOCK_FAILED",
+                                t.message ?: t.toString(),
+                                null,
+                            )
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
             }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, UPDATE_CHANNEL)

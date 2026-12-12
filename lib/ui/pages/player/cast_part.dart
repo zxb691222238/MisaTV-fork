@@ -93,11 +93,7 @@ extension _PlayerCastExt on _PlayerPageState {
       _toast('找不到 ${player.name}；请在 设置 → 播放 → 自定义第三方播放器 重新选择');
       return;
     }
-    final cached = _currentPlay;
-    final play =
-        (cached != null && _currentPlayIndex == _index && cached.playable)
-        ? cached
-        : await _resolve(_index);
+    final play = _cachedCurrentPlay ?? await _resolve(_index);
     if (play == null || !play.playable) {
       _toast(
         play?.message.isNotEmpty == true ? play!.message : '当前地址无法交给外部播放器',

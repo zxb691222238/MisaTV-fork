@@ -21,16 +21,28 @@ import 'syncplay_endpoint.dart';
 /// **资源不共享**：房间只同步「进度 + 片名」，观众必须自己也有能播的同一部片。
 /// 网盘直链绑定房主的登录态，传过去放不了，UI 上会明确告知。
 class WatchPartyService extends ChangeNotifier {
-  WatchPartyService({required this.deviceName});
+  WatchPartyService({required this.deviceName, this.transportFactory});
 
   final String Function() deviceName;
 
-  SyncplayClient? _client;
+  /// 传输层工厂：生产环境用 [SyncplayClient]，单测可注入假实现。
+  final SyncplayTransport Function(String host, int port)? transportFactory;
+
+  SyncplayTransport? _client;
   StreamSubscription<SyncplayRoomEvent>? _roomSub;
   StreamSubscription<SyncplayRemoteState>? _stateSub;
   StreamSubscription<String>? _errorSub;
   StreamSubscription<SyncplayChatMessage>? _chatSub;
   StreamSubscription<List<String>>? _rosterSub;
+
+  /// 服务层保活定时器与最近一次上报时间。
+  ///
+  /// **必须有**：实测官方服务器会把约 13 秒不上报 `State` 的客户端移出房间
+  /// （连接还在，但房间里已经没有我们了），表现就是「进房后很快自动退出」。
+  /// 播放器在播时每 1.5 秒自己上报，这里让路；没在播（房主只建房没播放、
+  /// 观众进房等房主）时由它顶上。
+  Timer? _heartbeat;
+  DateTime? _lastPublishAt;
 
   bool hosting = false;
   bool joined = false;
@@ -82,6 +94,19 @@ class WatchPartyService extends ChangeNotifier {
   /// 避免每次 notifyListeners 都重复打开播放器。
   int sharedMediaSeq = 0;
 
+  /// 房主解散房间（房主退出）时置位，供成员侧界面提示并退出。
+  String roomClosedReason = '';
+
+  /// 手动同步进度：最近一次全房间强制对齐的进度（秒）与序号。
+  ///
+  /// 房间内任何人点「同步进度」都会广播，播放器据 [syncSeq] 变化去 seek。
+  double syncPosition = 0;
+  int syncSeq = 0;
+
+  /// 全房间最近一次同步的时间（发送或收到都刷新），用于 10 秒限频。
+  DateTime? _lastSyncAt;
+  static const Duration syncCooldown = Duration(seconds: 10);
+
   /// 最近一次广播播放地址时是否成功装进协议字段。
   /// false 表示地址过长，需要用户在界面上手动发给朋友。
   bool mediaSharedAutomatically = true;
@@ -90,11 +115,14 @@ class WatchPartyService extends ChangeNotifier {
   PartyMedia? _outgoingMedia;
 
   String _lastSetName = '';
-  String _lastMediaName = '';
+  String _lastMediaPayload = '';
   double _lastPosition = 0;
   bool _lastPaused = true;
   String _lastLocalChat = '';
   DateTime? _lastLocalChatAt;
+
+  /// 房主分片发来的播放地址重组器。
+  final PartyMediaAssembler _mediaAssembler = PartyMediaAssembler();
 
   /// 房间当前共享的播放地址（房主看自己发的，观众看收到的）。
   PartyMedia? get activeMedia => hosting ? _outgoingMedia : sharedMedia;
@@ -148,10 +176,10 @@ class WatchPartyService extends ChangeNotifier {
     await _connect(target: target, room: roomName, nickname: name);
     hosting = true;
     joined = false;
-    hostName = name;
+    hostName = myName;
     _members
       ..clear()
-      ..add(name);
+      ..add(myName);
     unawaited(_sendControl('host'));
     notifyListeners();
   }
@@ -174,7 +202,7 @@ class WatchPartyService extends ChangeNotifier {
     hostName = '';
     _members
       ..clear()
-      ..add(name);
+      ..add(myName);
     notifyListeners();
   }
 
@@ -199,7 +227,10 @@ class WatchPartyService extends ChangeNotifier {
     required String room,
     required String nickname,
   }) async {
-    final client = SyncplayClient(host: target.host, port: target.port);
+    final client = (transportFactory ?? _defaultTransport)(
+      target.host,
+      target.port,
+    );
     _client = client;
     _myName = nickname;
     roomCode = room;
@@ -228,19 +259,74 @@ class WatchPartyService extends ChangeNotifier {
       await client.joinRoom(room: room, username: nickname);
     } catch (e) {
       await _cancelSubs();
+      _stopHeartbeat();
       _client = null;
       await client.disconnect();
       throw Exception('连接 Syncplay 服务器失败：$e');
     }
-    _members.add(nickname);
+    // 服务器会把用户名截断到 16 个字符、重名时还会改名：必须以它给的为准，
+    // 否则「自己被移出房间」「自己的状态回显」都认不出来。
+    final assigned = client.assignedUsername?.trim() ?? '';
+    if (assigned.isNotEmpty) _myName = assigned;
+    _members.add(myName);
     unawaited(client.requestList());
+    _startHeartbeat();
     AppLog.i('party', '已加入 Syncplay 房间 $room @ ${target.label}（$nickname）');
+  }
+
+  void _startHeartbeat() {
+    _heartbeat?.cancel();
+    _lastPublishAt = null;
+    _heartbeat = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => unawaited(_sendKeepAlive()),
+    );
+  }
+
+  void _stopHeartbeat() {
+    _heartbeat?.cancel();
+    _heartbeat = null;
+    _lastPublishAt = null;
+  }
+
+  /// 保活上报：复述「当前该有的状态」，不带 doSeek。
+  ///
+  /// 房主没有播放器时是「暂停在 0」；房主在播但控制器暂时没回调时按上次
+  /// 上报时间外推，避免把观众反复拽回旧位置。观众还没收到房主状态时发中性
+  /// 状态。房主端只跟随带 doSeek 的观众状态，其他观众只跟随房主，所以这些
+  /// 保活包不会把任何人拽走，纯粹是让服务器知道我们还在房间里。
+  Future<void> _sendKeepAlive() async {
+    final client = _client;
+    if (client == null || !active) return;
+    final last = _lastPublishAt;
+    if (last != null &&
+        DateTime.now().difference(last) < const Duration(seconds: 3)) {
+      return;
+    }
+    try {
+      if (hosting) {
+        var position = _lastPosition;
+        if (!_lastPaused && last != null) {
+          position += DateTime.now().difference(last).inMilliseconds / 1000.0;
+        }
+        await client.publish(position: position, paused: _lastPaused);
+      } else {
+        final state = remote;
+        await client.publish(
+          position: state == null ? 0 : remotePositionNow,
+          paused: state?.paused ?? true,
+        );
+      }
+      _lastPublishAt = DateTime.now();
+    } catch (e) {
+      AppLog.w('party', '房间保活上报失败：$e');
+    }
   }
 
   void _onRoomEvent(SyncplayRoomEvent event) {
     switch (event.kind) {
       case SyncplayRoomEventKind.fileChanged:
-        // 文件名可能是「剧名 · 集名」，也可能承载着编码后的播放地址。
+        // 文件名可能是「剧名 · 集名」，也可能承载着编码后的播放地址（旧版本房主）。
         final media = PartyMedia.decode(event.fileName);
         if (media != null) {
           final changed = sharedMedia?.url != media.url;
@@ -256,10 +342,15 @@ class WatchPartyService extends ChangeNotifier {
             );
           }
         } else {
+          // 房主换集 / 换到无法分享地址的线路时会退回纯片名：观众端必须清掉
+          // 上一集的地址，否则会一直拿着旧链接重播。同名重发（新人进房时房主
+          // 会重发一遍）不算换集，不能把刚收到的地址抹掉。
+          final changed = currentFileName != event.fileName;
           currentFileName = event.fileName;
-          // 房主换到无法分享地址的线路（例如本机中继）时会退回纯片名：
-          // 观众端必须清掉上一集的地址，否则会一直拿着旧链接重播。
-          if (!hosting) sharedMedia = null;
+          if (!hosting && changed) {
+            sharedMedia = null;
+            _mediaAssembler.reset();
+          }
         }
         break;
       case SyncplayRoomEventKind.joined:
@@ -280,10 +371,23 @@ class WatchPartyService extends ChangeNotifier {
       case SyncplayRoomEventKind.userLeft:
         if (event.username.isNotEmpty) {
           _members.remove(event.username);
+          if (event.username == myName) {
+            // 服务器把我们自己移出了房间（连接还开着，房间里已经没有我们了）。
+            // 保活正常时不会发生；真发生了必须明确退出，别留一个「看起来还在、
+            // 其实已经死了」的房间。
+            kickedReason = '服务器已把我们移出房间';
+            _addChat(kickedReason, system: true);
+            unawaited(leave(keepNotice: true));
+            return;
+          }
           _addChat('${event.username} 离开了房间', system: true);
           if (!hosting && event.username == hostName) {
+            // 房主走了：房间解散，成员一起退出（否则成员会停在一个没人推资源的房间里）。
             hostName = '';
-            _addChat('房主已离开房间', system: true);
+            roomClosedReason = '房主已离开房间';
+            _addChat(roomClosedReason, system: true);
+            unawaited(leave(keepNotice: true));
+            return;
           }
         }
         break;
@@ -294,13 +398,22 @@ class WatchPartyService extends ChangeNotifier {
   Future<void> _resendCurrentRoomState() async {
     final client = _client;
     if (client == null) return;
-    final name = _lastMediaName.isNotEmpty ? _lastMediaName : _lastSetName;
-    if (name.isEmpty) return;
+    if (_lastSetName.isEmpty) return;
     try {
-      await client.setFile(name: name, force: true);
+      await client.setFile(name: _lastSetName, force: true);
       await client.publish(position: _lastPosition, paused: _lastPaused);
     } catch (e) {
       AppLog.w('party', '重新分发房间状态失败：$e');
+    }
+    // 后加入的人拿不到播放地址：把当前这一集的地址再发一遍。
+    final media = _outgoingMedia;
+    if (media != null) await _sendMediaCommands(media);
+  }
+
+  /// 把播放地址按分片控制消息发给房间。
+  Future<void> _sendMediaCommands(PartyMedia media) async {
+    for (final command in buildPartyMediaCommands(media)) {
+      await _sendControl(command);
     }
   }
 
@@ -341,11 +454,61 @@ class WatchPartyService extends ChangeNotifier {
       }
       return;
     }
+    // 播放地址分片：@misa:m:<序号>/<总数>:<分片>。
+    if (command.startsWith(kPartyMediaChunkCommand)) {
+      final chunk = parsePartyMediaCommand(command);
+      if (chunk == null) return;
+      // 自己的分片会被服务器回显；房主已知时只认房主发的，避免路人塞地址。
+      if (sender == myName) return;
+      if (hostName.isNotEmpty && sender != hostName) return;
+      if (!_mediaAssembler.add(chunk)) return;
+      final media = _mediaAssembler.take();
+      if (media == null) return;
+      final changed = sharedMedia?.url != media.url;
+      sharedMedia = media;
+      currentFileName = media.episodeName.isEmpty
+          ? media.title
+          : '${media.title} · ${media.episodeName}';
+      if (changed) {
+        sharedMediaSeq++;
+        AppLog.i('party', '收到房间共享播放地址（${media.title} ${media.episodeName}）');
+      }
+      notifyListeners();
+      return;
+    }
+    // 房主解散房间：成员跟着退出（房主 leave 前会广播 close）。
+    if (command == 'close') {
+      if (hosting || sender.isEmpty || sender != hostName) return;
+      roomClosedReason = '房主已解散房间';
+      _addChat(roomClosedReason, system: true);
+      unawaited(leave(keepNotice: true));
+      return;
+    }
+    // 手动同步进度：@misa:sync:<秒>。任何人都能发；10 秒限频，发/收都刷新锁。
+    const syncPrefix = 'sync:';
+    if (command.startsWith(syncPrefix)) {
+      if (sender == myName) return; // 自己的回显
+      final pos = double.tryParse(command.substring(syncPrefix.length).trim());
+      if (pos == null || !pos.isFinite) return;
+      if (!canSync) return; // 限频：10 秒内全房间只允许一次
+      _lastSyncAt = DateTime.now();
+      syncPosition = pos < 0 ? 0 : pos;
+      syncSeq++;
+      AppLog.i(
+        'party',
+        '收到手动同步：${syncPosition.toStringAsFixed(1)}s（来自 $sender）',
+      );
+      notifyListeners();
+      return;
+    }
     const kickPrefix = 'kick:';
     if (command.startsWith(kickPrefix)) {
       final target = command.substring(kickPrefix.length).trim();
       if (target.isEmpty) return;
-      if (!hosting && target == myName) {
+      // 只认房主发来的移出指令：房间是公开的，任何人都能发聊天消息，
+      // 不校验发送者的话，一句「@misa:kick:你的昵称」就能把你踢出去。
+      if (hosting || sender.isEmpty || sender != hostName) return;
+      if (target == myName) {
         kickedReason = '你已被房主移出房间';
         _addChat('你已被房主移出房间', system: true);
         unawaited(leave(keepNotice: true));
@@ -404,6 +567,37 @@ class WatchPartyService extends ChangeNotifier {
     }
   }
 
+  /// 全房间现在能否再发起一次手动同步（10 秒限频，发送方与接收方共用同一把锁）。
+  bool get canSync {
+    final at = _lastSyncAt;
+    if (at == null) return true;
+    return DateTime.now().difference(at) >= syncCooldown;
+  }
+
+  /// 距离下次可同步还剩多少秒（0 = 现在就能同步）。
+  int get syncCooldownLeft {
+    final at = _lastSyncAt;
+    if (at == null) return 0;
+    final left = syncCooldown - DateTime.now().difference(at);
+    return left.isNegative ? 0 : left.inSeconds + 1;
+  }
+
+  /// 手动同步进度：把「我的当前进度」强制广播给全房间对齐。
+  ///
+  /// 房间内任何人都能发起（不区分房主 / 观众），用于网速差异导致进度漂移时手动拉齐。
+  /// 10 秒内全房间只允许一次（发送与接收都会刷新 [_lastSyncAt]），避免互相来回拽。
+  /// 返回 false 表示被限频拒绝。
+  Future<bool> requestSync(double positionSeconds) async {
+    if (!active) return false;
+    if (!canSync) return false;
+    _lastSyncAt = DateTime.now();
+    syncPosition = positionSeconds < 0 ? 0 : positionSeconds;
+    syncSeq++;
+    notifyListeners();
+    await _sendControl('sync:${syncPosition.toStringAsFixed(3)}');
+    return true;
+  }
+
   /// 房主移出成员。
   ///
   /// Syncplay 服务端没有踢人指令，这里用内部聊天消息通知目标客户端主动退出；
@@ -438,7 +632,10 @@ class WatchPartyService extends ChangeNotifier {
   /// 上报本地播放状态。[force] 表示这是用户显式操作，其他端应直接对齐。
   ///
   /// [media] 非空时，把播放地址一并分发到房间（见 [PartyMedia]）。只在地址
-  /// 变化时发送，避免每 1.5 秒重复塞一次长字符串。
+  /// 变化时发送，避免每 1.5 秒重复塞一遍。
+  ///
+  /// **地址走聊天分片而不是 `Set.file.name`**：官方服务器会把文件名截断到
+  /// 250 个字符，稍长的直链就被截成半截，观众端解不出来。
   Future<void> publish({
     required String title,
     required String episodeName,
@@ -450,32 +647,31 @@ class WatchPartyService extends ChangeNotifier {
     final client = _client;
     if (client == null || !active) return;
     // 片名进房间：Syncplay 用文件名判断「大家看的是不是同一集」。
+    // 这里只放人话片名，地址走聊天分片。
     final label = episodeName.isEmpty ? title : '$title · $episodeName';
-    // 优先发「片名 + 播放地址」的编码载荷；装不下就退回纯片名，
-    // 并让 UI 提示用户可以手动发地址。
-    String? payload;
-    if (media != null) {
-      final candidate = media.encode();
-      if (candidate != null) {
-        payload = candidate;
-        mediaSharedAutomatically = true;
-        _outgoingMedia = media;
-      } else {
-        mediaSharedAutomatically = false;
-        AppLog.w('party', '播放地址过长，无法随房间自动分发（${media.url.length} 字符）');
-      }
-    }
-    final nextName = payload ?? label;
-    _lastSetName = nextName;
-    _lastMediaName = payload ?? '';
+    _lastSetName = label;
     _lastPosition = positionSeconds;
     _lastPaused = paused;
-    if (currentFileName != nextName || (media != null && payload == null)) {
-      // 界面展示人话片名；编码后的地址只走协议字段，不往 UI 里塞。
+    if (currentFileName != label) {
       currentFileName = label;
-      unawaited(client.setFile(name: nextName));
+      unawaited(client.setFile(name: label));
+    }
+    if (media != null) {
+      _outgoingMedia = media;
+      final payload = media.encodePayload();
+      if (payload == null || payload.length > kPartyMediaPayloadLimit) {
+        mediaSharedAutomatically = false;
+        AppLog.w('party', '播放地址为空或过长，无法随房间自动分发');
+      } else {
+        mediaSharedAutomatically = true;
+        if (payload != _lastMediaPayload) {
+          _lastMediaPayload = payload;
+          unawaited(_sendMediaCommands(media));
+        }
+      }
     }
     try {
+      _lastPublishAt = DateTime.now();
       await client.publish(
         position: positionSeconds,
         paused: paused,
@@ -496,6 +692,7 @@ class WatchPartyService extends ChangeNotifier {
     final state = remote;
     if (client == null || state == null || hosting) return;
     try {
+      _lastPublishAt = DateTime.now();
       await client.publish(position: remotePositionNow, paused: state.paused);
     } catch (e) {
       AppLog.w('party', '观众心跳上报失败：$e');
@@ -513,6 +710,7 @@ class WatchPartyService extends ChangeNotifier {
     final client = _client;
     if (client == null || !active || hosting) return;
     try {
+      _lastPublishAt = DateTime.now();
       await client.publish(
         position: positionSeconds,
         paused: paused,
@@ -525,7 +723,17 @@ class WatchPartyService extends ChangeNotifier {
 
   Future<void> leave({bool keepNotice = false}) async {
     final client = _client;
+    // 房主退出 = 解散房间：断开前先广播 close，让成员跟着退（否则成员会留在
+    // 一个没人推资源的房间里干等）。断开后就发不出去了，必须放最前面。
+    if (hosting && client != null) {
+      try {
+        await client.sendChat('@misa:close');
+      } catch (_) {
+        // 发送失败不影响本地退出；成员侧还有「房主 userLeft」的兜底判断。
+      }
+    }
     _client = null;
+    _stopHeartbeat();
     await _cancelSubs();
     if (client != null) await client.disconnect();
     hosting = false;
@@ -542,11 +750,18 @@ class WatchPartyService extends ChangeNotifier {
     _members.clear();
     chats.clear();
     _lastSetName = '';
-    _lastMediaName = '';
+    _lastMediaPayload = '';
+    _mediaAssembler.reset();
     _lastPosition = 0;
     _lastPaused = true;
     _lastLocalChat = '';
-    if (!keepNotice) kickedReason = '';
+    syncPosition = 0;
+    syncSeq = 0;
+    _lastSyncAt = null;
+    if (!keepNotice) {
+      kickedReason = '';
+      roomClosedReason = '';
+    }
     AppLog.i('party', '已退出一起看');
     notifyListeners();
   }
@@ -568,6 +783,7 @@ class WatchPartyService extends ChangeNotifier {
   void dispose() {
     final client = _client;
     _client = null;
+    _stopHeartbeat();
     unawaited(() async {
       await _cancelSubs();
       if (client != null) await client.disconnect();
@@ -575,6 +791,10 @@ class WatchPartyService extends ChangeNotifier {
     super.dispose();
   }
 }
+
+/// 默认传输层：真实 socket 连接。
+SyncplayTransport _defaultTransport(String host, int port) =>
+    SyncplayClient(host: host, port: port);
 
 /// 房间聊天 / 系统消息。
 class PartyChatMessage {

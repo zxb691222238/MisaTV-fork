@@ -581,6 +581,8 @@ class ConfigSnapshot {
     required this.savedAt,
     this.siteCount = 0,
     this.liveCount = 0,
+    this.url = '',
+    this.baseUrl = '',
   });
 
   final String profileId;
@@ -590,6 +592,14 @@ class ConfigSnapshot {
   final int siteCount;
   final int liveCount;
 
+  /// 快照对应的订阅地址与实际取到正文的地址。
+  ///
+  /// 改地址后回滚必须连地址一起还原：快照里的 rawJson 含 `./jar/x.jar` 这类
+  /// 相对路径，按当前（已改过的）地址解析会指到错误的源。旧快照没有这两个
+  /// 字段，回落到档案当前值。
+  final String url;
+  final String baseUrl;
+
   Map<String, dynamic> toJson() => {
     'profileId': profileId,
     'name': name,
@@ -597,6 +607,8 @@ class ConfigSnapshot {
     'savedAt': savedAt.toIso8601String(),
     'siteCount': siteCount,
     'liveCount': liveCount,
+    if (url.isNotEmpty) 'url': url,
+    if (baseUrl.isNotEmpty) 'baseUrl': baseUrl,
   };
 
   factory ConfigSnapshot.fromJson(Map<String, dynamic> json) => ConfigSnapshot(
@@ -608,6 +620,8 @@ class ConfigSnapshot {
         DateTime.fromMillisecondsSinceEpoch(0),
     siteCount: (json['siteCount'] as num?)?.toInt() ?? 0,
     liveCount: (json['liveCount'] as num?)?.toInt() ?? 0,
+    url: (json['url'] ?? '').toString(),
+    baseUrl: (json['baseUrl'] ?? '').toString(),
   );
 }
 
@@ -630,6 +644,7 @@ class ConfigProfile {
     this.depotId = '',
     this.depotName = '',
     this.depotOrder = 0,
+    this.nameUpdatedAt,
   });
 
   final String id;
@@ -683,6 +698,13 @@ class ConfigProfile {
   /// 子仓在多仓列表里的顺序，用于 UI 分组排序。
   final int depotOrder;
 
+  /// 用户显式命名的时间（毫秒时间戳）；`null` 表示名称是自动生成的。
+  ///
+  /// 只有用户手填（导入时填名字 / 重命名 / 同步采纳）才会写入，用于跨端
+  /// last-write-wins。自动生成的名字（URL host、多仓条目名、"本地配置 N"）
+  /// 保持 `null`，不参与同步，避免把无意义的名字推给对端。
+  final int? nameUpdatedAt;
+
   bool get isDepotChild => depotId.isNotEmpty;
 
   /// 多仓子仓尚未拉取正文：只保存元数据，切换时才加载，避免合并全部站点。
@@ -707,6 +729,7 @@ class ConfigProfile {
     if (depotId.isNotEmpty) 'depotId': depotId,
     if (depotName.isNotEmpty) 'depotName': depotName,
     if (depotOrder != 0) 'depotOrder': depotOrder,
+    if (nameUpdatedAt != null) 'nameUpdatedAt': nameUpdatedAt,
   };
 
   factory ConfigProfile.fromJson(Map<String, dynamic> j) => ConfigProfile(
@@ -738,7 +761,59 @@ class ConfigProfile {
     depotId: (j['depotId'] ?? '').toString(),
     depotName: (j['depotName'] ?? '').toString(),
     depotOrder: (j['depotOrder'] as num?)?.toInt() ?? 0,
+    nameUpdatedAt: _intOrNull(j['nameUpdatedAt']),
   );
+
+  /// 复制并只替换传入的字段。
+  ///
+  /// 可空字段（`lastRefreshAt` / `nameUpdatedAt`）只能「保持或替换」，无法通过
+  /// 本方法置回 `null`；当前没有需要置空的场景，将来若有再加显式开关。
+  ConfigProfile copyWith({
+    String? id,
+    String? name,
+    String? url,
+    String? baseUrl,
+    String? rawJson,
+    DateTime? importedAt,
+    ImportReport? report,
+    int? siteCount,
+    int? liveCount,
+    DateTime? lastRefreshAt,
+    List<String>? deletedSiteKeys,
+    List<String>? deletedLiveKeys,
+    List<String>? addedSiteKeys,
+    List<String>? addedLiveKeys,
+    String? depotId,
+    String? depotName,
+    int? depotOrder,
+    int? nameUpdatedAt,
+  }) => ConfigProfile(
+    id: id ?? this.id,
+    name: name ?? this.name,
+    url: url ?? this.url,
+    baseUrl: baseUrl ?? this.baseUrl,
+    rawJson: rawJson ?? this.rawJson,
+    importedAt: importedAt ?? this.importedAt,
+    report: report ?? this.report,
+    siteCount: siteCount ?? this.siteCount,
+    liveCount: liveCount ?? this.liveCount,
+    lastRefreshAt: lastRefreshAt ?? this.lastRefreshAt,
+    deletedSiteKeys: deletedSiteKeys ?? this.deletedSiteKeys,
+    deletedLiveKeys: deletedLiveKeys ?? this.deletedLiveKeys,
+    addedSiteKeys: addedSiteKeys ?? this.addedSiteKeys,
+    addedLiveKeys: addedLiveKeys ?? this.addedLiveKeys,
+    depotId: depotId ?? this.depotId,
+    depotName: depotName ?? this.depotName,
+    depotOrder: depotOrder ?? this.depotOrder,
+    nameUpdatedAt: nameUpdatedAt ?? this.nameUpdatedAt,
+  );
+}
+
+/// 宽松读取一个整数：接受 `num`、可解析的数字字符串，缺失 / 非法回落 `null`。
+int? _intOrNull(Object? value) {
+  if (value is num) return value.toInt();
+  if (value is String) return int.tryParse(value.trim());
+  return null;
 }
 
 /// 多仓分组（由档案的 depotId 聚合而来，不单独持久化）。

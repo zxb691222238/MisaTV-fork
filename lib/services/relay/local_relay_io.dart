@@ -13,7 +13,9 @@ import '../artwork/tmdb_network.dart';
 import '../drive/baidu_native.dart';
 import '../live/live_ua_policy.dart';
 import '../drive/drive_descriptor.dart';
+import '../drive/quark_guest.dart';
 import '../drive/quark_native.dart';
+import '../drive/uc_guest.dart';
 import '../drive/uc_native.dart';
 import '../spider_debug/spider_debug_service.dart';
 import '../torrent/bt_stream.dart';
@@ -52,6 +54,10 @@ class LocalRelay {
   String _fileRoot = '';
   Map<String, String> Function() _driveTokens = () => const {};
 
+  /// 网盘「免登录直链」是否开启（功能页开关）。开启后 `do=pan` 在账号链路
+  /// 失败 / 未绑定账号时会再试一次游客取链。
+  bool Function() _guestDriveEnabled = () => false;
+
   /// TVBus Go 引擎的 `/tvbus` 配置内容（直播源的 `core.resp`）。
   String Function()? tvbusConfig;
   List<dynamic> Function() _rules = () => const [];
@@ -61,6 +67,9 @@ class LocalRelay {
 
   /// 当前常驻取流 JVM 的宿主代理端口（`/proxy?do=hmys` 等壳路由要转发给它）。
   int Function() _jvmProxyPort = () => 0;
+
+  /// 猫源 Node 进程当前监听的端口：按猫源 id 取（进程没起来时由回调顺手拉起）。
+  Future<int> Function(String id)? _catVodPort;
 
   /// 边播边缓存的磁盘实现；未启用 / 未配置目录时为 null。
   StreamDiskCache? _streamCache;
@@ -380,19 +389,23 @@ class LocalRelay {
     String Function(String id)? davAuth,
     BtStreamSource? Function()? btSource,
     int Function()? jvmProxyPort,
+    Future<int> Function(String id)? catVodPort,
     String Function()? cacheDir,
     bool Function()? cacheEnabled,
     int Function()? cacheLimitMb,
+    bool Function()? guestDriveEnabled,
     Future<String?> Function(String token, int index)? externalEpisodeResolver,
   }) async {
     if (_server != null) return;
     _fileRoot = fileRoot;
     _driveTokens = driveTokens;
+    _guestDriveEnabled = guestDriveEnabled ?? () => false;
     _rules = rules;
     _purifyEnabled = purifyEnabled;
     _davAuth = davAuth ?? (_) => '';
     _btSource = btSource ?? () => null;
     _jvmProxyPort = jvmProxyPort ?? () => 0;
+    _catVodPort = catVodPort;
     final cacheRoot = cacheDir?.call().trim() ?? '';
     _streamCache = cacheRoot.isEmpty
         ? null
@@ -516,6 +529,7 @@ class LocalRelay {
     String url, {
     Map<String, String> headers = const {},
     String provider = '',
+    bool guest = false,
   }) {
     if (!running) return url;
     if (isRelayUrl(url)) return url;
@@ -527,7 +541,12 @@ class LocalRelay {
     }
     final headerToken = _rememberPlayHeaders(headers);
     if (headerToken.isNotEmpty) query['hk'] = headerToken;
-    if (provider.isNotEmpty) query['ck'] = provider;
+    // ★ 游客（免登录）直链不能带账号 Cookie：只打 `ng` 标记，绝不写 `ck`。
+    if (guest) {
+      query['ng'] = '1';
+    } else if (provider.isNotEmpty) {
+      query['ck'] = provider;
+    }
     return Uri.parse('$baseUrl/play')
         .replace(queryParameters: query)
         .toString();
@@ -671,6 +690,12 @@ class LocalRelay {
       if (path.startsWith('/proxy/')) {
         return await _handleJvmProxyPath(request);
       }
+      // 猫源 bundle 返回的封面 / 播放代理地址被改写成这条稳定路由（见
+      // `rewriteCatVodLoopbackUrls`）：按 id 找当前进程端口再转发，地址不绑定
+      // 随机端口，进程重启后依然有效。
+      if (path.startsWith('/nodecat/')) {
+        return await _handleCatVod(request);
+      }
       // TVBus（Go 引擎）在 core.resp 非空时会来取这份配置；内容由
       // TvBusService 在启动引擎前设置。没有配置时返回空串（HTTP 200）。
       if (path == '/tvbus') {
@@ -728,7 +753,11 @@ class LocalRelay {
       AppLog.i('relay', '/play 拒绝僵尸请求（该地址已换路）${redactUrl(target)}');
       return _text(res, 410, '该地址已切换到壳内取流');
     }
-    final provider = (query['ck'] ?? '').trim();
+    // ★ 游客（免登录）直链：整条链路都不能碰账号 Cookie —— 不注入 provider
+    //   Cookie、不进播放期 Cookie 会话（否则 CDN 直接 403）。Range 夹取仍按
+    //   host 生效，不受影响。
+    final guest = query['ng'] == '1';
+    final provider = guest ? '' : (query['ck'] ?? '').trim();
     final headers = _headersFromQuery(query, provider);
     // ★ 百度 dlink 的防盗链按 UA 判定：浏览器 UA 恒定 403 31326/user is not authorized
     //   （winbox 真机实证），必须用网盘客户端 UA。jar 有时只给浏览器 UA，这里强制纠正。
@@ -1865,6 +1894,77 @@ class LocalRelay {
       return;
     }
     await upstream.pipe(res);
+  }
+
+  /// `/nodecat/<id>/<rest>`：转发到该猫源 Node 进程当前监听的端口。
+  ///
+  /// 猫源 bundle 会把 `http://127.0.0.1:<随机端口>/imageProxy?…` 这类自指地址
+  /// 写进响应；`rewriteCatVodLoopbackUrls` 把它们改写成这条路由，地址因此不再
+  /// 绑定随机端口，进程重启 / 端口漂移后依然有效。
+  Future<void> _handleCatVod(HttpRequest request) async {
+    if (request.method != 'GET' &&
+        request.method != 'HEAD' &&
+        request.method != 'POST') {
+      return _text(request.response, 405, '只支持 GET / HEAD / POST');
+    }
+    final rest = request.uri.path.substring('/nodecat/'.length);
+    final slash = rest.indexOf('/');
+    final id = slash < 0 ? rest : rest.substring(0, slash);
+    final tail = slash < 0 ? '/' : rest.substring(slash);
+    if (!RegExp(r'^[0-9a-f]{32}$').hasMatch(id)) {
+      return _text(request.response, 404, 'not found');
+    }
+    final port = await (_catVodPort?.call(id) ?? Future<int>.value(0));
+    if (port <= 0) {
+      return _text(request.response, 502, '猫源服务未运行');
+    }
+    final client = _client;
+    if (client == null) {
+      return _text(request.response, 502, '中继未就绪');
+    }
+    final query = request.uri.hasQuery ? '?${request.uri.query}' : '';
+    try {
+      final upstream = await client.openUrl(
+        request.method,
+        Uri.parse('http://127.0.0.1:$port$tail$query'),
+      );
+      for (final name in const [
+        'range',
+        'if-range',
+        'if-none-match',
+        'accept',
+        // 配置中心页的登录 / 保存都是带 JSON 请求体的 POST，会话靠 Cookie 维持。
+        'content-type',
+        'cookie',
+        'authorization',
+        'origin',
+        'referer',
+        'user-agent',
+      ]) {
+        final value = request.headers.value(name);
+        if (value != null) upstream.headers.set(name, value);
+      }
+      if (request.method == 'POST') {
+        final length = request.contentLength;
+        if (length >= 0) upstream.contentLength = length;
+        await for (final chunk in request) {
+          upstream.add(chunk);
+        }
+      }
+      final response = await upstream.close();
+      request.response.statusCode = response.statusCode;
+      response.headers.forEach((name, values) {
+        final lower = name.toLowerCase();
+        if (lower == 'transfer-encoding' || lower == 'connection') return;
+        request.response.headers.set(name, values);
+      });
+      await response.pipe(request.response);
+    } catch (e, s) {
+      AppLog.w('relay', '猫源转发失败 id=$id port=$port', e, s);
+      try {
+        await _text(request.response, 502, '猫源服务不可用');
+      } catch (_) {}
+    }
   }
 
   /// `/proxy/<jvmPort>?...`：旧宿主入口形态，转发到该 JVM 内的宿主代理。

@@ -8,9 +8,11 @@ import '../../models/site_config.dart';
 import '../../models/vod.dart';
 import '../../services/matching/title_matching.dart';
 import '../../state/app_state.dart';
+import '../spider_action_opener.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/glass.dart';
 import '../widgets/import_sheet.dart';
+import '../widgets/mouse_drag_scroll.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/source_variants_sheet.dart';
 import 'detail_page.dart';
@@ -149,12 +151,14 @@ class _SearchPageState extends State<SearchPage> {
       context,
       variants: variants,
       currentSourceKey: item.sourceKey,
-      onOpen: (picked) {
+      onOpen: (picked) async {
         if (!mounted) return;
         if (picked.isFolder) {
           openFolderBrowse(context, picked);
           return;
         }
+        if (await tryHandleSpiderAction(context, picked)) return;
+        if (!mounted) return;
         Navigator.of(context)
             .push(MaterialPageRoute(builder: (_) => DetailPage(item: picked)));
       },
@@ -544,12 +548,26 @@ class _SearchPageState extends State<SearchPage> {
     if (app.pendingSearchSeq != _handledSearchSeq) {
       _handledSearchSeq = app.pendingSearchSeq;
       final keyword = app.pendingSearchKeyword ?? '';
+      // 详情页发起的外部搜索默认搜全部源，不继承搜索框里手工置顶的源；
+      // 点播页发起的搜索会带上要锁定的站点（仅搜索当前站点）。
+      final requestedKey = app.pendingSearchSiteKey;
+      _pinnedSiteKey = requestedKey;
+      final pinned = requestedKey == null
+          ? null
+          : _pinnedSite(_searchableSites(app));
       if (keyword.trim().isNotEmpty) {
-        // 详情页发起的外部搜索默认搜全部源，不继承搜索框里手工置顶的源。
-        _pinnedSiteKey = null;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _search(keyword);
-        });
+        if (requestedKey != null && pinned == null) {
+          // 指定的站点不可搜索：提示并放弃，绝不退化成全源搜索。
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            ScaffoldMessenger.of(context)
+                .showSnackBar(const SnackBar(content: Text('当前站点不支持搜索')));
+          });
+        } else {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _search(keyword);
+          });
+        }
       }
     }
     final rawProgress = _progress;
@@ -888,7 +906,7 @@ class _SearchPageState extends State<SearchPage> {
                             onShowSources: item.sameFromOtherSources > 0
                                 ? () => _showVariants(item)
                                 : null,
-                            onTap: () {
+                            onTap: () async {
                               _hideSourceOverlay();
                               // 网盘型加固源（如「观影」）先给云盘目录，逐层
                               // 展开后才到资源列表，不能直接当详情打开。
@@ -896,6 +914,10 @@ class _SearchPageState extends State<SearchPage> {
                                 openFolderBrowse(context, item);
                                 return;
                               }
+                              if (await tryHandleSpiderAction(context, item)) {
+                                return;
+                              }
+                              if (!context.mounted) return;
                               if (app.isDoubanSourceKey(item.sourceKey)) {
                                 app.requestSearch(item.name);
                                 return;
@@ -1028,48 +1050,34 @@ class _ProgressPanel extends StatelessWidget {
           ),
           if (hitSources.isNotEmpty) ...[
             const SizedBox(height: 10),
-            Builder(
-              builder: (context) {
-final isAndroid = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
-                final chips = <Widget>[
-                  if (hitSources.length > 1)
-                    _SourceChip(
-                      label: '全部 ${progress.aggregatedItems.length}',
-                      selected: selectedKey == null,
-                      compact: isAndroid,
-                      onTap: () => onSelect(null),
-                    ),
-                  for (final source in hitSources)
-                    _SourceChip(
-                      label: '${source.name} ${source.count}',
-                      selected: selectedKey == source.key,
-                      compact: isAndroid,
-                      onTap: () => onSelect(source.key),
-                    ),
-                ];
-                if (isAndroid) {
-                  return GridView.builder(
-                    shrinkWrap: true,
-                    physics: const NeverScrollableScrollPhysics(),
-                    padding: EdgeInsets.zero,
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 4,
-                      mainAxisExtent: 32,
-                      crossAxisSpacing: 6,
-                      mainAxisSpacing: 6,
-                    ),
-                    itemCount: chips.length,
-                    itemBuilder: (context, index) => chips[index],
-                  );
-                }
-                return Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: chips,
-                );
-              },
-            ),                
+            // 源多时铺成多行会把结果挤到屏幕外：改成一行横向滑动（与设置页
+            // 顶部分类同一套做法），桌面端鼠标可拖拽。
+            ScrollConfiguration(
+              behavior: const MouseDragScrollBehavior(),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    if (hitSources.length > 1) ...[
+                      _SourceChip(
+                        label: '全部 ${progress.aggregatedItems.length}',
+                        selected: selectedKey == null,
+                        onTap: () => onSelect(null),
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                    for (var i = 0; i < hitSources.length; i++) ...[
+                      if (i > 0) const SizedBox(width: 8),
+                      _SourceChip(
+                        label: '${hitSources[i].name} ${hitSources[i].count}',
+                        selected: selectedKey == hitSources[i].key,
+                        onTap: () => onSelect(hitSources[i].key),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
             const SizedBox(height: 8),
             Text(
               '只显示有结果的源；点标签只看该源，再点一次回到全部',

@@ -77,16 +77,16 @@ jobs:
           test -d "$APP"
           # 用 ditto 而不是 zip：它会保留 .app 里的符号链接、可执行位与扩展属性，
           # 用 zip -r 打出来的包解压后常因权限丢失而「已损坏无法打开」。
-          ditto -c -k --sequesterRsrc --keepParent "$APP" MisaTV-macos-arm64.zip
-          ls -lh MisaTV-macos-arm64.zip
+          ditto -c -k --sequesterRsrc --keepParent "$APP" MisaTV-1.6.0-macos-arm64.zip
+          ls -lh MisaTV-1.6.0-macos-arm64.zip
           echo "--- 包内顶层 ---"
-          unzip -l MisaTV-macos-arm64.zip | head -8
+          unzip -l MisaTV-1.6.0-macos-arm64.zip | head -8
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: MisaTV-macos-arm64
-          path: MisaTV-macos-arm64.zip
+          name: MisaTV-1.6.0-macos-arm64
+          path: MisaTV-1.6.0-macos-arm64.zip
           if-no-files-found: error
           retention-days: 14
 
@@ -97,7 +97,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload "${{ github.event.release.tag_name }}" \
-            MisaTV-macos-arm64.zip --clobber
+            MisaTV-1.6.0-macos-arm64.zip --clobber
 
       - name: 失败时打印诊断
         if: failure()

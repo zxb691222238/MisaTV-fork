@@ -23,6 +23,7 @@ import 'services/cms_source.dart';
 import 'services/fonts/hero_fonts.dart';
 import 'services/jar_spider_service.dart';
 import 'services/js_spider_service.dart';
+import 'services/js_spider/node_cat_vod.dart';
 import 'services/live/tvbus.dart';
 import 'services/live_service.dart';
 import 'services/local_store.dart';
@@ -139,6 +140,9 @@ Future<void> _bootstrap(
     return true;
   };
   AppLog.i('app', '日志目录: ${AppLog.directory}');
+  // 构建标记：排查「改了没生效」时，用它确认 APK 到底是不是含最新改动的这一版。
+  AppLog.i('app', '构建标记: aowu-bridge-2026-12-10g');
+  AppLog.i('app', '构建特性: 网盘免登录直链 + 安卓SurfaceView + Windows全屏瞬切');
 
   // 沉浸 Hero 的可选字体包：后台恢复已安装字体，不阻塞首屏。
   unawaited(HeroFontService.instance.init());
@@ -170,6 +174,9 @@ Future<void> _bootstrap(
   );
   // 播放失败时由 AppState 按需刷新网盘会话（夸克 `/member` 补发新 `__puus`）。
   sourceService.jar.refreshDriveSession = state.refreshDriveSession;
+  // 网盘「免登录直链」开关（功能页）：开启后未绑账号时走游客取链。
+  sourceService.jar.guestDriveEnabled = () =>
+      state.playerSettings.driveGuestLinks;
   await state.init();
   // 沉浸界面点海报时跳哪个详情页：全功能版用完整的 DetailPage，
   // TV 版让入口传入 installTvDetailOpener（见 ui/detail_tv.dart）。
@@ -249,10 +256,13 @@ Future<void> _bootstrap(
       davAuth: (id) => state.davService.authHeader(id),
       btSource: () => state.torrentPlay,
       jvmProxyPort: () => sourceService.jar.activeHostProxyPort,
+      // 猫源 Node 进程端口：按 id 取（进程没起来时顺手拉起，不联网）。
+      catVodPort: (id) => NodeCatVodService.shared.ensurePort(id),
       // 边播边缓存：目录固定放在应用数据下，开关与容量上限跟着设置实时走。
       cacheDir: () => p.join(support, 'cache', 'stream'),
       cacheEnabled: () => state.playerSettings.streamCache,
       cacheLimitMb: () => state.playerSettings.streamCacheMb,
+      guestDriveEnabled: () => state.playerSettings.driveGuestLinks,
       externalEpisodeResolver: externalPlaylist.resolveEpisode,
     );
     // 蜘蛛调试口默认关闭：只有 `--dart-define=MISA_SPIDER_DEBUG=true` 的构建
@@ -269,6 +279,8 @@ Future<void> _bootstrap(
     }
     // 订阅里的代理规则（`rules[].hosts`）命中的请求走中继的通用代理口。
     ProxyRules.relayBase = () => LocalRelay.instance.baseUrl;
+    // 猫源 bundle 返回的自指地址（封面 / 播放代理）改写成中继的稳定路由。
+    NodeCatVodService.shared.relayBaseUrl = () => LocalRelay.instance.baseUrl;
     appShutdown = () async {
       // 每一步都独立限时：任何一步卡住（JVM 不退、管道挂住、中继 close 等待
       // 活跃连接）都不能拖住整个退出。以前 `sourceService.shutdown()` 里的

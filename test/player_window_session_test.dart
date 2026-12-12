@@ -9,6 +9,7 @@ void main() {
   test('点播独立窗口载荷往返保留详情、线路、选集与首播地址', () {
     const detail = VodDetail(
       id: 'v1',
+      detailRequestId: '/show/~xiaoya',
       name: '示例影片',
       pic: 'http://img/p.jpg',
       flags: ['线路一', '线路二'],
@@ -36,6 +37,7 @@ void main() {
         startPositionMs: 1234,
         ephemeral: true,
         loadFullDetail: true,
+        historyEpisodeIndex: 7,
       ),
     );
 
@@ -43,6 +45,8 @@ void main() {
     expect(decoded, isNotNull);
     expect(decoded!.kind, 'vod');
     final vod = decoded.vod!;
+    expect(vod.detail.id, 'v1');
+    expect(vod.detail.detailLookupId, '/show/~xiaoya');
     expect(vod.detail.name, '示例影片');
     expect(vod.detail.flags, ['线路一', '线路二']);
     expect(vod.detail.episodes['线路一']!.length, 2);
@@ -57,6 +61,9 @@ void main() {
     expect(vod.startPositionMs, 1234);
     expect(vod.ephemeral, isTrue);
     expect(vod.loadFullDetail, isTrue);
+    expect(vod.historyEpisodeIndex, 7);
+    final legacyJson = vod.toJson()..remove('historyEpisodeIndex');
+    expect(VodWindowSession.fromJson(legacyJson).historyEpisodeIndex, isNull);
   });
 
   test('直播独立窗口载荷往返保留频道、分组与 EPG', () {

@@ -350,7 +350,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp build/app/outputs/flutter-apk/app-full-release.apk MisaTV-android-arm64.apk
-          ls -lh MisaTV-android-arm64.apk
+          cp build/app/outputs/flutter-apk/app-full-release.apk MisaTV-1.6.0-android-arm64.apk
+          ls -lh MisaTV-1.6.0-android-arm64.apk
           gh release upload "${{ github.event.release.tag_name }}" \
-            MisaTV-android-arm64.apk --clobber
+            MisaTV-1.6.0-android-arm64.apk --clobber

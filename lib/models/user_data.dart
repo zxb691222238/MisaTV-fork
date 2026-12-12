@@ -136,6 +136,7 @@ class HistoryItem {
     this.sourceKey = '',
     this.sourceName = '',
     this.vodId = '',
+    this.detailRequestId = '',
     this.pic = '',
     this.remarks = '',
     this.flag = '',
@@ -154,6 +155,7 @@ class HistoryItem {
   final String sourceKey;
   final String sourceName;
   final String vodId;
+  final String detailRequestId;
   final String pic;
   final String remarks;
   final String flag;
@@ -178,6 +180,9 @@ class HistoryItem {
   final int positionMs;
   final int durationMs;
 
+  String get detailLookupId =>
+      detailRequestId.isEmpty ? vodId : detailRequestId;
+
   double get progress =>
       durationMs <= 0 ? 0 : (positionMs / durationMs).clamp(0.0, 1.0);
 
@@ -188,6 +193,7 @@ class HistoryItem {
     'sourceKey': sourceKey,
     'sourceName': sourceName,
     'vodId': vodId,
+    if (detailRequestId.isNotEmpty) 'detailRequestId': detailRequestId,
     'pic': pic,
     'remarks': remarks,
     'flag': flag,
@@ -207,6 +213,7 @@ class HistoryItem {
     sourceKey: (j['sourceKey'] ?? '').toString(),
     sourceName: (j['sourceName'] ?? '').toString(),
     vodId: (j['vodId'] ?? '').toString(),
+    detailRequestId: (j['detailRequestId'] ?? '').toString(),
     pic: (j['pic'] ?? '').toString(),
     remarks: (j['remarks'] ?? '').toString(),
     flag: (j['flag'] ?? '').toString(),
@@ -240,6 +247,7 @@ class HistoryItem {
     sourceKey: sourceKey,
     sourceName: sourceName,
     vodId: vodId,
+    detailRequestId: detailRequestId,
     pic: pic,
     remarks: remarks,
     flag: flag ?? this.flag,
@@ -397,11 +405,14 @@ class PlayerSettings {
     this.immersiveMode = false,
     this.immersiveFontScale = 1.0,
     this.popOutPlayer = false,
+    this.chromeOnMouseMove = true,
     this.tmdbApiKey = '',
     this.tmdbReadToken = '',
     this.bossKey = kUnsetBossKey,
     this.autoLandscape = true,
     this.useFfmpeg = true,
+    this.miniWindowDragAnywhere = false,
+    this.driveGuestLinks = false,
   });
   final double speed;
   final bool autoPlayNext;
@@ -445,6 +456,18 @@ class PlayerSettings {
   /// false = 与现在一样嵌入软件主界面。沉浸观影模式下不生效。
   final bool popOutPlayer;
 
+  /// 鼠标移动就唤出播放器控制栏（顶栏 + 底栏），静止一段时间后自动收起。
+  ///
+  /// 关掉则回到旧行为：必须单击画面才唤出控制栏。默认开启——无边框播放器窗口
+  /// 只有顶栏能拖动窗口，单击才能看到顶栏等于「想移动窗口得先点一下」。
+  final bool chromeOnMouseMove;
+
+  /// 小窗模式下允许**按住画面**直接拖动窗口（默认关）。
+  ///
+  /// 关掉保持现状：只有顶栏能拖窗口。开启后小窗里按住画面即可挪位置，
+  /// 代价是小窗里画面上的左右滑动（调进度 / 音量）会被窗口拖动接管。
+  final bool miniWindowDragAnywhere;
+
   /// [popOutPlayer] 的实际生效值：沉浸观影模式是独占全屏的大屏布局，
   /// 此时独立窗口一律不弹（设置本身保留，退出沉浸后自动恢复）。
   bool get effectivePopOutPlayer => popOutPlayer && !immersiveMode;
@@ -460,6 +483,12 @@ class PlayerSettings {
   /// 老板键：暂停视频并隐藏到托盘 / 原样恢复；见 [kBossKeyShortcuts]。
   /// `off` = 关闭；沉浸观影模式下不生效。
   final String bossKey;
+
+  /// 网盘「免登录直链」（默认关，用户在功能页手动开启）。
+  ///
+  /// 开启后，没有绑定夸克 / UC 账号时也能解析分享并播放（游客态取链，
+  /// 只读分享、不转存）。游客直链限速更狠且随时可能失效，所以默认关闭。
+  final bool driveGuestLinks;
 
   String get defaultCustomPlayerPathValue =>
       defaultCustomPlayerPath(defaultPlayer);
@@ -492,11 +521,14 @@ class PlayerSettings {
     bool? immersiveMode,
     double? immersiveFontScale,
     bool? popOutPlayer,
+    bool? chromeOnMouseMove,
+    bool? miniWindowDragAnywhere,
     String? tmdbApiKey,
     String? tmdbReadToken,
     String? bossKey,
     bool? autoLandscape,
     bool? useFfmpeg,
+    bool? driveGuestLinks,
   }) => PlayerSettings(
     speed: speed ?? this.speed,
     autoLandscape: autoLandscape ?? this.autoLandscape,
@@ -527,9 +559,13 @@ class PlayerSettings {
     immersiveMode: immersiveMode ?? this.immersiveMode,
     immersiveFontScale: immersiveFontScale ?? this.immersiveFontScale,
     popOutPlayer: popOutPlayer ?? this.popOutPlayer,
+    chromeOnMouseMove: chromeOnMouseMove ?? this.chromeOnMouseMove,
+    miniWindowDragAnywhere:
+        miniWindowDragAnywhere ?? this.miniWindowDragAnywhere,
     tmdbApiKey: tmdbApiKey ?? this.tmdbApiKey,
     tmdbReadToken: tmdbReadToken ?? this.tmdbReadToken,
     bossKey: normalizeBossKey(bossKey ?? this.bossKey),
+    driveGuestLinks: driveGuestLinks ?? this.driveGuestLinks,
   );
 
   /// m3u8 去广告（默认关；只在点播清单上生效）。
@@ -614,9 +650,12 @@ class PlayerSettings {
     'immersiveMode': immersiveMode,
     'immersiveFontScale': immersiveFontScale,
     'popOutPlayer': popOutPlayer,
+    'chromeOnMouseMove': chromeOnMouseMove,
+    'miniWindowDragAnywhere': miniWindowDragAnywhere,
     'tmdbApiKey': tmdbApiKey,
     'tmdbReadToken': tmdbReadToken,
     'bossKey': bossKey,
+    'driveGuestLinks': driveGuestLinks,
   };
 
   factory PlayerSettings.fromJson(Map<String, dynamic> j) {
@@ -680,9 +719,15 @@ class PlayerSettings {
           .clamp(1.0, 1.5)
           .toDouble(),
       popOutPlayer: (j['popOutPlayer'] as bool?) ?? false,
+      // 旧配置没有这一项：按新默认（移动鼠标即唤出）处理。
+      chromeOnMouseMove: (j['chromeOnMouseMove'] as bool?) ?? true,
+      // 默认关：保持「只有顶栏能拖窗口」的现状，避免误触。
+      miniWindowDragAnywhere: (j['miniWindowDragAnywhere'] as bool?) ?? false,
       tmdbApiKey: (j['tmdbApiKey'] ?? '').toString().trim(),
       tmdbReadToken: (j['tmdbReadToken'] ?? '').toString().trim(),
       bossKey: normalizeBossKey((j['bossKey'] ?? '').toString()),
+      // 旧配置没有这一项：保持关闭，由用户在功能页显式开启。
+      driveGuestLinks: (j['driveGuestLinks'] as bool?) ?? false,
     );
   }
 }

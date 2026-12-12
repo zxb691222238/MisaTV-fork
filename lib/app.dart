@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
+import 'core/app_variant.dart';
 import 'core/platform/window_service.dart';
 import 'core/theme/app_theme.dart';
 import 'state/app_state.dart';
@@ -143,7 +144,9 @@ class KniephosApp extends StatelessWidget {
                     ValueListenableBuilder<bool>(
                       valueListenable: appTitleBarVisible,
                       builder: (context, visible, _) =>
-                          visible && !state.playerSettings.immersiveMode
+                          visible &&
+                              !state.playerSettings.immersiveMode &&
+                              !kMisaTv
                           ? const AppTitleBar()
                           : const SizedBox.shrink(),
                     ),
@@ -151,8 +154,9 @@ class KniephosApp extends StatelessWidget {
                   ],
                 ),
               );
-              if (state.playerSettings.immersiveMode) {
+              if (state.playerSettings.immersiveMode || kMisaTv) {
                 // 大屏模式：Esc / 遥控器返回先 pop 二级页面，根页面交给外壳回首页。
+                // TV 版整包只有沉浸界面，必须同样拿到全局返回键。
                 frame = CallbackShortcuts(
                   bindings: <ShortcutActivator, VoidCallback>{
                     const SingleActivator(LogicalKeyboardKey.escape):

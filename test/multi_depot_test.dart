@@ -272,6 +272,23 @@ void main() {
     expect(app.activeProfileId, isNull);
   });
 
+  test('改过名的子仓在仓库刷新后保留名字', () async {
+    final http = _FakeHttp(_responses());
+    final app = await _newApp(http);
+    await app.importFromUrl(_depotUrl);
+    await _waitForFirstChild(app);
+
+    final b = app.profiles.firstWhere((p) => p.url == _bUrl);
+    expect(b.isLazy, isTrue);
+    await app.renameProfile(b.id, '我的 B');
+
+    await app.refreshDepot(app.depotGroups.single.id);
+
+    final after = app.profiles.firstWhere((p) => p.url == _bUrl);
+    expect(after.name, '我的 B');
+    expect(after.nameUpdatedAt, isNotNull);
+  });
+
   testWidgets('TV 仓库面板使用大屏卡片且当前子仓自动聚焦', (tester) async {
     await tester.binding.setSurfaceSize(const Size(1280, 720));
     addTearDown(() => tester.binding.setSurfaceSize(null));

@@ -154,4 +154,40 @@ void main() {
       ),
     );
   });
+
+  test('猫源端口按 id 派生且落在专用段位', () {
+    const id = 'ad081caa15424a66364d6ab714a446fa';
+    final port = catVodStablePort(id);
+    expect(port, catVodStablePort(id));
+    expect(port, inInclusiveRange(19870, 19929));
+    // 与取流 JVM（19970–19999）和本机中继（9978）不重叠。
+    expect(port, lessThan(19970));
+  });
+
+  test('自指绝对地址改写成稳定的中继路由', () {
+    const body =
+        '{"vod_pic":"http://127.0.0.1:19935/imageProxy?url=a",'
+        '"other":"http://localhost:19935/proxy?do=x",'
+        '"keep":"http://127.0.0.1:9978/play","remote":"https://a.test/x"}';
+    final out = rewriteCatVodLoopbackUrls(
+      body,
+      relayBase: 'http://127.0.0.1:9978',
+      id: 'abc',
+      port: 19935,
+    );
+    expect(out, contains('http://127.0.0.1:9978/nodecat/abc/imageProxy?url=a'));
+    expect(out, contains('http://127.0.0.1:9978/nodecat/abc/proxy?do=x'));
+    // 其它端口与远端地址不动。
+    expect(out, contains('http://127.0.0.1:9978/play'));
+    expect(out, contains('https://a.test/x'));
+    expect(out, isNot(contains('19935')));
+  });
+
+  test('没有中继基地址时原样返回', () {
+    const body = '{"vod_pic":"http://127.0.0.1:19935/imageProxy"}';
+    expect(
+      rewriteCatVodLoopbackUrls(body, relayBase: '  ', id: 'abc', port: 19935),
+      body,
+    );
+  });
 }

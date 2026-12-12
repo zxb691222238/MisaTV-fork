@@ -10,8 +10,30 @@ part of '../player_page.dart';
 /// 到本地收到已经过去了一段时间），位置已经由服务层外推到「当下」，
 /// 所以这里的容差可以比旧的 4 秒小得多。
 extension _PlayerPartyExt on _PlayerPageState {
-  /// 播放器里的一起看入口：房间成员、聊天和房主管理。
-  Future<void> _showPartyPanel() => showWatchPartySheet(context, _app);
+  /// 控制栏「同步进度」：把**我的当前进度**强制广播给全房间对齐。
+  ///
+  /// 房间内任何人都能点（不区分房主 / 观众），用于网速差异导致进度漂移时手动拉齐。
+  /// 10 秒内全房间只允许一次；点完给 2 秒加载时间让其他人跟上。
+  Future<void> _requestPartySync() async {
+    final party = _app.watchParty;
+    if (!party.active || _live) return;
+    if (!party.canSync) {
+      _toast('刚同步过，${party.syncCooldownLeft} 秒后可再次同步');
+      return;
+    }
+    final controller = _controller;
+    final position = controller?.value.position ?? _position;
+    final ok = await party.requestSync(position.inMilliseconds / 1000.0);
+    if (!mounted) return;
+    if (!ok) {
+      _toast('刚同步过，${party.syncCooldownLeft} 秒后可再次同步');
+      return;
+    }
+    // 发起方自己也对齐到广播出去的进度，并给 2 秒加载时间。
+    _partySyncAppliedSeq = party.syncSeq;
+    _partySeekHoldUntil = DateTime.now().millisecondsSinceEpoch + 2500;
+    _toast('已发起同步，房间成员正在对齐…');
+  }
 
   /// 播放房主分发过来的地址。
   ///
@@ -58,6 +80,22 @@ extension _PlayerPartyExt on _PlayerPageState {
       _partyMismatchNotified = false;
       return;
     }
+    // 手动同步进度：房间内任何人点了「同步进度」，全房间强制对齐到发起人的进度。
+    // 房主与观众都要应用（放在角色分支之前）。
+    if (party.syncSeq != _partySyncAppliedSeq) {
+      _partySyncAppliedSeq = party.syncSeq;
+      final controller = _controller;
+      if (controller != null) {
+        final target = Duration(
+          milliseconds: (party.syncPosition * 1000).round(),
+        );
+        unawaited(controller.seekTo(target));
+        // 刚强制对齐过：短时间内忽略对方的普通状态，避免被旧位置广播拽回。
+        _partySeekHoldUntil = DateTime.now().millisecondsSinceEpoch + 2500;
+        _toast('已同步到房间进度');
+      }
+      return;
+    }
     // 房主只接受观众的显式动作（暂停 / 拖动），它们带 doSeek 标记；
     // 观众心跳、开始播放、退出播放都不带，房主一律忽略 ——
     // 否则观众一按播放 / 一关播放器，房主就跟着动。
@@ -74,9 +112,11 @@ extension _PlayerPartyExt on _PlayerPageState {
       if ((controller.value.position - target).inMilliseconds.abs() > 400) {
         unawaited(controller.seekTo(target));
       }
-      // 观众暂停 → 房主暂停。继续播放不放行：何时恢复由房主决定。
+      // 暂停 / 继续播放双向同步：观众的显式操作房主都跟随。
       if (action.paused && controller.value.isPlaying) {
         unawaited(controller.pause());
+      } else if (!action.paused && !controller.value.isPlaying) {
+        unawaited(controller.play());
       }
       return;
     }
@@ -105,6 +145,15 @@ extension _PlayerPartyExt on _PlayerPageState {
     _partyMismatchNotified = false;
     final controller = _controller;
     if (controller == null) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (remote.doSeek) {
+      // 对方显式拖动：立刻对齐，并在短时间内忽略普通状态里的旧位置。
+      _partySeekHoldUntil = now + 2500;
+    } else if (now < _partySeekHoldUntil) {
+      // 刚做过显式对齐（自己拖动 / 跟随对方拖动）：等对方跟上，
+      // 否则会被还没更新的旧位置广播拽回原处，表现为「拖了没反应」。
+      return;
+    }
     final target = remote.positionDuration;
     final drift = (controller.value.position - target).inMilliseconds.abs();
     // 显式操作（拖动 / 播放 / 暂停）直接对齐；日常漂移只在超过 1.5 秒时修，
@@ -125,7 +174,13 @@ extension _PlayerPartyExt on _PlayerPageState {
   /// 同时把**本集可播地址**分发出去：房间只同步进度时，没有订阅的观众
   /// 根本没法和房主看同一部，功能就废了。地址取原始直链（不 forceRelay），
   /// 因为 127.0.0.1 的中继地址在别人机器上没有意义。
-  Future<void> _publishPartyState({bool force = false}) async {
+  ///
+  /// [positionSeconds] 用于显式拖动：刚 `seekTo` 完控制器位置还没刷新，
+  /// 直接读控制器会把**旧位置**报上去。
+  Future<void> _publishPartyState({
+    bool force = false,
+    double? positionSeconds,
+  }) async {
     final party = _app.watchParty;
     if (!party.active) return;
     if (!party.hosting) {
@@ -134,7 +189,9 @@ extension _PlayerPartyExt on _PlayerPageState {
       return;
     }
     final controller = _controller;
-    final position = controller?.value.position ?? _position;
+    final position = positionSeconds != null
+        ? Duration(milliseconds: (positionSeconds * 1000).round())
+        : (controller?.value.position ?? _position);
     await party.publish(
       title: _detail.name,
       episodeName: _episodeName,
@@ -142,6 +199,27 @@ extension _PlayerPartyExt on _PlayerPageState {
       paused: !(controller?.value.isPlaying ?? _playing),
       force: force,
       media: _buildPartyMedia(),
+    );
+  }
+
+  /// 一起看：用户显式拖动进度。房主与观众都要带 `doSeek` 上报。
+  ///
+  /// 以前房主只发普通状态（不带 doSeek），观众则可能因为「同一集」判断被
+  /// 挡掉；任一侧没带上 doSeek，对方就只能等 1.5 秒心跳被动对齐，
+  /// 还会被随后到达的旧位置广播拽回去 —— 表现就是「拖了没反应」。
+  Future<void> _publishPartySeek(Duration target) async {
+    final party = _app.watchParty;
+    if (!party.active || _live) return;
+    // 刚做过显式对齐：短时间 ignore 对方的普通状态，避免被旧位置拉回。
+    _partySeekHoldUntil = DateTime.now().millisecondsSinceEpoch + 2500;
+    final seconds = target.inMilliseconds / 1000.0;
+    if (party.hosting) {
+      await _publishPartyState(force: true, positionSeconds: seconds);
+      return;
+    }
+    await _publishPartyAction(
+      positionSeconds: seconds,
+      paused: !(_playing || (_controller?.value.isPlaying ?? false)),
     );
   }
 
@@ -156,7 +234,13 @@ extension _PlayerPartyExt on _PlayerPageState {
     final party = _app.watchParty;
     if (!party.active || party.hosting || _live) return;
     final file = party.currentFileName;
-    if (file.isNotEmpty && !_partyFileMatches(file)) return;
+    if (file.isNotEmpty && !_partyFileMatches(file)) {
+      AppLog.w(
+        'party',
+        '观众操作未上报：房间片名「$file」与本地「$_detail.name · $_episodeName」不是同一集',
+      );
+      return;
+    }
     await party.publishActive(positionSeconds: positionSeconds, paused: paused);
   }
 
@@ -210,7 +294,15 @@ extension _PlayerPartyExt on _PlayerPageState {
     final me = _episodeName.isEmpty
         ? _detail.name
         : '$_detail.name · $_episodeName';
-    return _samePartyShow(file, me);
+    if (_samePartyShow(file, me)) return true;
+    // 正在播房主分享的这一集：房间片名与本地合成会话的命名可能有出入
+    //（例如空集名被补成「共享播放」），再按分享载荷比一次。
+    final media = _app.watchParty.sharedMedia;
+    if (media == null) return false;
+    final shared = media.episodeName.isEmpty
+        ? media.title
+        : '${media.title} · ${media.episodeName}';
+    return _samePartyShow(shared, me) || _samePartyShow(file, shared);
   }
 
   /// 房间文件名去掉剧名前缀，用于提示文案。

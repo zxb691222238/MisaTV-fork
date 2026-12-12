@@ -18,6 +18,7 @@ class LocalRelay {
     String Function()? cacheDir,
     bool Function()? cacheEnabled,
     int Function()? cacheLimitMb,
+    bool Function()? guestDriveEnabled,
   }) async {}
 
   Future<void> stop() async {}
@@ -36,5 +37,6 @@ class LocalRelay {
     String url, {
     Map<String, String> headers = const {},
     String provider = '',
+    bool guest = false,
   }) => url;
 }

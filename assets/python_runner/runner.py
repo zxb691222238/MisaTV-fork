@@ -202,6 +202,13 @@ def _call_method(sp, method, rest):
         return _invoke(sp, 'playerContent', flag, pid, vip_obj)
     if method == 'liveContent':
         return _invoke(sp, 'liveContent', rest[0] if len(rest) > 0 else '')
+    if method == 'action':
+        # TVBox 配置中心 / 扫码登录入口：蜘蛛没实现 action 时按「没有结果」返回空串，
+        # 宿主侧据此回落到自建面板，不该当硬错误。
+        fn = getattr(sp, 'action', None)
+        if fn is None:
+            return ''
+        return fn(rest[0] if len(rest) > 0 else '')
     if method == 'proxy':
         params = json.loads(rest[0]) if rest else {}
         fn = 'proxy' if 'proxy' in type(sp).__dict__ else 'localProxy'

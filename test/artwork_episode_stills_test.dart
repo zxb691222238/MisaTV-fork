@@ -460,7 +460,7 @@ void main() {
       expect(url, contains('s.jpg'));
     });
 
-    test('豆瓣预告封面优先于剧照', () async {
+    test('豆瓣剧照优先于 720p 预告封面', () async {
       final client = MockClient((request) async {
         final path = request.url.path;
         if (path.contains('subject_suggest')) {
@@ -520,9 +520,74 @@ void main() {
         () => const PlayerSettings(),
       );
       final url = await service.backdrop('漫长的季节', year: '2023');
-      // 预告片封面是「封面」，1280 剧照只是兜底；有封面时不能先取剧照。
+      // 剧照 ≥1200 宽且接近 16:9，铺满 Hero 清楚得多；预告封面只有 720×405，
+      // 放大到整屏一眼就发虚，只能兜底。
+      expect(url, contains('p1.jpg'));
+      expect(url, isNot(contains('cover.jpg')));
+    });
+
+    test('豆瓣剧照不合格时回落到预告封面', () async {
+      final client = MockClient((request) async {
+        final path = request.url.path;
+        if (path.contains('subject_suggest')) {
+          return http.Response(
+            jsonEncode([
+              {
+                'id': '35588177',
+                'title': '漫长的季节',
+                'type': 'movie',
+                'episode': '12',
+                'year': '2023',
+                'img': '',
+              },
+            ]),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        if (path.contains('/trailers')) {
+          return http.Response(
+            jsonEncode({
+              'trailers': [
+                {
+                  'title': '正式预告',
+                  'cover_url':
+                      'https://img3.doubanio.com/view/photo/l/public/cover.jpg',
+                },
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        if (path.contains('/photos')) {
+          // 竖版海报 / 低清剧照：都要被过滤掉，交给预告封面兜底。
+          return http.Response(
+            jsonEncode({
+              'photos': [
+                {
+                  'image': {
+                    'large': {
+                      'url': 'https://img3.doubanio.com/view/photo/l/public/p2.jpg',
+                      'width': 900,
+                      'height': 1200,
+                    },
+                  },
+                },
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        return http.Response('{}', 404);
+      });
+      final service = ArtworkService(
+        AppHttp(client: client),
+        () => const PlayerSettings(),
+      );
+      final url = await service.backdrop('漫长的季节', year: '2023');
       expect(url, contains('cover.jpg'));
-      expect(url, isNot(contains('p1.jpg')));
     });
   });
 

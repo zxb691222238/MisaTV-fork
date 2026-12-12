@@ -4,6 +4,7 @@ import 'package:kniephos/models/sync_settings.dart';
 import 'package:kniephos/models/user_data.dart';
 import 'package:kniephos/services/player/skip_segments.dart';
 import 'package:kniephos/services/sync/history_sync.dart';
+import 'package:kniephos/services/sync/profile_name_sync.dart';
 import 'package:kniephos/services/sync/sync_bundle.dart';
 
 HistoryItem _history({
@@ -58,6 +59,78 @@ void main() {
       final bundle = SyncBundle.fromJson(const {});
       expect(bundle.isEmpty, isTrue);
       expect(bundle.history.items, isEmpty);
+      expect(bundle.profileNames, isEmpty);
+    });
+
+    test('订阅名称映射往返保持，schemaVersion 升到 2', () {
+      final bundle = SyncBundle(
+        profileNames: {
+          'https://a.example/x.json': const ProfileNameRecord(
+            url: 'https://a.example/x.json',
+            name: '我的订阅',
+            updatedAt: 1700000000000,
+          ),
+        },
+      );
+      final json = bundle.toJson();
+      expect(json['schemaVersion'], 2);
+      final restored = SyncBundle.fromJson(json);
+      expect(restored.profileNames.length, 1);
+      final record = restored.profileNames['https://a.example/x.json']!;
+      expect(record.name, '我的订阅');
+      expect(record.updatedAt, 1700000000000);
+      expect(restored.isEmpty, isFalse);
+    });
+
+    test('订阅名称映射的坏数据被丢弃且不抛异常', () {
+      final bundle = SyncBundle.fromJson({
+        'profileNames': {
+          'https://a.example/x.json': {'url': '', 'name': 'x', 'updatedAt': 1},
+          'https://b.example/x.json': {
+            'url': 'https://b.example/x.json',
+            'name': '',
+            'updatedAt': 1,
+          },
+          'https://c.example/x.json': {
+            'url': 'https://c.example/x.json',
+            'name': '缺时间',
+          },
+          'https://d.example/x.json': {
+            'url': 'https://d.example/x.json',
+            'name': '字符串时间',
+            'updatedAt': '1700000000000',
+          },
+          'https://e.example/x.json': 'not-a-map',
+        },
+      });
+      expect(bundle.profileNames.keys, ['https://d.example/x.json']);
+      expect(bundle.profileNames.values.single.updatedAt, 1700000000000);
+    });
+
+    test('key 写成原始地址时按归一化地址重建', () {
+      final bundle = SyncBundle.fromJson({
+        'profileNames': {
+          'HTTPS://A.Example.COM/x.json': {
+            'url': 'HTTPS://A.Example.COM/x.json',
+            'name': '我的订阅',
+            'updatedAt': 10,
+          },
+        },
+      });
+      expect(bundle.profileNames.keys, ['https://a.example.com/x.json']);
+    });
+  });
+
+  group('合并结果摘要', () {
+    test('订阅名称计数进入摘要，copyWith 保留该字段', () {
+      const report = SyncMergeReport(profileNamesChanged: 2);
+      expect(report.hasChanges, isTrue);
+      expect(report.summary, contains('订阅名称 2 条'));
+      expect(report.copyWith(pushed: true).profileNamesChanged, 2);
+    });
+
+    test('没有变化时摘要保持原样', () {
+      expect(const SyncMergeReport().summary, '本机数据已是最新，无需合并');
     });
   });
 

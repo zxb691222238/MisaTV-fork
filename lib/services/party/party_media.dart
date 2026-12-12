@@ -47,6 +47,10 @@ class PartyMedia {
 
   /// Set.file.name 能塞的实用上限。协议没有明确规定，服务端可能拒绝过长的
   /// 字段，留足余量；超了就回落手动粘贴而不是赌。
+  ///
+  /// **实测官方服务器会把文件名截断到 250 个字符**（`MAX_FILENAME_LENGTH`），
+  /// 所以这条通道只适合短地址；现在的分发走聊天分片（见
+  /// [buildPartyMediaCommands]），这里保留只为兼容旧版本房主。
   static const int maxEncodedLength = 900;
 
   Map<String, dynamic> toJson() => {
@@ -75,22 +79,18 @@ class PartyMedia {
     );
   }
 
-  /// 编码为可以放进 Set.file.name 的字符串；超长返回 null。
-  String? encode() {
+  /// 不带前缀的 base64url 载荷（走聊天分片通道时用）。
+  String? encodePayload() {
     if (url.trim().isEmpty) return null;
     // base64url 去掉填充，省 2 个字符且仍可安全传输。
-    final payload = base64Url
+    return base64Url
         .encode(utf8.encode(jsonEncode(toJson())))
         .replaceAll('=', '');
-    final encoded = '$prefix$payload';
-    if (encoded.length > maxEncodedLength) return null;
-    return encoded;
   }
 
-  /// 从 Set.file.name 里解出来；不是我们的载荷或解析失败返回 null。
-  static PartyMedia? decode(String name) {
-    if (!name.startsWith(prefix)) return null;
-    final payload = name.substring(prefix.length);
+  /// 解出 [encodePayload] 的载荷；不是合法载荷返回 null。
+  static PartyMedia? decodePayload(String payload) {
+    if (payload.isEmpty) return null;
     try {
       // 还原 base64 填充：长度对 4 取模补 '='。
       final padded = payload.padRight((payload.length + 3) ~/ 4 * 4, '=');
@@ -101,6 +101,21 @@ class PartyMedia {
     } catch (_) {
       return null;
     }
+  }
+
+  /// 编码为可以放进 Set.file.name 的字符串；超长返回 null。
+  String? encode() {
+    final payload = encodePayload();
+    if (payload == null) return null;
+    final encoded = '$prefix$payload';
+    if (encoded.length > maxEncodedLength) return null;
+    return encoded;
+  }
+
+  /// 从 Set.file.name 里解出来；不是我们的载荷或解析失败返回 null。
+  static PartyMedia? decode(String name) {
+    if (!name.startsWith(prefix)) return null;
+    return decodePayload(name.substring(prefix.length));
   }
 
   /// 去掉 Cookie 一类不该外发的头。
@@ -118,5 +133,128 @@ class PartyMedia {
       for (final entry in raw.entries)
         if (!blocked.contains(entry.key.toLowerCase())) entry.key: entry.value,
     };
+  }
+}
+
+/// 单条聊天消息的长度上限。
+///
+/// **实测官方服务器会把聊天消息截断到 150 个字符**（`MAX_CHAT_MESSAGE_LENGTH`），
+/// 所以地址必须切片发送，每条都不得超过这个长度。
+const int kPartyChatMessageLimit = 150;
+
+/// 分片控制消息在聊天里的前缀（完整消息形如 `@misa:m:1/4:<分片>`）。
+const String kPartyMediaChunkCommand = 'm:';
+
+/// 载荷总长度上限：超过就不再自动分发（避免刷屏，也让 UI 提示手动发送）。
+const int kPartyMediaPayloadLimit = 8000;
+
+/// 一片地址分片。
+class PartyMediaChunk {
+  const PartyMediaChunk(this.index, this.total, this.data);
+
+  /// 从 1 开始的序号。
+  final int index;
+
+  /// 总片数。
+  final int total;
+
+  final String data;
+}
+
+/// 把播放地址切成控制消息（不含 `@misa:` 前缀，由服务层补上）。
+///
+/// 为什么不走 `Set.file.name`：官方服务器会把文件名截断到 250 个字符，
+/// 稍长的直链就被截成半截，观众端解不出来 —— 表现就是「房主播放后观众
+/// 一直进不了播放状态」。聊天通道单条上限 150，但可以分片，没有这个问题。
+List<String> buildPartyMediaCommands(
+  PartyMedia media, {
+  int maxMessageLength = kPartyChatMessageLimit,
+}) {
+  final payload = media.encodePayload();
+  if (payload == null || payload.length > kPartyMediaPayloadLimit) {
+    return const [];
+  }
+  // 完整消息 = '@misa:' + 'm:' + 序号 + '/' + 总数 + ':' + 分片。
+  const chatPrefix = '@misa:';
+  const commandPrefix = kPartyMediaChunkCommand;
+  var digits = 1;
+  var chunkSize = 0;
+  var total = 0;
+  for (var round = 0; round < 4; round++) {
+    chunkSize =
+        maxMessageLength -
+        chatPrefix.length -
+        commandPrefix.length -
+        digits * 2 -
+        2; // '/' 与 ':'
+    if (chunkSize <= 0) return const [];
+    total = (payload.length + chunkSize - 1) ~/ chunkSize;
+    final nextDigits = '$total'.length;
+    if (nextDigits == digits) break;
+    digits = nextDigits;
+  }
+  return [
+    for (var i = 0; i < total; i++)
+      () {
+        final start = i * chunkSize;
+        final end = start + chunkSize > payload.length
+            ? payload.length
+            : start + chunkSize;
+        return '$commandPrefix${i + 1}/$total:${payload.substring(start, end)}';
+      }(),
+  ];
+}
+
+/// 解析一条控制消息；不是地址分片时返回 null。
+PartyMediaChunk? parsePartyMediaCommand(String command) {
+  if (!command.startsWith(kPartyMediaChunkCommand)) return null;
+  final rest = command.substring(kPartyMediaChunkCommand.length);
+  final sep = rest.indexOf(':');
+  if (sep <= 0) return null;
+  final head = rest.substring(0, sep);
+  final slash = head.indexOf('/');
+  if (slash <= 0) return null;
+  final index = int.tryParse(head.substring(0, slash));
+  final total = int.tryParse(head.substring(slash + 1));
+  if (index == null || total == null) return null;
+  if (index < 1 || total < 1 || index > total) return null;
+  final data = rest.substring(sep + 1);
+  if (data.isEmpty) return null;
+  return PartyMediaChunk(index, total, data);
+}
+
+/// 分片重组：收齐后解出 [PartyMedia]。
+class PartyMediaAssembler {
+  int _total = 0;
+  final Map<int, String> _chunks = <int, String>{};
+
+  /// 收下一片；收齐时返回 true。
+  bool add(PartyMediaChunk chunk) {
+    if (chunk.total < 1 || chunk.index < 1 || chunk.index > chunk.total) {
+      return false;
+    }
+    // 新一轮广播（总数变了，或从第 1 片重新开始）：丢掉上一轮残留。
+    if (chunk.total != _total || (chunk.index == 1 && _chunks.isNotEmpty)) {
+      _total = chunk.total;
+      _chunks.clear();
+    }
+    _chunks[chunk.index] = chunk.data;
+    return _chunks.length == _total;
+  }
+
+  /// 取出重组结果并清空；没收齐或解不出来返回 null。
+  PartyMedia? take() {
+    if (_total == 0 || _chunks.length != _total) return null;
+    final buffer = StringBuffer();
+    for (var i = 1; i <= _total; i++) {
+      buffer.write(_chunks[i] ?? '');
+    }
+    reset();
+    return PartyMedia.decodePayload(buffer.toString());
+  }
+
+  void reset() {
+    _total = 0;
+    _chunks.clear();
   }
 }

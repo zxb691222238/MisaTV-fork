@@ -482,15 +482,19 @@ class ArtworkService {
       if (subject == null) continue;
       // 同一个条目换个候选片名还会再命中，别重复拉照片。
       if (!seen.add('${subject.mediaType}|${subject.id}')) continue;
-      // 先取预告片封面（官方 16:9 物料），没有再退回剧照横图；
-      // 不用竖版海报裁切铺底（低分辨率竖图放大后非常模糊）。
-      final trailer = await _doubanTrailerCover(
-        subject.mediaType,
-        subject.id,
-      ).timeout(const Duration(seconds: 2), onTimeout: () => null);
-      if (trailer != null && trailer.url.trim().isNotEmpty) return trailer;
-      final photo = await _widestDoubanPhoto(subject.mediaType, subject.id);
+      // 剧照横图与预告片封面并发取：剧照 ≥1200 宽、接近 16:9，铺满 Hero 清楚得多；
+      // 预告片封面只有 720×405，放大到整屏一眼就发虚，只在剧照不合格时兜底。
+      final results = await Future.wait<_Artwork?>([
+        _widestDoubanPhoto(subject.mediaType, subject.id),
+        _doubanTrailerCover(
+          subject.mediaType,
+          subject.id,
+        ).timeout(const Duration(seconds: 2), onTimeout: () => null),
+      ]);
+      final photo = results[0];
+      final trailer = results[1];
       if (photo != null && photo.url.trim().isNotEmpty) return photo;
+      if (trailer != null && trailer.url.trim().isNotEmpty) return trailer;
     }
     return null;
   }
@@ -522,7 +526,17 @@ class ArtworkService {
       }
       if (subjects.length >= 2) break;
     }
-    // 预告片封面优先；没有封面再退回剧照横图。
+    // 剧照横图优先（≥1200 宽、接近 16:9），720×405 的预告片封面只在剧照
+    // 不合格时兜底：后者放大到整屏 Hero 一眼就发虚。
+    for (final subject in subjects) {
+      final photos = await _doubanPhotoPage(subject.$1, subject.$2, 0);
+      if (photos.isEmpty) continue;
+      final artwork = _pickDoubanPhotos([photos]);
+      if (artwork != null) {
+        AppLog.i('artwork', '$name 豆瓣补搜命中 ${subject.$1}/${subject.$2}');
+        return artwork;
+      }
+    }
     for (final subject in subjects) {
       final trailer = await _doubanTrailerCover(
         subject.$1,
@@ -531,15 +545,6 @@ class ArtworkService {
       if (trailer != null) {
         AppLog.i('artwork', '$name 豆瓣补搜命中 ${subject.$1}/${subject.$2}');
         return trailer;
-      }
-    }
-    for (final subject in subjects) {
-      final photos = await _doubanPhotoPage(subject.$1, subject.$2, 0);
-      if (photos.isEmpty) continue;
-      final artwork = _pickDoubanPhotos([photos]);
-      if (artwork != null) {
-        AppLog.i('artwork', '$name 豆瓣补搜命中 ${subject.$1}/${subject.$2}');
-        return artwork;
       }
     }
     return null;

@@ -106,4 +106,51 @@ void main() {
     expect(hideCount, 1, reason: '未变化时不应延长显示时间');
     chrome.dispose();
   });
+
+  test('焦点在控制栏里时不收起，离开后才收起', () async {
+    final chrome = build();
+    chrome.schedule();
+    chrome.setFocusHolding(true);
+    expect(chrome.isPending, isFalse, reason: '焦点进入即取消倒计时');
+
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    expect(hideCount, 0, reason: '遥控器正在按钮间移动，栏不能消失');
+
+    chrome.setFocusHolding(false);
+    expect(chrome.isPending, isTrue, reason: '焦点离开后重新计时');
+    await Future<void>.delayed(const Duration(milliseconds: 90));
+    expect(hideCount, 1);
+    chrome.dispose();
+  });
+
+  test('焦点保持期间 schedule 不启动倒计时', () async {
+    final chrome = build();
+    chrome.setFocusHolding(true);
+    chrome.schedule();
+    expect(chrome.isPending, isFalse);
+    await Future<void>.delayed(const Duration(milliseconds: 90));
+    expect(hideCount, 0);
+    chrome.dispose();
+  });
+
+  test('倒计时到点时焦点仍在栏里则不收起', () async {
+    final chrome = build(delay: const Duration(milliseconds: 40));
+    chrome.schedule();
+    // 计时器触发前一刻焦点进入：回调里必须重新检查。
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    chrome.focusHolding = true;
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(hideCount, 0);
+    chrome.dispose();
+  });
+
+  test('setFocusHolding 幂等：重复同一值不重置计时', () async {
+    final chrome = build(delay: const Duration(milliseconds: 60));
+    chrome.schedule();
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    chrome.setFocusHolding(false); // 本来就 false，不该重置
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+    expect(hideCount, 1);
+    chrome.dispose();
+  });
 }

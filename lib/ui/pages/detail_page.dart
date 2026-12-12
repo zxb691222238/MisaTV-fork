@@ -2541,7 +2541,14 @@ class _DetailHeader extends StatelessWidget {
               highlight: true,
             ),
           if (detail.remarks.isNotEmpty)
-            _MetaPill(text: detail.remarks, highlight: true),
+            _MetaPill(
+              // 备注是「角标」定位：部分源（玩偶等）把网盘线路探测的诊断信息塞进
+              // remarks，原样渲染会撑满整行、盖住真正的元数据。过长时截成角标长度。
+              text: detail.remarks.trim().length > 16
+                  ? '${detail.remarks.trim().substring(0, 16)}…'
+                  : detail.remarks.trim(),
+              highlight: true,
+            ),
         ],
       ),
       if (detail.director.isNotEmpty ||

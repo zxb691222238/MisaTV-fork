@@ -13,11 +13,11 @@ class FlowClient {
   /// 把 [payload] 推给 [device]。
   ///
   /// 返回 null 表示成功；否则返回失败原因（可直接展示给用户）。
-  /// 超时给 15 秒：对端可能要弹确认框，用户点一下需要时间。
+  /// 超时给 30 秒：对端正在播放时会先弹确认框，用户点一下需要时间。
   static Future<String?> push({
     required LanDevice device,
     required FlowPayload payload,
-    Duration timeout = const Duration(seconds: 15),
+    Duration timeout = const Duration(seconds: 30),
   }) async {
     final url = '${device.baseUrl}/flow';
     AppLog.i(
@@ -48,6 +48,32 @@ class FlowClient {
     } catch (e) {
       AppLog.w('lan', '推送到 ${device.name} 失败', e);
       return '推送失败：$e';
+    }
+  }
+
+  /// 把接收方退出播放时的进度回传给推送方。
+  ///
+  /// [host] 用 `/flow` 请求的来源地址（一定可达），[port] 是载荷里的
+  /// `replyPort`。返回 null 表示成功。
+  static Future<String?> pushProgress({
+    required String host,
+    required int port,
+    required FlowProgress progress,
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    final address = host.trim();
+    if (address.isEmpty || port <= 0) return '缺少推送方地址';
+    final url = 'http://$address:$port/flow-progress';
+    try {
+      await LanClient.postJson(url, progress.toJson(), timeout: timeout);
+      AppLog.i(
+        'lan',
+        '流转进度已回传 $url：《${progress.vodName}》${progress.positionMs}ms',
+      );
+      return null;
+    } catch (e) {
+      AppLog.w('lan', '流转进度回传失败：$e');
+      return '$e';
     }
   }
 }

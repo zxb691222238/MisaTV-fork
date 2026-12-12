@@ -65,6 +65,7 @@ Future<void> openVodPlayer(
           startPositionMs: session.startPositionMs,
           ephemeral: session.ephemeral,
           loadFullDetail: session.loadFullDetail != null,
+          historyEpisodeIndex: session.historyEpisodeIndex,
         ),
       ),
     );

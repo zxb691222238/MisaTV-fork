@@ -19,6 +19,7 @@ void main() {
       sourceKey: 'cat_x',
       vodId: '12345',
       sentAtMs: 1700000000000,
+      replyPort: 9979,
     );
 
     test('JSON 往返保留全部字段', () {
@@ -36,6 +37,21 @@ void main() {
       expect(back.sourceKey, a.sourceKey);
       expect(back.vodId, a.vodId);
       expect(back.sentAtMs, a.sentAtMs);
+      expect(back.replyPort, a.replyPort);
+    });
+
+    test('回传端口随载荷一起送到对端', () {
+      const payload = FlowPayload(
+        vodName: 'x',
+        episodeName: '',
+        episodeIndex: 0,
+        url: 'u',
+        fromDevice: 'd',
+        replyPort: 9979,
+      );
+      expect(FlowPayload.fromJson(payload.toJson()).replyPort, 9979);
+      // 旧版本不传这个字段：按 0 处理（接收方据此放弃回传）。
+      expect(FlowPayload.fromJson(const {}).replyPort, 0);
     });
 
     test('缺字段时回落默认值，不抛异常', () {
@@ -72,6 +88,37 @@ void main() {
         fromDevice: 'd',
       ).toPlayResult();
       expect(play.flag, '流转');
+    });
+  });
+
+  group('FlowProgress 进度回传', () {
+    test('JSON 往返保留进度与历史定位字段', () {
+      const progress = FlowProgress(
+        vodName: '龙狱天棺',
+        episodeName: '第1集',
+        episodeIndex: 0,
+        positionMs: 610000,
+        durationMs: 1200000,
+        sourceKey: 'cat_x',
+        vodId: '12345',
+        fromDevice: '客厅手机',
+      );
+      final back = FlowProgress.fromJson(progress.toJson());
+      expect(back.vodName, progress.vodName);
+      expect(back.episodeName, progress.episodeName);
+      expect(back.episodeIndex, 0);
+      expect(back.positionMs, 610000);
+      expect(back.durationMs, 1200000);
+      expect(back.sourceKey, 'cat_x');
+      expect(back.vodId, '12345');
+      expect(back.fromDevice, '客厅手机');
+    });
+
+    test('缺字段时回落默认值，不抛异常', () {
+      final back = FlowProgress.fromJson(const {});
+      expect(back.vodName, '');
+      expect(back.positionMs, 0);
+      expect(back.sourceKey, '');
     });
   });
 

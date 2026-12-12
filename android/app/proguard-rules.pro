@@ -30,6 +30,8 @@
 -keep class com.google.gson.** { *; }
 -keep class org.jsoup.** { *; }
 -keep class com.alibaba.fastjson.** { *; }
+# 嗷呜系壳的扫码登录用 ZXing 生成 / 解析二维码（只被外部 dex 链接，R8 看不到引用）。
+-keep class com.google.zxing.** { *; }
 -keep class com.kniephos.kniephos.MainActivity { *; }
 
 # Gson / fastjson / OkHttp 的反射需要泛型签名与注解信息；R8 默认可能丢掉 Signature，
@@ -46,6 +48,7 @@
 -dontwarn com.google.gson.**
 -dontwarn org.jsoup.**
 -dontwarn com.alibaba.fastjson.**
+-dontwarn com.google.zxing.**
 -dontwarn org.conscrypt.**
 -dontwarn javax.annotation.**
 -dontwarn org.codehaus.mojo.animal_sniffer.**

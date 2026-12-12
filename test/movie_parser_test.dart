@@ -123,5 +123,124 @@ void main() {
       expect(detail.flags, isEmpty);
       expect(detail.episodes, isEmpty);
     });
+
+    test('条目 action 透传到 VodItem（JSON）', () {
+      const json = '''
+      {
+        "list": [
+          {"vod_id": "config", "vod_name": "扫码配置", "action": "website"},
+          {"vod_id": "1", "vod_name": "片子"}
+        ]
+      }
+      ''';
+      final items = MovieParser.toItems(
+        MovieParser.parseJson(json).movie,
+        'src',
+      );
+      expect(items[0].action, 'website');
+      expect(items[0].isAction, isTrue);
+      expect(items[1].action, '');
+      expect(items[1].isAction, isFalse);
+    });
+  });
+
+  group('MovieParser XML action', () {
+    test('条目 action 透传到 VodItem（XML）', () {
+      const xml = r'''
+      <rss version="5.1">
+        <list page="1" pagecount="1" pagesize="20" recordcount="1">
+          <video>
+            <id>config</id>
+            <name>扫码配置</name>
+            <action>website</action>
+          </video>
+        </list>
+      </rss>
+      ''';
+      final items = MovieParser.toItems(MovieParser.parseXml(xml).movie, 'src');
+      expect(items.single.action, 'website');
+      expect(items.single.isAction, isTrue);
+    });
+  });
+
+  group('MovieParser.parseSpiderAction', () {
+    test('正常 web + msg', () {
+      const json = '''
+      {
+        "msg": "请在打开的页面里登录",
+        "web": {
+          "url": "http://127.0.0.1:9978/nodecat/abc/website",
+          "mode": "view",
+          "cookie": [
+            {"url": "https://pan.quark.cn", "keys": ["__puus", "__pus"]}
+          ]
+        }
+      }
+      ''';
+      final result = MovieParser.parseSpiderAction(json);
+      expect(result.msg, '请在打开的页面里登录');
+      expect(result.hasWeb, isTrue);
+      expect(result.web!.url, 'http://127.0.0.1:9978/nodecat/abc/website');
+      expect(result.web!.isView, isTrue);
+      expect(result.web!.cookies.single.url, 'https://pan.quark.cn');
+      expect(result.web!.cookies.single.keys, ['__puus', '__pus']);
+    });
+
+    test('url 不是 http(s) 时整块 web 作废', () {
+      const json = '{"msg":"提示","web":{"url":"tv-spider://close"}}';
+      final result = MovieParser.parseSpiderAction(json);
+      expect(result.web, isNull);
+      expect(result.hasWeb, isFalse);
+      expect(result.msg, '提示');
+    });
+
+    test('mode 非法回落 browser，cookie 组缺 url 用主地址', () {
+      const json = '''
+      {
+        "web": {
+          "url": "https://pan.quark.cn/login",
+          "mode": "weird",
+          "cookie": [{"keys": ["__puus"]}]
+        }
+      }
+      ''';
+      final web = MovieParser.parseSpiderAction(json).web!;
+      expect(web.isView, isFalse);
+      expect(web.mode, 'browser');
+      expect(web.cookies.single.url, 'https://pan.quark.cn/login');
+    });
+
+    test('keys 为空或非法的 cookie 组丢弃', () {
+      const json = '''
+      {
+        "web": {
+          "url": "https://pan.quark.cn/login",
+          "cookie": [
+            {"keys": []},
+            {"keys": ["  "]},
+            {"url": "ftp://x", "keys": ["a"]},
+            {"keys": ["__puus"]}
+          ]
+        }
+      }
+      ''';
+      final web = MovieParser.parseSpiderAction(json).web!;
+      expect(web.cookies.length, 1);
+      expect(web.cookies.single.keys, ['__puus']);
+    });
+
+    test('code 非 0 时不提示 msg', () {
+      const json = '{"code":1,"msg":"失败","web":{"url":"https://a.com"}}';
+      final result = MovieParser.parseSpiderAction(json);
+      expect(result.msg, '');
+      expect(result.hasWeb, isTrue);
+    });
+
+    test('空串 / 非 JSON / 数组都按空结果处理', () {
+      for (final text in ['', '   ', '<html>oops</html>', '[1,2]', '{"web":']) {
+        final result = MovieParser.parseSpiderAction(text);
+        expect(result.isEmpty, isTrue, reason: text);
+      }
+    });
   });
 }

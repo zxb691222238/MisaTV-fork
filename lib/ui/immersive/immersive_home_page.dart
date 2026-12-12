@@ -9,6 +9,7 @@ import '../../models/user_data.dart';
 import '../../models/vod.dart';
 import '../../services/artwork/artwork_service.dart';
 import '../../services/discover/discover_models.dart';
+import '../../services/home_cache.dart';
 import '../../services/jar_spider/spider_failure.dart';
 import '../../state/app_state.dart';
 import '../widgets/mouse_drag_scroll.dart';
@@ -17,6 +18,7 @@ import 'focus_memory.dart';
 import 'hero_title_style.dart';
 import 'immersive_category_page.dart';
 import 'immersive_metrics.dart';
+import 'immersive_picker.dart';
 import 'immersive_widgets.dart';
 
 /// 沉浸观影首页：大屏海报轮播 + 横图卡片横向货架。
@@ -114,7 +116,7 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
     _load();
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool force = false}) async {
     final app = AppScope.of(context);
     final site = app.activeSite;
     final key = app.activeSiteKey ?? '';
@@ -132,11 +134,61 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
       setState(() => _loading = false);
       return;
     }
+    // JAR 源冷启动要十几秒到几分钟：先把上次成功的首页内容顶上，后台照常请求。
+    // 手动点「刷新」时跳过读缓存，但仍会写盘。
+    final cacheKey = site.isJarSpider
+        ? homeCacheKey(profileId: app.activeProfileId ?? '', site: site)
+        : null;
+    if (cacheKey != null && !force) {
+      final text = await homeCacheRead(cacheKey);
+      if (!mounted || key != (app.activeSiteKey ?? '')) return;
+      final cached = text == null
+          ? null
+          : decodeHomeCache(
+              text,
+              nowMs: DateTime.now().millisecondsSinceEpoch,
+            )?.result;
+      if (cached != null && cached.items.isNotEmpty) {
+        final items = cached.items;
+        setState(() {
+          _loading = false;
+          _site = site;
+          _total = items.length;
+          _classes = [
+            for (final cls in cached.classes)
+              if (cls.id.trim().isNotEmpty && cls.name.trim().isNotEmpty) cls,
+          ];
+          _hero = [
+            for (final item in items.take(6)) _heroItemOf(item, site, app),
+          ];
+          _shelves = [
+            (
+              title: '当前源 · 热门',
+              items: [for (final item in items.take(24)) _entryOf(item, site)],
+            ),
+          ];
+        });
+        _syncFocusKeys();
+        _restoreFocusSoon();
+        unawaited(
+          _loadHeroInfo([
+            for (final item in items.take(6))
+              (title: item.name, year: item.year),
+          ]),
+        );
+        await _loadContinueWatching(app);
+      }
+    }
     try {
       final data = await app.sourceService.home(site);
       if (!mounted || key != (app.activeSiteKey ?? '')) return;
       final items = data.items;
       _total = items.length;
+      // 缓存渲染出来的「继续观看」货架要留着；分类货架是缓存里没有的，
+      // 由下面的 _loadCategoryShelves 重新拉。
+      final keepWatching = _shelves
+          .where((shelf) => shelf.title == '继续观看')
+          .toList();
       setState(() {
         _loading = false;
         _site = site;
@@ -148,6 +200,7 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
           for (final item in items.take(6)) _heroItemOf(item, site, app),
         ];
         _shelves = [
+          ...keepWatching,
           if (items.isNotEmpty)
             (
               title: '当前源 · 热门',
@@ -157,6 +210,17 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
       });
       _syncFocusKeys();
       if (items.isNotEmpty) _restoreFocusSoon();
+      if (cacheKey != null && items.isNotEmpty) {
+        unawaited(
+          homeCacheWrite(
+            cacheKey,
+            encodeHomeCache(
+              data,
+              savedAtMs: DateTime.now().millisecondsSinceEpoch,
+            ),
+          ),
+        );
+      }
       if (items.isEmpty) {
         await _loadDoubanFallback(app);
         await _loadContinueWatching(app);
@@ -209,7 +273,11 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
         ),
     ];
     setState(() {
-      _shelves = [(title: '继续观看', items: entries), ..._shelves];
+      _shelves = [
+        (title: '继续观看', items: entries),
+        // 缓存路径已经插过一次：先去掉旧的，避免刷新后出现两个「继续观看」。
+        ..._shelves.where((shelf) => shelf.title != '继续观看'),
+      ];
     });
     _syncFocusKeys();
   }
@@ -225,6 +293,8 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
         .take(2)
         .toList();
     for (final cls in picked) {
+      // 同一分类只挂一个货架：连点「刷新」时上一轮追加的货架可能还在。
+      if (_shelves.any((shelf) => shelf.title == cls.name)) continue;
       try {
         final result = await app.sourceService.category(
           site,
@@ -358,6 +428,17 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
           : splitMetaHints(item.area),
       actionLabel: canResume ? '继续播放' : '查看详情',
       onTap: () => openImmersiveItem(context, item, autoPlay: canResume),
+      // 次按钮：有历史时给「从头播放」，否则给「全源搜索」——
+      // 大屏上最常见的两个后续动作不必再进详情页找。
+      secondaryLabel: canResume ? '从头播放' : '全源搜索',
+      onSecondaryTap: canResume
+          ? () => openImmersiveItem(
+              context,
+              item,
+              autoPlay: true,
+              fromStart: true,
+            )
+          : () => app.requestSearch(item.name),
     );
   }
 
@@ -669,55 +750,42 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
                       ),
                     ),
                     const SizedBox(width: 6),
-                    PopupMenuButton<String>(
-                      tooltip: '切换源',
-                      initialValue: app.activeSiteKey,
-                      onSelected: (key) => app.setActiveSite(key),
-                      itemBuilder: (_) => [
-                        for (final site in app.usableSites)
-                          PopupMenuItem(
-                            value: site.key,
-                            child: Row(
-                              children: [
-                                Expanded(child: Text(site.displayName)),
-                                if (site.key == app.activeSiteKey)
-                                  Icon(
-                                    Icons.check_rounded,
-                                    size: 16,
-                                    color: theme.colorScheme.primary,
-                                  ),
-                              ],
-                            ),
-                          ),
-                      ],
-                      child: Padding(
+                    TextButton.icon(
+                      onPressed: () async {
+                        final key = await showImmersivePicker<String>(
+                          context,
+                          title: '切换源',
+                          options: [
+                            for (final site in app.usableSites)
+                              (label: site.displayName, value: site.key),
+                          ],
+                          selected: app.activeSiteKey,
+                        );
+                        if (key != null) app.setActiveSite(key);
+                      },
+                      style: TextButton.styleFrom(
+                        foregroundColor: Colors.white,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 10,
                           vertical: 6,
                         ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            ConstrainedBox(
-                              constraints: BoxConstraints(
-                                maxWidth: m.compact ? 140 : 320,
-                              ),
-                              child: Text(
-                                app.activeSite?.displayName ?? '选择源',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.titleSmall?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            Icon(
-                              Icons.expand_more_rounded,
-                              size: 18,
-                              color: Colors.white.withValues(alpha: 0.56),
-                            ),
-                          ],
+                      ),
+                      icon: Icon(
+                        Icons.tune_rounded,
+                        size: 18,
+                        color: Colors.white.withValues(alpha: 0.72),
+                      ),
+                      label: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: m.compact ? 140 : 320,
+                        ),
+                        child: Text(
+                          app.activeSite?.displayName ?? '选择源',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
                       ),
                     ),
@@ -731,7 +799,7 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
                       ),
                     IconButton(
                       tooltip: '刷新',
-                      onPressed: _load,
+                      onPressed: () => _load(force: true),
                       icon: Icon(
                         Icons.refresh_rounded,
                         color: Colors.white.withValues(alpha: 0.52),

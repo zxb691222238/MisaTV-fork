@@ -8,7 +8,9 @@ class LanServer {
     required String Function() token,
     required SyncBundle Function() snapshot,
     required Future<SyncMergeReport> Function(SyncBundle) apply,
-    required Future<FlowAck> Function(FlowPayload payload) onFlow,
+    required Future<FlowAck> Function(FlowPayload payload, String remoteHost)
+    onFlow,
+    Future<void> Function(FlowProgress progress)? onFlowProgress,
     String Function()? devicePlatform,
   });
   static const int defaultPort = 9979;

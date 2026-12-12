@@ -17,10 +17,15 @@ import '../../core/net/proxy_runtime.dart';
 import '../../core/net/url_utils.dart';
 import '../../core/utils/file_url.dart';
 import '../../models/site_config.dart';
+import '../../models/spider_dialog.dart';
 import '../../models/vod.dart';
+import '../bundled_runtime.dart';
 import '../drive/baidu_native.dart';
+import '../drive/drive_descriptor.dart';
 import '../drive/drive_ext.dart';
+import '../drive/quark_guest.dart';
 import '../drive/quark_native.dart';
+import '../drive/uc_guest.dart';
 import '../drive/uc_native.dart';
 import '../runtime_extension.dart';
 import '../jvm/arm_bridge_runtime.dart';
@@ -30,8 +35,12 @@ import '../movie_parser.dart';
 import '../play_result_parser.dart';
 import '../search_round.dart';
 import 'bili_dash_fallback.dart';
+import 'dex_big_string.dart';
 import 'hyms_native.dart';
+import 'payload_shim_repair.dart';
+import 'serve_pool_key.dart';
 import 'spider_env.dart';
+import 'spider_failure.dart';
 import 'spider_host.dart';
 export 'jar_spider_android.dart';
 
@@ -149,6 +158,11 @@ class JarSpiderService {
 
   final Map<String, String> Function()? driveTokens;
 
+  /// 网盘「免登录直链」是否开启（功能页开关，默认关）。
+  ///
+  /// 开启后：未绑定夸克 / UC 账号、或账号链路解链失败时，再试一次游客取链。
+  bool Function()? guestDriveEnabled;
+
   /// 网盘登录附带的其他种子键（如 UC TV Token 的 `Wex_ucpan_token` / `Wex_ucpan_device_id`）。
   final Map<String, String> Function()? driveSeed;
 
@@ -217,6 +231,12 @@ class JarSpiderService {
   /// 要白等 1.3 秒（实测 17:14:11 → 17:14:24 两次都是 1.3s）。记下来直接跳过，
   /// 用户重开同一集时省掉这一段。
   final Set<String> _nativeDriveDead = {};
+
+  /// 免登录（游客）取链本会话已判失败的分享（`provider|分享参数`）。
+  ///
+  /// 游客接口无 SLA：同一份分享参数失败一次后再打只会再失败一次，
+  /// 记下来省掉用户重开同一集时的白等。
+  final Set<String> _guestDriveDead = {};
 
   /// 浏览 / 搜索用常驻进程池：同一份 jar 最多 3 个 host。
   ///
@@ -360,6 +380,29 @@ class JarSpiderService {
   /// 已经预热过（或正在预热）的源：同一个源只预热一次，避免反复拉起 JVM。
   final Set<String> _warmed = {};
 
+  /// 正在跑的预热：key 与 [_warmed] 一致，真实请求据此等待。
+  final Map<String, Future<void>> _warming = {};
+
+  static String _warmKeyOf(SourceBean site) =>
+      '${site.key}\u0000${site.jar}\u0000${site.api}';
+
+  /// 同源预热还在跑时等它做完。
+  ///
+  /// 预热与用户打开首页往往同时发生，两条链路都要「下载 JRE → dex 转换 → 起 JVM
+  /// → `init()` 解挑战」，抢同一份产物与进程，结果就是首次加载失败或两边都变慢。
+  /// 真实请求等预热结束再复用已经热好的 host，比各起各的快。
+  ///
+  /// 带超时：预热卡住时不能让首页永远等下去，超时后照常自己冷启动。
+  Future<void> _awaitWarmUp(SourceBean site) async {
+    final pending = _warming[_warmKeyOf(site)];
+    if (pending == null) return;
+    try {
+      await pending.timeout(const Duration(seconds: 90));
+    } catch (_) {
+      // 预热失败 / 超时都不影响真实请求：它会自己走一遍冷启动。
+    }
+  }
+
   /// 后台预热一个 JAR 源的常驻 host。
   ///
   /// 为什么需要它：JAR 源的**首次**调用要下载 JRE、做 jar→dex 转换、起 JVM、
@@ -378,13 +421,15 @@ class JarSpiderService {
   }) async {
     if (!site.isJarSpider) return false;
     if (!runtimeReady) return false;
-    final key = '${site.key}\u0000${site.jar}\u0000${site.api}';
+    final key = _warmKeyOf(site);
     if (!_warmed.add(key)) return true; // 已经预热过 / 正在预热
 
+    final done = Completer<void>();
+    _warming[key] = done.future;
     try {
-      // 用 home 而不是直接起 host：home 走的是和真实搜索完全相同的链路
-      // （加载脚本 → 起 serve host → spider.init → 首次请求），预热才有意义。
-      await home(site).timeout(timeout ?? const Duration(seconds: 90));
+      // 用 _home 而不是 home：预热自己不能再等自己（会死锁）。_home 走的是和真实
+      // 请求完全相同的链路（加载脚本 → 起 serve host → spider.init → 首次请求）。
+      await _home(site).timeout(timeout ?? const Duration(seconds: 90));
       _touchServe(site.key);
       AppLog.i('jar', '预热完成 ${site.key}');
       return true;
@@ -393,12 +438,14 @@ class JarSpiderService {
       _warmed.remove(key);
       AppLog.i('jar', '预热跳过 ${site.key}：${redactUrl('$e')}');
       return false;
+    } finally {
+      _warming.remove(key);
+      done.complete();
     }
   }
 
   /// 该源是否已经预热过（诊断 / 测试用）。
-  bool isWarmed(SourceBean site) =>
-      _warmed.contains('${site.key}\u0000${site.jar}\u0000${site.api}');
+  bool isWarmed(SourceBean site) => _warmed.contains(_warmKeyOf(site));
 
   /// 配置级的全局 spider jar（`SiteConfig.spider`），站点自带 `jar` 时优先站点。
   String globalJar = '';
@@ -406,6 +453,7 @@ class JarSpiderService {
   final Map<String, String> _converted = {};
   final Map<String, Future<String>> _converting = {};
   final Map<String, List<String>> _zipNamesCache = {};
+  final Map<String, Future<void>> _payloadShimBuilds = {};
   final Map<String, int> _zipSizeCache = {};
 
   /// 无 `.so/.guard` 的新壳（aowu 等）：dex 里是否带壳入口（按 jar 指纹缓存）。
@@ -414,7 +462,9 @@ class JarSpiderService {
   /// 转换产物格式版本：修复规则（super 自递归 / NEW 抽象类误译）变化时 +1。
   ///
   /// 产物文件名带版本号，旧产物不会再被复用；被占用的旧文件留到下次清理。
-  static const _convertedRev = 1;
+  /// v2：新增 DEX 超限字符串常量（>65535 字节）的预修补 + 转换后还原，旧产物里
+  /// 那个常量池已损坏的 class 不能再用。
+  static const _convertedRev = 2;
 
   /// 解包后仍需 ARM native 的类（`jarKey|className`），本次会话内不再试 shell-shim。
   final Set<String> _nativeOnly = {};
@@ -445,8 +495,91 @@ class JarSpiderService {
   // ---------------------------------------------------------------------------
   // 调用接口（与 JS / PY 蜘蛛同构）
   // ---------------------------------------------------------------------------
+  final _alistLogins = <String, Future<String>>{};
+  final _alistReady = <String, (String, String, String)>{};
+
+  /// 已确认无法登录的站点（宿主缺 JNA / 旧 jar 不认 `alistLogin`）。
+  ///
+  /// 不记的话每次 `_loadHome` 都会为它再起一只一次性 JVM（实测白白多等几秒）。
+  final _alistSkipped = <String>{};
+  static const _alistExpired = 'AList登录已失效，请返回AList首页重试';
+
+  bool supportsAListLogin(SourceBean site) =>
+      Platform.isWindows &&
+      site.isJarSpider &&
+      _className(site) == 'com.github.catvod.spider.AListSh';
+
+  bool _usesAListLoginPool(SourceBean site) =>
+      supportsAListLogin(site) &&
+      alistLoginOrigin(site.ext) != null &&
+      !_alistSkipped.contains(site.key);
+
+  /// Returns false only for a cancelled prompt. Unsupported sources keep loading.
+  Future<bool> prepareAListLogin(
+    SourceBean site,
+    Future<Map<String, String>?> Function(String origin) prompt,
+  ) async {
+    if (!supportsAListLogin(site)) return true;
+    final origin = alistLoginOrigin(site.ext);
+    if (origin == null) return true;
+    final identity = (site.api, _jarUrlOf(site), site.ext);
+    if (_alistReady[site.key] == identity) return true;
+    // 已知这台设备起不了登录桥：直接放行，别再每次起 JVM。
+    if (_alistSkipped.contains(site.key)) return true;
+    final pending = _alistLogins[origin];
+    if (pending != null) return await pending != 'cancelled';
+    final login = _invoke(
+      site,
+      'alistLogin',
+      const [],
+      alistPrompt: (server) async {
+        final uri = Uri.tryParse(server);
+        if (uri == null ||
+            (uri.scheme != 'http' && uri.scheme != 'https') ||
+            uri.host.isEmpty ||
+            uri.userInfo.isNotEmpty ||
+            uri.origin != origin) {
+          throw SourceException('AList 登录服务器与订阅配置不一致');
+        }
+        return prompt(origin);
+      },
+    );
+    _alistLogins[origin] = login;
+    try {
+      final status = await login;
+      if (status == 'ready') {
+        _alistReady[site.key] = identity;
+        _alistSkipped.remove(site.key);
+      } else if (status == 'skipped') {
+        _alistSkipped.add(site.key);
+      }
+      return status != 'cancelled';
+    } finally {
+      _alistLogins.remove(origin);
+    }
+  }
+
+  Future<String?> _alistJna() async {
+    final bundled = BundledRuntime.locate('unidbg');
+    if (bundled != null) {
+      final jna = File(p.join(bundled.path, 'jna-5.10.0.jar'));
+      if (await jna.exists() && await jna.length() > 1024) return jna.path;
+    }
+    final jars = await ArmBridgeRuntime.instance.jarPaths();
+    for (final jar in jars) {
+      if (p.basename(jar).startsWith('jna-')) return jar;
+    }
+    return null;
+  }
+
+  /// 首页内容。真实请求会先等同源的预热跑完，避免两条冷启动链路抢同一份产物。
   Future<CmsResult> home(SourceBean site) async {
-    final text = await _invokeWithAowuFallback(site, 'homeContent', const []);
+    await _awaitWarmUp(site);
+    return _home(site);
+  }
+
+  Future<CmsResult> _home(SourceBean site) async {
+    final text = await _invokeHomeContent(site);
     _throwIfError(text);
     final body = MovieParser.parseJson(text);
     var items = MovieParser.toItems(body.movie, site.key);
@@ -487,6 +620,34 @@ class JarSpiderService {
       pagecount: body.movie?.pagecount ?? 0,
       total: body.movie?.recordcount ?? 0,
     );
+  }
+
+  /// `homeContent` 首次调用失败时自动重试一次。
+  ///
+  /// 为什么需要：JAR 源的**第一次**调用要走完整条冷启动链路（下载 JRE → jar→dex
+  /// 转换 → 起 JVM → 蜘蛛 `init()` 解挑战），而启动后的后台预热
+  /// （[warmUpSite]）与用户打开首页往往同时进行，两条链路抢同一份产物与进程。
+  /// 实测表现为「首次加载失败、点一下重试就正常」——因为重试时预热已经跑完。
+  ///
+  /// 只重试一次，且明确不可恢复的失败不重试（403 拒绝、需要 ext、运行时缺失）：
+  /// 那些重试多少次都一样，白等一倍时间。
+  Future<String> _invokeHomeContent(SourceBean site) async {
+    try {
+      return await _invokeWithAowuFallback(site, 'homeContent', const []);
+    } catch (e) {
+      if (!_retryableFirstHomeCall(e)) rethrow;
+      AppLog.w('jar', 'homeContent 首次调用失败，延迟后重试一次 ${site.key}：$e');
+      // 留一点时间让并发预热把冷启动那几步做完。
+      await Future<void>.delayed(const Duration(milliseconds: 800));
+      return _invokeWithAowuFallback(site, 'homeContent', const []);
+    }
+  }
+
+  static bool _retryableFirstHomeCall(Object error) {
+    final kind = classifySpiderFailure(error).kind;
+    return kind != SpiderFailureKind.accessDenied &&
+        kind != SpiderFailureKind.needsExt &&
+        kind != SpiderFailureKind.runtimeMissing;
   }
 
   Future<CmsResult> category(
@@ -629,10 +790,12 @@ class JarSpiderService {
         }
       }
     }
+    var tryGuest = false;
     final ucCookie = (tokens['uc'] ?? '').trim();
     if (looksLikeUcShare(id, flag: flag)) {
       if (ucCookie.isEmpty) {
-        AppLog.w('drive', 'UC 分享播放但未绑定账号，回退 jar：${shorten(id, 80)}');
+        AppLog.w('drive', 'UC 分享播放但未绑定账号，尝试免登录直链：${shorten(id, 80)}');
+        tryGuest = true;
       } else if ((_nativeDriveMisses['uc'] ?? 0) >= _nativeDriveMissLimit ||
           _nativeDriveDead.contains(driveShareKey('uc', id))) {
         AppLog.i('drive', 'UC 分享已知免转存不可用，跳过原生解链 ${shorten(id, 80)}');
@@ -650,6 +813,7 @@ class JarSpiderService {
           return PlayResult(url: link.url, flag: flag, headers: link.headers);
         }
         AppLog.w('drive', 'UC 免转存解链失败：${link.reason}');
+        tryGuest = true;
         _nativeDriveFailed = true;
         if (link.reason.contains('CDN 文件大小')) {
           _nativeDriveDead.add(driveShareKey('uc', id));
@@ -670,15 +834,67 @@ class JarSpiderService {
     final quarkCookie = (tokens['quark'] ?? '').trim();
     if (looksLikeQuarkShare(id, flag: flag)) {
       if (quarkCookie.isEmpty) {
-        AppLog.w('drive', '夸克分享播放但未绑定账号，回退 jar：${shorten(id, 80)}');
+        AppLog.w('drive', '夸克分享播放但未绑定账号，尝试免登录直链：${shorten(id, 80)}');
+        tryGuest = true;
       } else {
         AppLog.i('drive', '夸克线路跳过单线程免转存直链，优先走蜘蛛多线程代理');
         _nativeDriveFailed = true;
       }
     }
+    // ★ 免登录兜底：只在「没绑账号」或「账号解链失败」时试，绝不抢蜘蛛的多线程
+    //   代理（已绑账号时游客直链更慢，优先级更低）。
+    if (tryGuest) {
+      final guest = await resolveGuestDrivePlay(flag, id);
+      if (guest != null) return guest;
+    }
     return null;
   }
 
+  /// 网盘「免登录（游客态）」取链：只在功能页开关打开时生效。
+  ///
+  /// 游客直链不带任何账号 Cookie，播放请求头也完全不同（中继靠 `guest` 标记
+  /// 跳过账号 Cookie 注入），所以返回的 [PlayResult] 一律带 `guest: true`。
+  /// 公开给安卓实现复用（它的 play 不走账号原生解链）。
+  Future<PlayResult?> resolveGuestDrivePlay(String flag, String id) async {
+    if (guestDriveEnabled?.call() != true) return null;
+    final ucLike = looksLikeUcShare(id, flag: flag);
+    final quarkLike = looksLikeQuarkShare(id, flag: flag);
+    if (!ucLike && !quarkLike) return null;
+    final provider = ucLike ? 'uc' : 'quark';
+    final key = driveShareKey(provider, id);
+    if (_guestDriveDead.contains(key)) {
+      AppLog.i('drive', '$provider 免登录取链本会话已判失败，跳过 ${shorten(id, 80)}');
+      return null;
+    }
+    NativeDriveLink? link;
+    if (ucLike) {
+      link = await resolveUcGuest(
+        id,
+        flag: flag,
+        episodeName: extractUcShare(id, flag: flag)?.name ?? '',
+      );
+    }
+    // 壳常把 UC 分享标成「夸克无限」：UC 失败后再按夸克试一次。
+    if ((link == null || !link.ok) && quarkLike && !looksLikeUcCompound(id)) {
+      link = await resolveQuarkGuest(
+        id,
+        flag: flag,
+        episodeName: extractQuarkShare(id, flag: flag)?.name ?? '',
+      );
+    }
+    if (link == null || !link.ok || link.url.isEmpty) {
+      _guestDriveDead.add(key);
+      AppLog.w('drive', '$provider 免登录取链失败：${link?.reason ?? '未识别'}');
+      return null;
+    }
+    AppLog.i('drive', '$provider 免登录直链 ${shorten(link.url, 120)}');
+    return PlayResult(
+      url: link.url,
+      flag: flag,
+      headers: link.headers,
+      guest: true,
+    );
+  }
   /// 当蜘蛛 `/chunk` 卡死或无法取链时，供播放页按夸克原生免转存直链兜底。
   Future<PlayResult?> resolveNativeQuarkFallback(String flag, String id) =>
       _resolveNativeQuarkFallback(flag, id);
@@ -690,7 +906,7 @@ class JarSpiderService {
     if (!looksLikeQuarkShare(id, flag: flag)) return null;
     final tokens = driveTokens?.call();
     final quarkCookie = (tokens?['quark'] ?? '').trim();
-    if (quarkCookie.isEmpty) return null;
+    if (quarkCookie.isEmpty) return resolveGuestDrivePlay(flag, id);
     final ref = extractQuarkShare(id, flag: flag);
     final link = await resolveQuarkDirect(
       id,
@@ -967,10 +1183,19 @@ class JarSpiderService {
   ///
   /// 池 key 形如 `<jarKey>|<payload>.jar[|shim][|<后缀>]`，`jarKey` 是 jar 缓存名。
   /// 只挑 `inflight == 0` 的：忙的那只派过去要排队，不如没有。
-  JarServeHost? _pickWarmServeHost(String jarKey) {
+  JarServeHost? _pickWarmServeHost(
+    String jarKey, {
+    bool alistLoginProfile = false,
+  }) {
     JarServeHost? best;
     for (final entry in _servePools.entries) {
-      if (!entry.key.startsWith('$jarKey|')) continue;
+      if (!servePoolKeyMatchesJarProfile(
+        poolKey: entry.key,
+        jarKey: jarKey,
+        alistLoginProfile: alistLoginProfile,
+      )) {
+        continue;
+      }
       for (final host in entry.value) {
         if (!host.alive || host.inflight != 0) continue;
         // 多个候选时优先带宿主代理端口的（壳的 /chunk 依赖它）。
@@ -1038,9 +1263,14 @@ class JarSpiderService {
 
     if (reuseWarm) {
       // 先试「直接拿池里的空闲 host」：零调用、零等待。
+      // 池 key 已经按「是否 AList 登录档」隔离，这里必须带上同一档位，
+      // 否则 AList 站永远挑不到自己那一档的 host（硬编码 false 时是死分支）。
       final raw = await _rawJar(site);
       final jarKey = p.basenameWithoutExtension(raw.path);
-      final warm = _pickWarmServeHost(jarKey);
+      final warm = _pickWarmServeHost(
+        jarKey,
+        alistLoginProfile: _usesAListLoginPool(site),
+      );
       if (warm != null) {
         AppLog.i(
           'jar',
@@ -1254,6 +1484,58 @@ class JarSpiderService {
     final text = await _invokeWithAowuFallback(site, 'liveContent', [url]);
     _throwIfError(text);
     return text;
+  }
+
+  /// 调用蜘蛛的 `action(action)`（TVBox 配置中心 / 扫码登录入口），返回原始 JSON。
+  Future<String> action(SourceBean site, String action) async {
+    final text = await _invokeWithAowuFallback(site, 'action', [action]);
+    _throwIfError(text);
+    // 原始返回单独记一行：上层只打 web/msg 是否解析出来，壳返回空 / 非 JSON /
+    // web.url 不是 http(s) 时从这里能直接看出蜘蛛到底回了什么。
+    AppLog.i(
+      'jar',
+      'action 原文 key=${site.key} action=$action len=${text.length} '
+          'body=${shorten(text.trim(), 300)}',
+    );
+    return text;
+  }
+
+  /// 一次 `action` 调用的完整结果（安卓原生链路用）。
+  ///
+  /// 安卓端蜘蛛自己弹原生 Android 对话框（TVBox / FongMi 语义），宿主必须知道
+  /// 它到底弹没弹，否则会把自己的自绘面板再叠一层上去。桌面端由 stub 捕获对话框
+  /// → Flutter 渲染，用不到这些标记，按「实现了 action、没弹原生框」返回。
+  Future<JarActionOutcome> actionOutcome(SourceBean site, String action) async {
+    final text = await this.action(site, action);
+    return JarActionOutcome(text: text, hasAction: true, dialogShown: false);
+  }
+
+  /// 以「常驻 + 对话框」方式跑一次 action（配置中心原生弹窗）。
+  ///
+  /// aowu / wex 的配置中心不走 `Result.web`，而是弹原生 Android 对话框；桌面端由
+  /// stub 捕获视图树 → 事件推给 Dart（[SpiderDialogEvent]）→ Flutter 渲染 → 用户操作
+  /// 经 [JarDialogSession] 回传宿主。action 本身很快返回，对话框在之后异步弹出，所以
+  /// 必须用 hold 常驻进程，交互结束才关闭。
+  Future<JarDialogSession> actionDialogSession(
+    SourceBean site,
+    String action,
+  ) async {
+    final text = await _invokeWithAowuFallback(site, 'action', [
+      action,
+    ], hold: true);
+    _throwIfError(text);
+    AppLog.i(
+      'jar',
+      'action(对话框) key=${site.key} action=$action len=${text.length} '
+          'body=${shorten(text.trim(), 200)}',
+    );
+    final host = _playHost;
+    if (host == null) {
+      throw SourceException('配置中心对话框进程未就绪');
+    }
+    final session = JarDialogSession(host, text);
+    session.start();
+    return session;
   }
 
   /// 播放结束/切集时释放常驻取流进程（应用退出时 stdin 关闭，子进程也会自行退出）。
@@ -2476,6 +2758,11 @@ class JarSpiderService {
     if (d2jJars.isEmpty) throw SourceException('dex2jar 工具缺失，请重新安装 JVM 运行时');
 
     final part = File('${target.path}.part');
+    // DEX 里可能有超过 class 常量池 UTF8 上限（65535 字节）的字符串常量：dex2jar
+    // 遇到会抛 `UTF8 string too large`，并把常量池已损坏的 class 写进产物，导致
+    // 整份 jar 下所有源在共用初始化阶段一起挂掉。先把这类常量换成短占位符再转换，
+    // 转换完成后由 BigStrRepair 用 StringBuilder 分片拼回完整内容。
+    final prepatch = await _prepatchBigStrings(raw, part);
     final result = await _runProcess(java, [
       '-Xmx384m',
       '-XX:+UseSerialGC',
@@ -2484,7 +2771,7 @@ class JarSpiderService {
       '-cp',
       d2jJars,
       'com.googlecode.dex2jar.tools.Dex2jarCmd',
-      raw.path,
+      prepatch?.jar.path ?? raw.path,
       '-o',
       part.path,
       '--force',
@@ -2493,6 +2780,7 @@ class JarSpiderService {
       try {
         if (part.existsSync()) part.deleteSync();
       } catch (_) {}
+      prepatch?.dispose();
       final tail = result.stderr
           .trim()
           .split('\n')
@@ -2503,6 +2791,25 @@ class JarSpiderService {
     var product = part;
     final repaired = await _repairClasses(raw, part, java, d2jJars);
     if (repaired != null) product = repaired;
+
+    if (prepatch != null) {
+      try {
+        final restored = await _restoreBigStrings(
+          product,
+          prepatch.sidecar,
+          java,
+          d2jJars,
+        );
+        if (restored != null) {
+          try {
+            product.deleteSync();
+          } catch (_) {}
+          product = restored;
+        }
+      } finally {
+        prepatch.dispose();
+      }
+    }
 
     await _mergeAssets(raw, product);
 
@@ -2515,6 +2822,88 @@ class JarSpiderService {
     }
     _converted[key] = target.path;
     return target.path;
+  }
+
+  /// 把 jar 里 DEX 的超限字符串常量换成占位符，产出转换输入与还原用的 sidecar。
+  ///
+  /// 没有超限常量时返回 null（调用方照常用原 jar 转换，行为不变）。
+  Future<_DexPrepatch?> _prepatchBigStrings(File raw, File part) async {
+    try {
+      final archive = ZipDecoder().decodeBytes(raw.readAsBytesSync());
+      final out = Archive();
+      final hits = <DexBigStringHit>[];
+      var seq = 0;
+      var patched = false;
+      for (final f in archive.files) {
+        if (!f.isFile) continue;
+        final data = f.readBytes();
+        if (data == null) continue;
+        if (f.name.toLowerCase().endsWith('.dex')) {
+          final res = patchDexBigStrings(data, startIndex: seq);
+          seq += res.hits.length;
+          if (res.patched) {
+            patched = true;
+            hits.addAll(res.hits);
+            out.addFile(ArchiveFile.bytes(f.name, res.bytes));
+            continue;
+          }
+        }
+        out.addFile(ArchiveFile.bytes(f.name, data));
+      }
+      if (!patched) return null;
+      final jar = File('${part.path}.dexpatch.jar');
+      jar.writeAsBytesSync(ZipEncoder().encode(out), flush: true);
+      final sidecar = File('${part.path}.bigstr');
+      sidecar.writeAsBytesSync(encodeBigStringSidecar(hits), flush: true);
+      AppLog.w('jar', describeBigStringHits(hits));
+      return _DexPrepatch(jar, sidecar);
+    } catch (e) {
+      // 预修补只是为了让 dex2jar 不被一个常量卡死；失败就按原包转换。
+      AppLog.w('jar', 'DEX 超限字符串预修补跳过：$e');
+      return null;
+    }
+  }
+
+  /// 用 BigStrRepair 把产物里的占位符还原成完整字符串。
+  ///
+  /// 修复失败返回 null（调用方保留 dex2jar 产物，源会退化但不至于整包崩）。
+  Future<File?> _restoreBigStrings(
+    File product,
+    File sidecar,
+    String java,
+    String d2jJars,
+  ) async {
+    final jvmDir = (await runtime.directory()).path;
+    final tool = File(p.join(jvmDir, 'shims', 'bigstr-repair.jar'));
+    if (!tool.existsSync()) return null;
+    final work = File('${product.path}.bigstr.jar');
+    try {
+      final res = await _runProcess(java, [
+        '-Xmx384m',
+        '-XX:+UseSerialGC',
+        '-XX:TieredStopAtLevel=1',
+        '-Dfile.encoding=UTF-8',
+        '-cp',
+        '${tool.path};$d2jJars',
+        'com.kniephos.jarfix.BigStrRepair',
+        sidecar.path,
+        product.path,
+        work.path,
+      ], timeout: const Duration(minutes: 2));
+      if (res.exitCode == 0 &&
+          work.existsSync() &&
+          work.lengthSync() > 1024 &&
+          (await _zipNames(work)).any((n) => n.endsWith('.class'))) {
+        AppLog.i('jar', '超大字符串常量已还原：${res.stderr.trim()}');
+        return work;
+      }
+    } catch (_) {
+      // 还原失败保留 dex2jar 产物
+    }
+    try {
+      if (work.existsSync()) work.deleteSync();
+    } catch (_) {}
+    return null;
   }
 
   /// 修复 dex2jar 的「super 调用被转成自递归 invokespecial」与 NEW 抽象类误译。
@@ -2905,6 +3294,8 @@ class JarSpiderService {
   /// 按原 payload 运行（普通源不受影响）。
   Future<File?> _payloadShim(
     String payloadPath, {
+    required String java,
+    required String jvmDir,
     bool excludeAowuCrypto = false,
   }) async {
     try {
@@ -2926,15 +3317,24 @@ class JarSpiderService {
         patched[rel] = f;
       }
       if (patched.isEmpty) return null;
-      // 合成规则变更（保留真实 AwInit / 排除嗷呜 MyCrypto）后必须换文件名，
-      // 否则旧缓存会被复用。
-      final out = File(
-        '${payload.path}.shim${excludeAowuCrypto ? '3' : '2'}.jar',
-      );
+      final host = File(p.join(jvmDir, 'shims', 'spider-host.jar'));
+      final repairAvailable =
+          host.existsSync() &&
+          (await _zipNames(host)).contains('DexArrayCopyRepair.class');
+      // 只在宿主包含修复器时使用新缓存。仅更新源码的构建继续复用旧缓存。
+      final revision = (excludeAowuCrypto ? 3 : 2) + (repairAvailable ? 2 : 0);
+      final out = File('${payload.path}.shim$revision.jar');
       if (out.existsSync() &&
           out.lastModifiedSync().isAfter(payload.lastModifiedSync()) &&
           out.lastModifiedSync().isAfter(dir.statSync().modified)) {
         return out;
+      }
+      final pending = _payloadShimBuilds[out.path];
+      if (pending != null) {
+        await pending;
+        // 等待方不能盲信：前一个构建失败时 out 不存在，返回它等于把缺失文件
+        // 交给下游（表现为「载荷桥未就绪」）。
+        if (out.existsSync()) return out;
       }
       final bytes = buildPayloadShim(
         payload: payload,
@@ -2942,9 +3342,47 @@ class JarSpiderService {
         excludeAowuCrypto: excludeAowuCrypto,
       );
       if (bytes == null || bytes.isEmpty) return null;
-      final tmp = File('${out.path}.tmp');
-      tmp.writeAsBytesSync(bytes, flush: true);
-      tmp.renameSync(out.path);
+      final build = publishPayloadShim(
+        output: out,
+        bytes: bytes,
+        repair: repairAvailable
+            ? (input, fixed) async {
+                final result = await _runProcess(java, [
+                  // 与 _repairClasses 对齐：整包 payload 可能几 MB，全类 ASM 读写
+                  // 默认堆容易 OOM / 超时，超时会被当成「没修」静默跳过。
+                  '-Xmx384m',
+                  '-XX:+UseSerialGC',
+                  '-XX:TieredStopAtLevel=1',
+                  '-Dfile.encoding=UTF-8',
+                  '-cp',
+                  [
+                    host.path,
+                    p.join(jvmDir, 'd2j', '*'),
+                  ].join(Platform.isWindows ? ';' : ':'),
+                  'DexArrayCopyRepair',
+                  input.path,
+                  fixed.path,
+                ], timeout: const Duration(minutes: 2));
+                if (result.timedOut) {
+                  throw const FormatException('修复进程超时');
+                }
+                if (result.exitCode != 0) {
+                  throw FormatException(
+                    '退出码 ${result.exitCode}: ${shorten(result.stderr, 300)}',
+                  );
+                }
+                return result.stdout.trim() != 'unchanged';
+              }
+            : null,
+        isValidRepair: (file) async =>
+            (await _zipNames(file)).any((name) => name.endsWith('.class')),
+      );
+      _payloadShimBuilds[out.path] = build;
+      try {
+        await build;
+      } finally {
+        _payloadShimBuilds.remove(out.path);
+      }
       return out;
     } catch (_) {
       return null;
@@ -3494,6 +3932,7 @@ class JarSpiderService {
     void Function(JarServeHost host, String key)? serveHostListener,
     String? servePoolSuffix,
     bool forceAowu = false,
+    Future<Map<String, String>?> Function(String)? alistPrompt,
   }) async {
     _checkSearchRound();
     if (!await runtime.installed()) {
@@ -3513,6 +3952,8 @@ class JarSpiderService {
     final raw = await _rawJar(site);
     final key = p.basenameWithoutExtension(raw.path);
     final hasSo = await _jarHasSo(raw);
+    final interactiveLogin = method == 'alistLogin';
+    if (interactiveLogin && hasSo) return 'skipped';
     final className = _className(site);
     // 只有本次要调用的壳类确实是嗷呜系，才挂 aowu-shim；wex 的 WoggGuard
     // 不能被同一个聚合 jar 里的 Amns 类带偏。
@@ -3544,7 +3985,26 @@ class JarSpiderService {
     final spiderDir = p.join((await _cacheDir()).path, 'spider');
 
     if (!hasSo) {
-      final classpath = await _baseShims(jvmDir);
+      String? jna;
+      final asm = p.join(jvmDir, 'd2j', 'asm-9.5.jar');
+      if (supportsAListLogin(site) && alistLoginOrigin(site.ext) != null) {
+        try {
+          if (await File(asm).exists()) jna = await _alistJna();
+        } on FileSystemException {
+          AppLog.w('jar', '无法读取 AList 登录依赖，继续普通蜘蛛调用');
+        }
+      }
+      if (interactiveLogin && jna == null) return 'skipped';
+      final classpath = [
+        ...await _baseShims(jvmDir),
+        if (jna != null) ...[asm, jna],
+      ];
+      final alistProps = <String>[];
+      if (jna != null) {
+        final support = await getApplicationSupportDirectory();
+        final credentials = p.join(support.path, 'spider-credentials');
+        alistProps.add('-Dmisatv.spider.credentialsDir=$credentials');
+      }
       // 播放（hold）也必须常驻：普通 jar 的 `playerContent` 同样会回
       // `http://127.0.0.1:9978/proxy?do=bili&…` 这类**宿主代理**地址
       // （哔哩合集 / csp_Bili 就是这样），一次性进程打完结果即退出，地址随即
@@ -3563,7 +4023,7 @@ class JarSpiderService {
             heap: '256m',
             timeout: Duration(seconds: site.timeout.clamp(20, 40)),
             jvmDir: jvmDir,
-            extraProps: await _proxyProps(jar),
+            extraProps: [...alistProps, ...await _proxyProps(jar)],
           );
         } on SourceException catch (e) {
           await _releasePlayHost();
@@ -3574,10 +4034,14 @@ class JarSpiderService {
                 'method=$method: ${shorten(e.message, 160)}',
           );
         }
-      } else {
+      } else if (!interactiveLogin) {
         try {
           return await _runServe(
-            key: servePoolSuffix == null ? key : '$key$servePoolSuffix',
+            key: servePoolKeyForJar(
+              jarKey: key,
+              alistLoginProfile: jna != null,
+              suffix: servePoolSuffix,
+            ),
             java: java,
             classpath: classpath,
             jar: jar,
@@ -3588,6 +4052,7 @@ class JarSpiderService {
             heap: '256m',
             timeout: Duration(seconds: site.timeout + 30),
             proxy: false,
+            extraProps: alistProps,
             serveHostListener: serveHostListener,
           );
         } on ServeHostException {
@@ -3603,8 +4068,12 @@ class JarSpiderService {
         ext: ext,
         args: args,
         heap: '256m',
-        timeout: Duration(seconds: site.timeout + 30),
+        timeout: interactiveLogin
+            ? const Duration(minutes: 3)
+            : Duration(seconds: site.timeout + 30),
         jvmDir: jvmDir,
+        extraProps: alistProps,
+        alistPrompt: alistPrompt,
       );
     }
 
@@ -3711,7 +4180,12 @@ class JarSpiderService {
       for (var index = 0; index < payloads.length; index++) {
         final payload = payloads[index];
         final shim = native.ready
-            ? await _payloadShim(payload, excludeAowuCrypto: aowu)
+            ? await _payloadShim(
+                payload,
+                java: java,
+                jvmDir: jvmDir,
+                excludeAowuCrypto: aowu,
+              )
             : null;
         final aowuShim = aowu ? await _aowuPayloadShim(payload) : null;
         final classes = shim?.path ?? aowuShim?.path ?? payload;
@@ -3828,7 +4302,12 @@ class JarSpiderService {
       if (available.isNotEmpty) {
         final first = available.first;
         final shim = native.ready
-            ? await _payloadShim(first, excludeAowuCrypto: aowu)
+            ? await _payloadShim(
+                first,
+                java: java,
+                jvmDir: jvmDir,
+                excludeAowuCrypto: aowu,
+              )
             : null;
         final aowuShim = aowu ? await _aowuPayloadShim(first) : null;
         final classes = shim?.path ?? aowuShim?.path ?? first;
@@ -4085,6 +4564,9 @@ class JarSpiderService {
         servePoolSuffix: servePoolSuffix,
       );
     } on SourceException catch (e) {
+      if (supportsAListLogin(site) && e.message.contains(_alistExpired)) {
+        _alistReady.remove(site.key);
+      }
       if (!_looksLikeAowuError(e.message)) rethrow;
       final className = _className(site);
       if (_jarHasAowu(className)) rethrow;
@@ -4569,6 +5051,7 @@ class JarSpiderService {
     required Duration timeout,
     required String jvmDir,
     List<String> extraProps = const [],
+    Future<Map<String, String>?> Function(String)? alistPrompt,
   }) async {
     _checkSearchRound();
     await _acquireOneShotSlot();
@@ -4586,6 +5069,7 @@ class JarSpiderService {
         timeout: _effectiveTimeout(timeout),
         jvmDir: jvmDir,
         extraProps: extraProps,
+        alistPrompt: alistPrompt,
       );
     } finally {
       _releaseOneShotSlot();
@@ -4604,6 +5088,7 @@ class JarSpiderService {
     required Duration timeout,
     required String jvmDir,
     List<String> extraProps = const [],
+    Future<Map<String, String>?> Function(String)? alistPrompt,
   }) async {
     final argv = <String>[
       '-noverify',
@@ -4633,7 +5118,12 @@ class JarSpiderService {
       ...ProxyRuntime.instance.jvmProps,
       '-cp',
       classpath.join(';'),
-      'SpiderRunner',
+      if (extraProps.any(
+        (prop) => prop.startsWith('-Dmisatv.spider.credentialsDir='),
+      ))
+        'SpiderHost'
+      else
+        'SpiderRunner',
       jar,
       className,
       method,
@@ -4642,13 +5132,23 @@ class JarSpiderService {
     ];
     argv.insert(0, await _jvmErrorFile());
     try {
-      final result = await _runProcess(java, argv, timeout: timeout);
+      final result = await _runProcess(
+        java,
+        argv,
+        timeout: timeout,
+        alistPrompt: alistPrompt,
+      );
       final stdoutText = result.stdout.trim();
       if (result.timedOut) {
         AppLog.e('jar', '一次性进程超时 class=$className method=$method');
         throw SourceException('JAR 蜘蛛执行超时（$method）');
       }
       if (result.exitCode != 0) {
+        // Source-only PRs still bundle the upstream host without the login bridge.
+        if (method == 'alistLogin' &&
+            result.stderr.contains('unknown method: alistLogin')) {
+          return 'skipped';
+        }
         if (_jvmCrashed(result.stderr)) {
           AppLog.e(
             'jar',
@@ -4707,9 +5207,28 @@ class JarSpiderService {
     String exe,
     List<String> args, {
     required Duration timeout,
+    Future<Map<String, String>?> Function(String)? alistPrompt,
   }) async {
     final proc = await Process.start(exe, args);
-    final outFuture = proc.stdout.transform(utf8.decoder).join();
+    final stdout = proc.stdout.transform(utf8.decoder);
+    (Object, StackTrace)? promptError;
+    const promptPrefix = '[AListLogin] ';
+    final outFuture = alistPrompt == null
+        ? stdout.join()
+        : stdout.transform(const LineSplitter()).asyncMap((line) async {
+            if (!line.startsWith(promptPrefix)) return '$line\n';
+            try {
+              final credentials = await alistPrompt(
+                line.substring(promptPrefix.length),
+              );
+              proc.stdin.writeln(jsonEncode(credentials));
+              await proc.stdin.flush();
+            } catch (error, stack) {
+              promptError = (error, stack);
+              proc.kill();
+            }
+            return '';
+          }).join();
     final errFuture = proc.stderr.transform(utf8.decoder).join();
     // d2j / dex 修复 / 一次性 SpiderRunner 都属于内部运行时：应用崩溃时
     // 跟着 Job Object 一起结束，避免残留 java.exe 锁住缓存目录。
@@ -4732,6 +5251,8 @@ class JarSpiderService {
     try {
       err = await errFuture.timeout(const Duration(seconds: 10));
     } catch (_) {}
+    final failure = promptError;
+    if (failure != null) Error.throwWithStackTrace(failure.$1, failure.$2);
     return _ProcResult(
       exitCode: exitCode,
       stdout: out,
@@ -4878,7 +5399,17 @@ class JarSpiderService {
         .where((e) => !e.startsWith('... '))
         .where((e) => !e.startsWith('[android.'))
         .where((e) => !e.startsWith('[native-bridge]'))
-        .where((e) => !e.startsWith('[SpiderRunner]'))
+        // 宿主自己的日志行要丢，但 `.ERROR]` 那条是唯一可读结论，必须留下。
+        .where(
+          (e) =>
+              !(e.startsWith('[SpiderRunner]') &&
+                  !e.contains('[SpiderRunner.ERROR]')),
+        )
+        .where(
+          (e) =>
+              !(e.startsWith('[SpiderHost]') &&
+                  !e.contains('[SpiderHost.ERROR]')),
+        )
         .where((e) => !e.startsWith('[go-shim]'))
         .where((e) => !e.contains('PanDebug'))
         .where((e) => !e.contains('SpiderLog:'))
@@ -4886,8 +5417,8 @@ class JarSpiderService {
         .where((e) => !e.contains('Cannot run program "getprop"'))
         .toList();
     for (final line in lines) {
-      if (line.contains('[SpiderRunner.ERROR]')) {
-        return line.replaceFirst('[SpiderRunner.ERROR]', '').trim();
+      for (final tag in const ['[SpiderRunner.ERROR]', '[SpiderHost.ERROR]']) {
+        if (line.contains(tag)) return line.replaceFirst(tag, '').trim();
       }
     }
     if (text.contains('JSONObject["data"] not found') ||
@@ -4960,4 +5491,135 @@ class _ProcResult {
   final String stdout;
   final String stderr;
   final bool timedOut;
+}
+
+/// DEX 超限字符串预修补的临时产物：转换输入 jar + 还原用 sidecar。
+class _DexPrepatch {
+  const _DexPrepatch(this.jar, this.sidecar);
+
+  final File jar;
+  final File sidecar;
+
+  /// 清理临时文件；占用中就留到下次启动的缓存清理。
+  void dispose() {
+    for (final f in [jar, sidecar]) {
+      try {
+        if (f.existsSync()) f.deleteSync();
+      } catch (_) {}
+    }
+  }
+}
+
+/// 一次 `action` 调用的完整结果。
+///
+/// [hasAction]：蜘蛛类是否实现了 `action(String)`（没实现就什么都不该发生）。
+/// [dialogShown]：调用后进程里是否新增了窗口，即蜘蛛自己弹了原生对话框。
+/// [activityAvailable]：壳的 `Init.getActivity()` 能否拿到当前 Activity（诊断用：
+/// 拿不到时蜘蛛弹不出对话框）。
+class JarActionOutcome {
+  const JarActionOutcome({
+    required this.text,
+    required this.hasAction,
+    required this.dialogShown,
+    this.activityAvailable = false,
+  });
+
+  /// `action` 的原始返回（web / msg 就在里面）。
+  final String text;
+
+  final bool hasAction;
+  final bool dialogShown;
+  final bool activityAvailable;
+}
+
+/// 配置中心原生对话框会话：把宿主推来的对话框事件转成流，并把用户操作回传宿主。
+///
+/// action 本身很快返回，对话框之后才异步弹出；本会话在「没有活动对话框且静默一小段」
+/// 后自动收尾（[dialogs] 流关闭），调用方 `await for` 渲染完即可 [close]。
+class JarDialogSession implements SpiderDialogHost {
+  JarDialogSession(this._host, this.resultText);
+
+  final JarSpiderHost _host;
+  final String resultText;
+
+  final StreamController<SpiderDialogEvent> _dialogs =
+      StreamController<SpiderDialogEvent>();
+  Timer? _idleTimer;
+  int _active = 0;
+  String _currentDialogId = '';
+  bool _started = false;
+  bool _closed = false;
+
+  /// 静默多久且没有活动对话框就认为交互结束（等链式弹窗 / 异步登录结果）。
+  static const Duration _idleGrace = Duration(milliseconds: 1200);
+
+  Stream<SpiderDialogEvent> get dialogs => _dialogs.stream;
+
+  /// 宿主 JVM 的 stderr 尾部：对话框在后台线程构建，缺方法 / 抛异常会落在这里。
+  String get errorTail => _host.errorTail;
+
+  void start() {
+    if (_started) return;
+    _started = true;
+    _host.onEvent = _onEvent;
+    // action 已返回：先按「可能没有对话框」排一次收尾，弹窗来了会取消它。
+    _scheduleIdleClose();
+  }
+
+  void _onEvent(Map<String, dynamic> event) {
+    if (_closed) return;
+    final type = (event['ev'] ?? '').toString();
+    if (type == 'dialog') {
+      _idleTimer?.cancel();
+      _active++;
+      final dialog = SpiderDialogEvent.fromJson(event);
+      _currentDialogId = dialog.id;
+      if (!_dialogs.isClosed) _dialogs.add(dialog);
+    } else if (type == 'dialogDismissed') {
+      if (_active > 0) _active--;
+      _scheduleIdleClose();
+    }
+  }
+
+  void _scheduleIdleClose() {
+    _idleTimer?.cancel();
+    if (_active > 0 || _closed) return;
+    _idleTimer = Timer(_idleGrace, () {
+      if (_active > 0 || _closed) return;
+      if (!_dialogs.isClosed) _dialogs.close();
+    });
+  }
+
+  @override
+  Future<void> click(String nodeId) =>
+      _host.sendUiCommand({'cmd': 'click', 'node': nodeId});
+
+  @override
+  Future<void> input(String nodeId, String text) =>
+      _host.sendUiCommand({'cmd': 'input', 'node': nodeId, 'text': text});
+
+  @override
+  Future<void> button(int which) => _host.sendUiCommand({
+    'cmd': 'button',
+    'dlg': _currentDialogId,
+    'which': which,
+  });
+
+  @override
+  Future<void> check(String nodeId, bool checked) =>
+      _host.sendUiCommand({'cmd': 'check', 'node': nodeId, 'checked': checked});
+
+  @override
+  Future<void> dismiss(String dialogId) =>
+      _host.sendUiCommand({'cmd': 'dismiss', 'dlg': dialogId});
+
+  /// 结束会话：关闭事件流并让常驻进程退出。
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    _idleTimer?.cancel();
+    _host.onEvent = null;
+    if (!_dialogs.isClosed) await _dialogs.close();
+    await _host.close();
+  }
 }

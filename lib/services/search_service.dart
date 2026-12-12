@@ -45,6 +45,17 @@ class SearchService {
   static const _cacheTtl = Duration(minutes: 5);
   static const _cacheMax = 300;
 
+  /// 关键词级聚合缓存：同一个词 + 同一批参与源，几分钟内重搜直接返回上一轮
+  /// 合并结果（从详情页返回再搜同一个词时不必重新逐源合并排序）。
+  static const _queryCacheTtl = Duration(minutes: 3);
+  static const _queryCacheMax = 40;
+
+  /// 尾部收口：结果已经够用、且剩下的全是慢源（type=3）时，再等这么久就收口。
+  ///
+  /// 订阅里几十个 JAR 源会把「搜索中」拖满整轮预算；用户其实早就看到结果了。
+  static const _tailMinResults = 12;
+  static const _tailGrace = Duration(seconds: 6);
+
   /// 一轮聚合搜索的硬预算：到点先收起界面并作废排队中的 JAR 调用。
   /// 已返回的结果全部保留；只是不再等剩下的慢源，避免 100 个源排队几分钟。
   static const _defaultRoundBudget = Duration(seconds: 18);
@@ -53,6 +64,9 @@ class SearchService {
   /// 同源同关键词的短期结果缓存：搜索页来回切关键词时不必重复打源站。
   final Map<String, _SearchCacheEntry> _cache = {};
   final Map<String, int> _avgLatencyMs = {};
+
+  /// 关键词级聚合缓存（见 [_queryCacheTtl]）。
+  final Map<String, _QueryCacheEntry> _queryCache = {};
 
   /// 搜索代际号：`search()` 每调用一次自增，旧代际的结果一律丢弃。
   int _generation = 0;
@@ -63,7 +77,10 @@ class SearchService {
 
   void cancelActiveRound() => _cancelActiveRound?.call();
 
-  void clearCache() => _cache.clear();
+  void clearCache() {
+    _cache.clear();
+    _queryCache.clear();
+  }
 
   /// [sites] 应是已按当前运行时就绪情况筛过的可用站点（见 `AppState.usableSites`）。
   ///
@@ -104,12 +121,25 @@ class SearchService {
     var closed = false;
     Timer? emitTimer;
     Timer? budgetTimer;
+    Timer? tailTimer;
     controller.onCancel = () {
       cancelled = true;
       emitTimer?.cancel();
       budgetTimer?.cancel();
+      tailTimer?.cancel();
       sourceService.cancelSearchRound(generation);
     };
+    // 关键词级聚合缓存命中：直接回放上一轮的最终结果（finished），不再打源站。
+    final queryKey = '$query\u0000${usable.map((s) => s.key).join(',')}';
+    final cachedRound = _queryCache[queryKey];
+    if (cachedRound != null) {
+      if (DateTime.now().difference(cachedRound.at) < _queryCacheTtl) {
+        controller.add(cachedRound.progress);
+        controller.close();
+        return controller.stream;
+      }
+      _queryCache.remove(queryKey);
+    }
     if (query.isEmpty || usable.isEmpty) {
       controller.add(
         SearchProgress(
@@ -130,6 +160,20 @@ class SearchService {
     final perSource = <SearchPerSource>[];
     final sourceItems = <String, List<VodItem>>{};
     var done = 0;
+    // 尾部收口用：快源（CMS 等）与慢源（type=3）各自的总数 / 已完成数。
+    var fastTotal = 0;
+    var fastDone = 0;
+    var slowTotal = 0;
+    var slowDone = 0;
+    // 关键词级缓存只存「干净」的一轮：有源失败 / 被跳过 / 超时收口都不存，
+    // 否则重搜会一直回放旧结果，熔断恢复与零结果探测就永远等不到。
+    var anyFailed = false;
+    var anySkipped = false;
+    // 相关度分只跟片名有关：每次上屏都对全部条目重算，源多时是明显的 CPU 热点
+    // （低端安卓 / TV 上每次 emit 都掉帧）。按片名缓存一次即可。
+    final scores = <String, int>{};
+    int scoreOf(String name) =>
+        scores.putIfAbsent(name, () => searchTitleScore(query, name));
 
     void absorb(VodItem item) {
       // 结构化过滤（year / type / area / 排除词）在 `run()` 里对 rawItems 做过；
@@ -153,8 +197,7 @@ class SearchService {
     List<VodItem> rankItems(List<VodItem> out) {
       // 相关度优先：名称完全一致 > 前缀 > 包含 > 模糊相似；同级再按源类型。
       final ranked = [
-        for (final item in out)
-          (item: item, score: searchTitleScore(query, item.name)),
+        for (final item in out) (item: item, score: scoreOf(item.name)),
       ];
       ranked.sort((a, b) {
         final byScore = b.score.compareTo(a.score);
@@ -205,25 +248,32 @@ class SearchService {
 
     void emit({required bool finished, bool timedOut = false}) {
       if (stale() || closed) return;
-      if (finished) budgetTimer?.cancel();
-      controller.add(
-        SearchProgress(
-          items: snapshot(),
-          allItems: allSnapshot(),
-          perSource: List.of(perSource),
-          sourceItems: Map<String, List<VodItem>>.from(sourceItems),
-          done: done,
-          total: usable.length,
-          finished: finished,
-          timedOut: timedOut,
-          filterSummary: parsed.filterSummary,
-        ),
+      if (finished) {
+        budgetTimer?.cancel();
+        tailTimer?.cancel();
+      }
+      final progress = SearchProgress(
+        items: snapshot(),
+        allItems: allSnapshot(),
+        perSource: List.of(perSource),
+        sourceItems: Map<String, List<VodItem>>.from(sourceItems),
+        done: done,
+        total: usable.length,
+        finished: finished,
+        timedOut: timedOut,
+        filterSummary: parsed.filterSummary,
       );
+      controller.add(progress);
       if (finished) {
         closed = true;
         // 本轮的全部耗时已经齐了，交给上层落盘，下次启动沿用学到的顺序。
         // 只在这一轮仍然有效时回调：被取消 / 换代的那轮不写盘。
-        if (!stale()) onRoundFinished?.call();
+        if (!stale()) {
+          onRoundFinished?.call();
+          if (query.isNotEmpty && !timedOut && !anyFailed && !anySkipped) {
+            _rememberQuery(queryKey, progress);
+          }
+        }
         unawaited(controller.close());
       }
     }
@@ -237,6 +287,20 @@ class SearchService {
       } else {
         emitTimer = Timer(_emitInterval, () => emit(finished: false));
       }
+    }
+
+    /// 尾部收口：结果够用、且只剩慢源时，再等 [_tailGrace] 就收口。
+    void maybeStartTailTimer() {
+      if (tailTimer != null || closed || stale()) return;
+      if (merged.length < _tailMinResults) return;
+      if (fastDone < fastTotal) return;
+      if (slowDone >= slowTotal) return;
+      tailTimer = Timer(_tailGrace, () {
+        if (stale() || closed) return;
+        AppLog.i('search', '结果已够用且只剩慢源，${_tailGrace.inSeconds}s 后收口（剩余源不再等待）');
+        sourceService.cancelSearchRound(generation);
+        emit(finished: true, timedOut: true);
+      });
     }
 
     Future<void> run(SourceBean site) async {
@@ -274,11 +338,18 @@ class SearchService {
             // 的关键词，污染熔断器会让该源在后续正常搜索里被误判为冷却中。
             if (e is! SearchCancelledException && !stale()) {
               breaker.recordFailure(healthKey, e);
+              anyFailed = true;
               onHealthChanged?.call();
             }
             rethrow;
           }
           breaker.recordSuccess(healthKey);
+          // 熔断只管失败；「成功但 0 条」单独记账，长期零结果的源后续会被跳过。
+          if (rawItems.isEmpty) {
+            breaker.recordEmpty(healthKey);
+          } else {
+            breaker.recordHit(healthKey);
+          }
           onHealthChanged?.call();
           _remember(cacheKey, rawItems);
         }
@@ -355,7 +426,13 @@ class SearchService {
       } finally {
         if (!stale()) {
           done++;
+          if (site.type == 3) {
+            slowDone++;
+          } else {
+            fastDone++;
+          }
           scheduleEmit();
+          maybeStartTailTimer();
         }
       }
     }
@@ -366,6 +443,24 @@ class SearchService {
     for (final site in usable) {
       final key = healthKeyOf(site);
       if (breaker.isAvailable(key)) {
+        // 长期「成功但 0 条」的源：隔几轮放行一次探测，其余轮次直接跳过。
+        if (breaker.shouldSkipAsEmpty(key)) {
+          perSource.add(
+            SearchPerSource(
+              key: site.key,
+              name: site.displayName,
+              status: 'error',
+              error:
+                  '长期无结果，暂时跳过（每 ${SourceCircuitBreaker.emptyProbeEvery} '
+                  '次搜索探测一次）',
+              ms: 0,
+            ),
+          );
+          sourceItems[site.key] = const <VodItem>[];
+          done++;
+          anySkipped = true;
+          continue;
+        }
         available.add(site);
         continue;
       }
@@ -381,6 +476,7 @@ class SearchService {
       );
       sourceItems[site.key] = const <VodItem>[];
       done++;
+      anySkipped = true;
     }
     if (available.isEmpty) {
       emit(finished: true);
@@ -408,6 +504,8 @@ class SearchService {
       available.where((s) => s.type == 3),
       jarLast: true,
     );
+    fastTotal = cmsSites.length;
+    slowTotal = spiderSites.length;
 
     // CMS 与蜘蛛各自独立并发。
     // CMS 16 个 worker：只是一次 HTTP GET，瓶颈在源站。
@@ -518,6 +616,22 @@ class SearchService {
     _cache[key] = _SearchCacheEntry(DateTime.now(), items);
   }
 
+  /// 记住一轮的最终合并结果（关键词级缓存）。
+  void _rememberQuery(String key, SearchProgress progress) {
+    if (_queryCache.length >= _queryCacheMax && !_queryCache.containsKey(key)) {
+      String? oldestKey;
+      DateTime? oldestAt;
+      for (final entry in _queryCache.entries) {
+        if (oldestAt == null || entry.value.at.isBefore(oldestAt)) {
+          oldestAt = entry.value.at;
+          oldestKey = entry.key;
+        }
+      }
+      if (oldestKey != null) _queryCache.remove(oldestKey);
+    }
+    _queryCache[key] = _QueryCacheEntry(DateTime.now(), progress);
+  }
+
   VodItem _copyItem(VodItem item, {String? pic, int? sameFromOtherSources}) =>
       VodItem(
         id: item.id,
@@ -542,4 +656,11 @@ class _SearchCacheEntry {
 
   final DateTime at;
   final List<VodItem> items;
+}
+
+class _QueryCacheEntry {
+  const _QueryCacheEntry(this.at, this.progress);
+
+  final DateTime at;
+  final SearchProgress progress;
 }

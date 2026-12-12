@@ -7,11 +7,13 @@ import 'package:flutter/material.dart';
 import '../../app.dart';
 import '../../models/site_config.dart';
 import '../../models/vod.dart';
+import '../../services/home_cache.dart';
 import '../../services/jar_spider/spider_failure.dart';
 import '../../services/quotes/movie_quotes.dart';
 import '../../state/app_state.dart';
 import '../detail_opener.dart';
 import '../pages/detail_page.dart';
+import '../spider_action_opener.dart';
 import '../widgets/drive_config_sheet.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/glass.dart';
@@ -54,6 +56,14 @@ class _HomePageState extends State<HomePage> {
   /// 加载超过几秒后显示「首次转换 / 解包」提示，避免只看到骨架屏。
   Timer? _slowTimer;
   bool _slowLoading = false;
+
+  /// 已用缓存内容渲染首页、后台刷新还没回来。
+  ///
+  /// 这时不再显示骨架屏（已有内容可看），只在网格上方挂一条「正在更新」。
+  bool _revalidating = false;
+
+  /// 配置源（云盘配置 / 配置中心）拉不到原生首页时，回落到宿主自建的网盘面板。
+  bool _driveConfigFallback = false;
 
   /// 站点 / 分类切换后，旧请求的结果直接丢弃。
   int _loadSeq = 0;
@@ -187,28 +197,11 @@ class _HomePageState extends State<HomePage> {
     final app = AppScope.of(context);
     final site = app.activeSite;
     _folders.clear();
-    // 网盘配置源返回的是 Android 操作项，桌面端直接展示宿主自己的登录面板，
-    // 不再拉起蜘蛛（部分壳类在桌面端会卡在解包/初始化，首页永远等不到结果）。
-    if (site != null && isDriveConfigSource(site)) {
-      _loadSeq++;
-      _stopSlowHint();
-      setState(() {
-        _loadedSiteKey =
-            '${app.activeProfileId ?? ''}|${site.key}|${_filterSignature(app)}';
-        _data = null;
-        _items.clear();
-        _hidden = 0;
-        _loading = false;
-        _loadingMore = false;
-        _slowLoading = false;
-        _error = null;
-        _tid = null;
-        _pg = 1;
-        _hasMore = false;
-        _pageInput.text = '1';
-      });
-      return;
-    }
+    // 配置源优先走源自己的首页（原生配置中心：条目带 action → 蜘蛛返回 web 页面）。
+    // 拉不到（超时 / 报错 / 没有任何条目）才回落到宿主自建的网盘面板 ——
+    // 部分加固壳在桌面端会卡在解包 / 初始化，首页永远等不到结果。
+    final configSource = site != null && isDriveConfigSource(site);
+    if (configSource) _driveConfigFallback = false;
     if (site == null) {
       _loadSeq++;
       _stopSlowHint();
@@ -221,6 +214,7 @@ class _HomePageState extends State<HomePage> {
         _loading = false;
         _loadingMore = false;
         _slowLoading = false;
+        _revalidating = false;
         _error = null;
         _tid = null;
         _pg = 1;
@@ -236,6 +230,7 @@ class _HomePageState extends State<HomePage> {
       _loading = true;
       _loadingMore = false;
       _slowLoading = false;
+      _revalidating = false;
       _error = null;
       _tid = null;
       _filters = {};
@@ -245,11 +240,65 @@ class _HomePageState extends State<HomePage> {
       _items.clear();
       _hidden = 0;
     });
-    _startSlowHint();
+    // JAR 源冷启动要十几秒到几分钟：先把上次成功的首页内容顶上，后台照常请求，
+    // 回来后整页替换并写盘。CMS / JS / PY 源本来就快，不走缓存。
+    final cacheKey = site.isJarSpider
+        ? homeCacheKey(profileId: app.activeProfileId ?? '', site: site)
+        : null;
+    if (cacheKey != null) {
+      final text = await homeCacheRead(cacheKey);
+      if (!mounted || seq != _loadSeq) return;
+      final cached = text == null
+          ? null
+          : decodeHomeCache(
+              text,
+              nowMs: DateTime.now().millisecondsSinceEpoch,
+            )?.result;
+      if (cached != null && cached.items.isNotEmpty) {
+        final visible = _visibleItems(app, cached.items);
+        final classes = _visibleClasses(app, cached.classes);
+        _stopSlowHint();
+        setState(() {
+          _data = CmsResult(
+            classes: classes,
+            items: visible,
+            page: cached.page,
+            pagecount: cached.pagecount,
+            total: cached.total,
+            homeFallback: cached.homeFallback,
+          );
+          _items
+            ..clear()
+            ..addAll(visible);
+          _hidden = cached.items.length - visible.length;
+          _revalidating = true;
+        });
+      }
+    }
+    if (!_revalidating) _startSlowHint();
     try {
+      final jar = app.sourceService.jar;
+      if (jar.supportsAListLogin(site)) {
+        final ready = await jar.prepareAListLogin(site, (origin) async {
+          if (!mounted || seq != _loadSeq) return null;
+          return _showAListLogin(origin);
+        });
+        if (!mounted || seq != _loadSeq) return;
+        if (!ready) {
+          _stopSlowHint();
+          setState(() {
+            _loading = false;
+            _slowLoading = false;
+            _error = '已取消AList登录';
+          });
+          return;
+        }
+      }
       final result = await app.sourceService
           .home(site)
-          .timeout(_loadTimeout(site));
+          .timeout(
+            configSource ? const Duration(seconds: 12) : _loadTimeout(site),
+          );
       if (!mounted || seq != _loadSeq) return;
       _stopSlowHint();
       final visible = _visibleItems(app, result.items);
@@ -269,24 +318,131 @@ class _HomePageState extends State<HomePage> {
         _hidden = result.items.length - visible.length;
         _loading = false;
         _slowLoading = false;
+        _revalidating = false;
       });
+      if (configSource && result.items.isEmpty && result.classes.isEmpty) {
+        _showDriveConfigFallback(app, site);
+        return;
+      }
+      if (cacheKey != null && result.items.isNotEmpty) {
+        unawaited(
+          homeCacheWrite(
+            cacheKey,
+            encodeHomeCache(
+              result,
+              savedAtMs: DateTime.now().millisecondsSinceEpoch,
+            ),
+          ),
+        );
+      }
     } on TimeoutException {
       if (!mounted || seq != _loadSeq) return;
+      if (configSource) {
+        _showDriveConfigFallback(app, site);
+        return;
+      }
       _stopSlowHint();
       setState(() {
         _loading = false;
         _slowLoading = false;
+        _revalidating = false;
         _error = _timeoutMessage(site);
       });
     } catch (e) {
       if (!mounted || seq != _loadSeq) return;
+      if (configSource) {
+        _showDriveConfigFallback(app, site);
+        return;
+      }
       _stopSlowHint();
       setState(() {
         _loading = false;
         _slowLoading = false;
-        _error = classifySpiderFailure(e).message;
+        _revalidating = false;
+        _error =
+            app.sourceService.jar.supportsAListLogin(site) &&
+                e is SourceException
+            ? e.message
+            : classifySpiderFailure(e).message;
       });
     }
+  }
+
+  /// 配置源拉不到原生首页：清空列表，build 里改渲染宿主自建的网盘面板。
+  void _showDriveConfigFallback(AppState app, SourceBean site) {
+    _loadSeq++;
+    _stopSlowHint();
+    setState(() {
+      _driveConfigFallback = true;
+      _loadedSiteKey =
+          '${app.activeProfileId ?? ''}|${site.key}|${_filterSignature(app)}';
+      _data = null;
+      _items.clear();
+      _hidden = 0;
+      _loading = false;
+      _loadingMore = false;
+      _slowLoading = false;
+      _revalidating = false;
+      _error = null;
+      _tid = null;
+      _pg = 1;
+      _hasMore = false;
+      _pageInput.text = '1';
+    });
+  }
+
+  Future<Map<String, String>?> _showAListLogin(String origin) {
+    var username = '';
+    var password = '';
+    return showDialog<Map<String, String>>(
+      context: context,
+      builder: (context) {
+        void submit() =>
+            Navigator.of(context)
+                .pop({'username': username, 'password': password});
+
+        return AlertDialog(
+          scrollable: true,
+          title: const Text('登录 AList'),
+          content: SizedBox(
+            width: 320,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  origin,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 20),
+                TextField(
+                  autofocus: true,
+                  decoration: const InputDecoration(labelText: '用户名'),
+                  textInputAction: TextInputAction.next,
+                  onChanged: (value) => username = value,
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  decoration: const InputDecoration(labelText: '密码'),
+                  obscureText: true,
+                  onChanged: (value) => password = value,
+                  onSubmitted: (_) => submit(),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('取消'),
+            ),
+            FilledButton(onPressed: submit, child: const Text('登录')),
+          ],
+        );
+      },
+    );
   }
 
   /// 加载分类页。[append] 为 true 时按瀑布模式追加下一页，否则按指定页码整页替换。
@@ -317,6 +473,7 @@ class _HomePageState extends State<HomePage> {
         _loading = true;
         _loadingMore = false;
         _slowLoading = false;
+        _revalidating = false;
         _error = null;
       }
       _tid = tid;
@@ -474,7 +631,7 @@ class _HomePageState extends State<HomePage> {
 
     final site = app.activeSite;
     // 网盘配置源不依赖 JVM / 蜘蛛：即使加固壳解包失败也先给出宿主的登录面板。
-    if (site != null && isDriveConfigSource(site)) {
+    if (site != null && isDriveConfigSource(site) && _driveConfigFallback) {
       return LayoutBuilder(
         builder: (context, constraints) {
           final isNarrow = constraints.maxWidth < 720;
@@ -505,7 +662,14 @@ class _HomePageState extends State<HomePage> {
                         constraints: const BoxConstraints(maxWidth: 760),
                         child: Padding(
                           padding: const EdgeInsets.fromLTRB(18, 8, 18, 32),
-                          child: DriveConfigPanel(app: app, site: site),
+                          child: DriveConfigPanel(
+                            app: app,
+                            site: site,
+                            classNames: [
+                              for (final c in _data?.classes ?? const [])
+                                c.name,
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -589,6 +753,7 @@ class _HomePageState extends State<HomePage> {
                           onImport: () => _showImport(context),
                           onPickSource: () => showSourcePicker(context),
                           hidden: _hidden,
+                          isNarrow: isNarrow,
                         ),
                       ),
                     ),
@@ -668,7 +833,7 @@ class _HomePageState extends State<HomePage> {
                           ),
                         ),
                       ),
-                    if (_loading) ...[
+                    if (_loading && !_revalidating) ...[
                       SliverToBoxAdapter(
                         child: Padding(
                           padding: EdgeInsets.fromLTRB(
@@ -728,7 +893,42 @@ class _HomePageState extends State<HomePage> {
                               : '换一个站点或分类看看',
                         ),
                       )
-                    else
+                    else ...[
+                      if (_revalidating)
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: EdgeInsets.fromLTRB(
+                              isNarrow ? 18 : 28,
+                              0,
+                              isNarrow ? 18 : 28,
+                              10,
+                            ),
+                            child: Row(
+                              children: [
+                                const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    '正在更新「${site.displayName}」的最新内容…',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.labelMedium
+                                        ?.copyWith(
+                                          color: theme.colorScheme.onSurface
+                                              .withValues(alpha: 0.6),
+                                        ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
                       SliverPadding(
                         padding: EdgeInsets.fromLTRB(
                           isNarrow ? 18 : 28,
@@ -753,6 +953,7 @@ class _HomePageState extends State<HomePage> {
                           }, childCount: _items.length),
                         ),
                       ),
+                    ],
                     if (!_loading && _items.isNotEmpty && _tid != null)
                       SliverToBoxAdapter(
                         child: Padding(
@@ -874,17 +1075,28 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  void _openDetail(BuildContext context, VodItem item) {
+  Future<void> _openDetail(BuildContext context, VodItem item) async {
     if (item.isFolder) {
       _enterFolder(item);
       return;
     }
+    // 条目带 action：走 TVBox 原生配置中心（蜘蛛返回 web 页面 / msg 提示）。
+    if (await tryHandleSpiderAction(context, item)) return;
+    if (!context.mounted) return;
     final app = AppScope.of(context);
-    // 云盘配置源返回的是「登入 / 清除 / 排序 / 授权」这类操作项，没有影片详情；
-    // 直接换成宿主的网盘登录面板，否则点进去只有一段说明。
+    // 源没有实现 action（或调用失败）时，云盘配置源的操作项仍回落到宿主自己的
+    // 网盘登录面板，否则点进去只有一段说明。
     final configSite = _driveConfigSite(app, item);
     if (configSite != null) {
-      unawaited(showDriveConfigActionSheet(context, app, item, configSite));
+      unawaited(
+        showDriveConfigActionSheet(
+          context,
+          app,
+          item,
+          configSite,
+          classNames: [for (final c in _data?.classes ?? const []) c.name],
+        ),
+      );
       return;
     }
     // 豆瓣/豆豆片单这类推荐源只有推荐数据（详情为空、没有可播线路），
@@ -942,12 +1154,16 @@ class _Header extends StatefulWidget {
     required this.onImport,
     required this.onPickSource,
     this.hidden = 0,
+    this.isNarrow = false,
   });
   final VoidCallback onImport;
   final VoidCallback onPickSource;
 
   /// 本页被内容过滤隐藏的条数；0 时不显示提示。
   final int hidden;
+
+  /// 窄屏（< 720）：搜索框收成站点行右侧的图标，点击展开成整行。
+  final bool isNarrow;
 
   @override
   State<_Header> createState() => _HeaderState();
@@ -962,8 +1178,64 @@ class _HeaderState extends State<_Header> {
   late int _quoteIndex = _random.nextInt(_quotes.length);
   Timer? _quoteTimer;
   bool _quotesRequested = false;
+
+  /// 「仅搜索当前站点」输入框：回车后跳到搜索页并锁定当前站点。
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
+  bool _searchExpanded = false;
+
+  /// 当前站点是否可搜索：不可搜索时输入框置灰并说明原因。
+  bool _canSearchSite(SourceBean? site) => site != null && site.searchable == 1;
+
+  void _submitSiteSearch(AppState app) {
+    final site = app.activeSite;
+    final keyword = _searchController.text.trim();
+    if (site == null || keyword.isEmpty) return;
+    if (!_canSearchSite(site)) return;
+    _searchFocus.unfocus();
+    // 锁定当前站点：搜索页只查它，不会退化成全源搜索。
+    app.requestSearch(keyword, siteKey: site.key);
+    _searchController.clear();
+    if (widget.isNarrow && _searchExpanded) {
+      setState(() => _searchExpanded = false);
+    }
+  }
+
+  Widget _siteSearchField(AppState app, SourceBean? site) {
+    final theme = Theme.of(context);
+    final enabled = _canSearchSite(site);
+    final siteName = site?.displayName ?? '';
+    return Tooltip(
+      message: enabled ? '仅搜索「$siteName」' : '当前站点不支持搜索',
+      child: TextField(
+        controller: _searchController,
+        focusNode: _searchFocus,
+        enabled: enabled,
+        style: theme.textTheme.bodySmall,
+        textInputAction: TextInputAction.search,
+        onSubmitted: (_) => _submitSiteSearch(app),
+        decoration: InputDecoration(
+          isDense: true,
+          hintText: enabled ? '搜索「$siteName」' : '当前站点不支持搜索',
+          prefixIcon: const Icon(Icons.search_rounded, size: 18),
+          prefixIconConstraints: const BoxConstraints(
+            minWidth: 34,
+            minHeight: 34,
+          ),
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 12,
+            vertical: 10,
+          ),
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(999)),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(999),
+            borderSide: BorderSide(color: theme.dividerColor),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -1188,6 +1460,37 @@ class _HeaderState extends State<_Header> {
                 ],
               ),
             ),
+            // 宽屏：站点行右侧直接放「仅搜索当前站点」输入框。
+            if (!widget.isNarrow) ...[
+              const SizedBox(width: 12),
+              SizedBox(width: 280, child: _siteSearchField(app, site)),
+            ] else ...[
+              // 窄屏：收成图标，点击展开成下面的一整行。
+              const SizedBox(width: 4),
+              IconButton(
+                tooltip: _canSearchSite(site) ? '仅搜索当前站点' : '当前站点不支持搜索',
+                onPressed: _canSearchSite(site)
+                    ? () {
+                        setState(() => _searchExpanded = !_searchExpanded);
+                        if (_searchExpanded) {
+                          WidgetsBinding.instance.addPostFrameCallback((_) {
+                            if (mounted) _searchFocus.requestFocus();
+                          });
+                        }
+                      }
+                    : null,
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints.tightFor(
+                  width: 36,
+                  height: 36,
+                ),
+                padding: EdgeInsets.zero,
+                icon: Icon(
+                  _searchExpanded ? Icons.close_rounded : Icons.search_rounded,
+                  size: 20,
+                ),
+              ),
+            ],
             // 台词轮换关掉后导入按钮留在这条站点行，靠右和下面的筛选按钮同列。
             if (!app.showMovieQuotes) ...[
               const SizedBox(width: 8),
@@ -1205,38 +1508,10 @@ class _HeaderState extends State<_Header> {
             ],
           ],
         ),
-        const SizedBox(height: 12),
-        SizedBox(
-          height: 44,
-          child: TextField(
-            controller: _searchController,
-            focusNode: _searchFocus,
-            textInputAction: TextInputAction.search,
-            onSubmitted: (_) => _submitSearch(app),
-            decoration: InputDecoration(
-              hintText: '搜索影视、演员或 关键词@源名',
-              prefixIcon: const Icon(Icons.search_rounded, size: 20),
-              suffixIcon: IconButton(
-                tooltip: '搜索',
-                onPressed: () => _submitSearch(app),
-                icon: const Icon(Icons.arrow_forward_rounded, size: 18),
-              ),
-              isDense: true,
-              filled: true,
-              fillColor: theme.colorScheme.surfaceContainerHighest.withValues(
-                alpha: 0.45,
-              ),
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 14,
-                vertical: 10,
-              ),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(14),
-                borderSide: BorderSide.none,
-              ),
-            ),
-          ),
-        ),
+        if (widget.isNarrow && _searchExpanded) ...[
+          const SizedBox(height: 10),
+          _siteSearchField(app, site),
+        ],
       ],
     );
   }

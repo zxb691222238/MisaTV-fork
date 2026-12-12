@@ -4,6 +4,40 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kniephos/services/drive/drive_ext.dart';
 
 void main() {
+  group('alistLoginOrigin', () {
+    test('忽略全局配置并识别同站点的多个驱动', () {
+      final ext = jsonEncode([
+        {'type': 'global', 'syncWatch': true},
+        {'server': 'https://alist.example/library'},
+        {'server': 'https://alist.example:443/series'},
+      ]);
+      expect(alistLoginOrigin(ext), 'https://alist.example');
+    });
+
+    test('全局配置不掩盖无效或多站点的驱动', () {
+      for (final drives in [
+        [],
+        [
+          {'name': 'missing server'},
+        ],
+        [
+          {'server': 'https://alist.example'},
+          {'server': 'https://another.example'},
+        ],
+      ]) {
+        expect(
+          alistLoginOrigin(
+            jsonEncode([
+              {'type': 'global'},
+              ...drives,
+            ]),
+          ),
+          isNull,
+        );
+      }
+    });
+  });
+
   group('enrichSpiderExt', () {
     test('注入 provider 键（含 115 / bili）', () {
       final out = enrichSpiderExt(jsonEncode({'n': '哔哩合集'}), const {

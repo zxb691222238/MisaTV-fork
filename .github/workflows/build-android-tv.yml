@@ -198,13 +198,13 @@ jobs:
       - name: Rename APK
         run: |
           cp build/app/outputs/flutter-apk/app-tv-release.apk \
-             build/app/outputs/flutter-apk/MisaTV-TV-arm64.apk
+             build/app/outputs/flutter-apk/MisaTV-1.6.0-TV-arm64.apk
 
       - name: Upload TV APK
         uses: actions/upload-artifact@v4
         with:
           name: misatv-android-tv
-          path: build/app/outputs/flutter-apk/MisaTV-TV-arm64.apk
+          path: build/app/outputs/flutter-apk/MisaTV-1.6.0-TV-arm64.apk
           if-no-files-found: error
           retention-days: 30
 
@@ -216,5 +216,5 @@ jobs:
         run: |
           tag="${{ github.event.release.tag_name }}"
           gh release upload "$tag" \
-            build/app/outputs/flutter-apk/MisaTV-TV-arm64.apk \
+            build/app/outputs/flutter-apk/MisaTV-1.6.0-TV-arm64.apk \
             --repo "${{ github.repository }}" --clobber

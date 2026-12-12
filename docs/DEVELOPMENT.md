@@ -312,6 +312,34 @@ jar 系蜘蛛**不读 `ext` 里的网盘凭据**，必须由应用主动落盘�
 3. **`115` 与 `quark` / `uc` / `baidu` 一样是硬门槛**：确认访客态后要从 `driveTokens` 里过滤掉，
    否则蜘蛛拿半个会话去取流只回空数据。
 
+## 网盘免登录直链（游客态，默认关）
+
+功能页「网盘免登录直链」开关（`PlayerSettings.driveGuestLinks`，默认关）。开启后，
+没绑夸克 / UC 账号、或账号链路解链失败时，改用**游客态**取链：全程不带任何 Cookie，
+只读分享、不转存、不写用户网盘。实现：`lib/services/drive/quark_guest.dart` /
+`uc_guest.dart`（公共件 `drive_guest.dart`），接线在 `JarSpiderService.resolveGuestDrivePlay`、
+中继 `do=pan` 与「推送网盘分享链接」。
+
+| 环节 | 夸克 | UC |
+| --- | --- | --- |
+| token / detail | `drive-pc.quark.cn`（`pr=ucpro&fr=pc`，浏览器 UA） | `pc-api.uc.cn`（`pr=UCBrowser&fr=pc`，UC 客户端 UA） |
+| 直链 | `drive.quark.cn` 的 `share/sharepage/rich_text/preview`（`fr=h5`，Referer/Origin `vt.quark.cn`，`x-clouddrive-st: null`）；失败回退三组 `video/preview` | `file/download?pr=UCBrowser&fr=wechat`（字段 `fids_token`）；失败回退 `fr=pc` 与 `fid_token_list` |
+| 播放头 | 游客 UA，**不带 Cookie、不带 Referer** | UC 客户端 UA + `Referer: https://drive.uc.cn/`，**不带 Cookie** |
+
+不能退回的约束：
+
+1. **播放请求头绝不能带账号 Cookie**。中继靠 `playUrl(guest: true)` 打的 `ng=1`
+   标记跳过 provider Cookie 注入与播放期 Cookie 会话；`PlayResult.guest` 一路传到
+   `AppState.preparePlay`。漏掉任何一环，CDN 直接 403。
+2. **游客直链只做兜底**。已绑账号时夸克仍优先走蜘蛛多线程 `/chunk` 代理；
+   只有「没绑账号」或「账号解链失败」才试游客。
+3. **失败要进会话级负缓存**（`_guestDriveDead`）：游客接口无 SLA，同一份分享参数
+   失败一次后再打只会再失败一次。
+4. **游客直链限速更狠**（单连接可能只有 100KB/s 级），中继 Range 夹取仍按 host 生效；
+   大文件缓冲严重属预期，不是 bug。
+5. 游客接口无保障（可能改签名、失效、限频），所以默认关闭、不做自动回退。
+   单测：`test/drive_guest_test.dart`（假传输层覆盖 token/detail/直链/回退/护栏）。
+
 ## 底部导航与「功能」页
 
 常规外壳（`AppShell`）与沉浸外壳（`ImmersiveShell`，TV 版也走它）共用同一组
@@ -400,6 +428,12 @@ jar 系蜘蛛**不读 `ext` 里的网盘凭据**，必须由应用主动落盘�
    base64url 编码进去（`MISAURL1:` 前缀）。超过 `maxEncodedLength`（900）
    就放弃自动分发并提示房主手动发，绝不截断。**这是有意借道，不是协议用法**，
    服务端若限制该字段长度需改用带外传递。
+8. **必须由服务层保活上报 `State`。** 实测官方服务器约 13 秒收不到 `State`
+   就会把客户端移出房间（TCP 连接还在，房间里已经没有我们了），表现正是
+   「进房后很快自动退出」。播放器在播时每 1.5 秒自己上报；没在播（房主只
+   建房、观众等房主）时由 `WatchPartyService` 的 2 秒定时器补上，且**不带
+   doSeek**，免得把别人拽走。收到服务器下发的「自己 left」事件要直接退出并
+   给出原因，不能留一个看起来还在、其实已经死了的房间。
 
 局域网一侧的清理：`PartyRoom` 与 `LanServer` 的 `/party` 端点已删除，
 `/ping` 的 `party` 字段固定为 `false`。不要为了「兼容旧版本」把它加回来 ——
@@ -449,8 +483,8 @@ FlowReceiver（启动时全局安装，走 appNavigatorKey）
 启动后 `UpdateGate` 会请求 GitHub 的 `/releases/latest`，只有远端版本高于
 `kAppVersion`（`lib/core/app_version.dart`，与 `pubspec.yaml` 的 `version` 保持一致，
 有测试守护）才弹窗，三个按钮分别是【下载】（按当前平台精确挑选 Release 资产：安卓全功能版
-选 `MisaTV-android-arm64.apk`，TV 版选 `MisaTV-TV-arm64.apk`，Windows 选
-`MisaTV-windows-x64.zip`，macOS 选 `MisaTV-macos-arm64.zip`；Linux 仅选择明确标注
+选 `MisaTV-1.6.0-android-arm64.apk`，TV 版选 `MisaTV-1.6.0-TV-arm64.apk`，Windows 选
+`MisaTV-1.6.0-windows-x64.zip`，macOS 选 `MisaTV-1.6.0-macos-arm64.zip`；Linux 仅选择明确标注
 Linux 的资产。没有匹配资产就打开发布页，绝不回退下载其他平台的包）、【网盘下载】
 （123 云盘固定地址）、【稍后提醒】（什么都不持久化，所以下次启动还会再弹）。安卓下载完成后
 按钮变为【安装更新】，通过 `FileProvider` 调起系统安装器；首次安装未知来源应用时会先打开
@@ -537,6 +571,25 @@ CI 里依次做：裁字体 → 构建 → 校验签名（必须是正式 keysto
 没有 `assets/jvm` / `assets/aria2`**（裁剪生效）→ 打印体积 → 上传。
 
 签名 secret 与全功能版共用同一套（`ANDROID_KEYSTORE_BASE64` 等 4 个）。
+
+## 安卓视频输出：SurfaceView（不要回退纹理）
+
+点播（`player_page.dart`）与直播（`live_player_page.dart`）在安卓上都用
+`VideoViewType.platformView` 创建控制器，视频由 **SurfaceView** 输出；
+fvp 与官方 ExoPlayer 实现都支持这个 viewType。
+
+原因：默认的纹理模式（`textureView`）要把每一帧经 ImageReader 拷进 Flutter 的
+GPU 管线，与 UI 合成不同步 —— 帧率被 UI 渲染拖低，画面还会撕裂。SurfaceView 有
+独立显示层，由 SurfaceFlinger 按屏幕刷新直接合成，帧率与显示同步、不撕裂。
+
+两条不能退回的约束：
+
+1. **不要为了「兼容」改回纹理**。fvp 侧要求 SurfaceView 走混合合成
+   （`initExpensiveAndroidView`），位置与层级它已经处理好了；改回纹理等于把
+   掉帧与撕裂一起带回来。
+2. **视频外面不要长期套变换层**。全屏过渡的 `Transform.scale` 只在动画进行中
+   （`_fsAnim.value < 1`）才包，静止时 scale 恒为 1.0 直接透传 —— 平台视图被
+   套变换会多一层 mutator。
 
 ## Android APK 体积
 

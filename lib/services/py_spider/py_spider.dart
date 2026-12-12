@@ -214,6 +214,13 @@ class PySpiderService {
     return text;
   }
 
+  /// 调用蜘蛛的 `action`（TVBox 配置中心 / 扫码登录入口），返回原始 JSON。
+  Future<String> action(SourceBean site, String action) async {
+    final text = await _invoke(site, 'action', [action]);
+    _throwIfError(text);
+    return text;
+  }
+
   /// 调用蜘蛛的 localProxy(param)：直播频道地址多为 `/proxy?do=py&...`，
   /// 由蜘蛛在点击时返回 302 Location（动态签名 / 授权）。
   Future<SpiderProxyResult> proxy(
