@@ -27,6 +27,7 @@ import '../../models/site_config.dart';
 import '../../models/user_data.dart';
 import '../../models/vod.dart';
 import '../../models/video_download.dart';
+import '../widgets/app_title_bar.dart';
 import '../widgets/danmaku_overlay.dart';
 import '../widgets/hover_marquee_text.dart';
 import '../widgets/hyms_captcha_dialog.dart';
@@ -54,6 +55,7 @@ import '../../services/relay/local_relay.dart';
 import '../../services/relay/play_seek_probe.dart';
 import '../../services/relay/play_speed_meter.dart';
 import '../../services/jar_spider/hyms_native.dart';
+import '../../services/jar_spider_service.dart';
 import '../../services/mpv_extension.dart';
 import '../../services/play_page_unwrap.dart';
 import '../../services/danmaku/danmaku_endpoints.dart';
@@ -431,6 +433,7 @@ class _PlayerPageState extends State<PlayerPage>
 
   /// 静音前的音量，取消静音时恢复。
   double _lastVolume = 1.0;
+  bool _avfilterActive = false;
   int _openSeq = 0;
 
   /// 光标自动隐藏的计时器（只负责光标）。
@@ -715,7 +718,7 @@ class _PlayerPageState extends State<PlayerPage>
     );
     _rate = _app.playerSettings.speed;
     _fit = normalizePlayerFit(_app.playerSettings.fit);
-    _volume = _app.playerSettings.volume.clamp(0.0, 1.0).toDouble();
+    _volume = _app.playerSettings.volume.clamp(0.0, 2.0).toDouble();
     if (_volume > 0.001) _lastVolume = _volume;
     _danmakuEnabled = _app.danmakuSettings.enabled;
     // 「详情」开关跨启动记忆：上次开着就继续开，关掉也保持关闭。
@@ -1155,7 +1158,7 @@ class _PlayerPageState extends State<PlayerPage>
     //   「明明已经切过去了，还要再黑屏 8 秒」。
     if (!_deadControllerPending) {
       try {
-        await old?.dispose().timeout(const Duration(seconds: 8));
+        await old?.dispose().timeout(const Duration(seconds: 4));
       } catch (_) {
         // 旧实例释放失败 / 超时都不影响新一集
       }
@@ -1182,6 +1185,46 @@ class _PlayerPageState extends State<PlayerPage>
       }
     }
     if (seq != _openSeq || !mounted) return false;
+    // 内置播放器打开壳内 /chunk 前先做一次单连接探针：
+    // ① 规避壳内 j.f.k() 首次并发登记竞态；
+    // ② 探针 8s 失败则立刻淘汰坏 host 并尝试夸克原生直链 / 换新 host 重试，
+    //    不再傻等 fvp 15s prepare 超时 + 5s dispose 超时。
+    if (JarSpiderService.isLocalChunkPlayUrl(source.url)) {
+      final warmed = await app.sourceService.jar.warmUpLocalPlayUrl(
+        source.url,
+        timeout: const Duration(seconds: 8),
+      );
+      if (seq != _openSeq || !mounted) return false;
+      if (!warmed) {
+        AppLog.w(
+          'player',
+          '/chunk 预热失败，淘汰当前 serve host 并尝试回退 index=$index',
+        );
+        await app.sourceService.jar.evictPlayServeHost();
+        if (seq != _openSeq || !mounted) return false;
+        final rawId = (index >= 0 && index < _episodes.length)
+            ? _episodes[index].url
+            : '';
+        if (rawId.isNotEmpty) {
+          final nativeQuark = await app.sourceService.jar
+              .resolveNativeQuarkFallback(_flag, rawId);
+          if (seq != _openSeq || !mounted) return false;
+          if (nativeQuark != null && nativeQuark.playable) {
+            AppLog.i('player', '/chunk 预热失败，已切换夸克原生直链 index=$index');
+            return _openEpisode(
+              index: index,
+              play: nativeQuark,
+              startMs: startMs,
+              autoAttempt: autoAttempt,
+            );
+          }
+        }
+        if (!autoAttempt && _mediaRetriedEpisode != index) {
+          _mediaRetriedEpisode = index;
+          return _openEpisode(index: index, startMs: startMs);
+        }
+      }
+    }
     AppLog.i(
       'player',
       '开始打开 ${_detail.name} · ${_episodeName.isEmpty ? '正片' : _episodeName} '
@@ -1211,7 +1254,7 @@ class _PlayerPageState extends State<PlayerPage>
       final deathWatch = _watchSequentialOnly(source.url);
       try {
         await Future.any<void>([
-          controller.initialize().timeout(const Duration(seconds: 25)),
+          controller.initialize().timeout(const Duration(seconds: 15)),
           deathWatch.future,
         ]);
         if (deathWatch.fired()) {
@@ -1246,7 +1289,7 @@ class _PlayerPageState extends State<PlayerPage>
       final live = _detectLive(controller);
       _live = live;
       await controller.setPlaybackSpeed(_rate);
-      await controller.setVolume(_volume);
+      await _applyVolumeToController(controller, _volume);
       final durationMs = controller.value.duration.inMilliseconds;
       // 片头记录可能超过片长（换集后沿用旧设置）：越界就不跳。
       // 直播没有时间轴，不做起播跳转。
@@ -1460,7 +1503,9 @@ class _PlayerPageState extends State<PlayerPage>
       }
       if (!autoAttempt && localSpiderUrl && _mediaRetriedEpisode != index) {
         _mediaRetriedEpisode = index;
-        AppLog.w('player', '本机取流地址打不开，自动重新取链一次 index=$index');
+        AppLog.w('player', '本机取流地址打不开，淘汰旧 host 后自动重新取链一次 index=$index');
+        await app.sourceService.jar.evictPlayServeHost();
+        if (seq != _openSeq || !mounted) return false;
         setState(() {
           _resolving = true;
           _error = '';
@@ -2564,12 +2609,41 @@ class _PlayerPageState extends State<PlayerPage>
     return Icons.volume_up_rounded;
   }
 
+  Future<void> _applyVolumeToController(
+    VideoPlayerController? controller,
+    double volume,
+  ) async {
+    final base = volume.clamp(0.0, 1.0).toDouble();
+    await controller?.setVolume(base);
+     if (!_isAndroid && _mdkEnabled && controller != null) {
+      final needFilter = volume > 1.01;
+      if (needFilter || _avfilterActive) {
+        _avfilterActive = needFilter;
+        try {
+          controller.setProperty(
+            'audio.avfilter',
+            needFilter ? 'volume=${volume.toStringAsFixed(2)}' : '',
+          );
+        } catch (_) {}
+      }
+     }
+    if (_isAndroid) {
+      final gainMb = volume > 1.01 ? ((volume - 1.0) * 1500).round() : 0;
+      try {
+        await _androidDeviceChannel.invokeMethod<void>(
+          'setLoudnessGain',
+          gainMb,
+        );
+      } catch (_) {}
+    }
+  }
+
   /// 调播放器自己的音量（0–1），`persist` 为 true 时写入播放设置。
   Future<void> _setVolume(double value, {bool persist = false}) async {
-    final volume = value.clamp(0.0, 1.0).toDouble();
+    final volume = value.clamp(0.0, 2.0).toDouble();
     if (_volume > 0.001) _lastVolume = _volume;
     if (mounted) setState(() => _volume = volume);
-    await _controller?.setVolume(volume);
+    await _applyVolumeToController(_controller, volume);
     if (!persist) return;
     final app = _app;
     await app.setPlayerSettings(app.playerSettings.copyWith(volume: volume));
@@ -2611,10 +2685,11 @@ class _PlayerPageState extends State<PlayerPage>
   Future<void> _showVolume() => showVolumeSheet(
     context: context,
     volume: _volume,
+    maxVolume: 2.0,
     onChanged: (v) => _setVolume(v),
     onCommit: (v) => _setVolume(v, persist: true),
     onToggleMute: _toggleMute,
-    hint: '↑ / ↓ 以 5% 步进调节，M 静音；播放器音量与 Windows 系统音量互不影响。',
+    hint: '↑ / ↓ 以 5% 步进调节，M 静音；超过 100% 启用音量增益（最高 200%）。',
   );
 
   void _onNativeFullScreenChanged() {
@@ -3868,13 +3943,12 @@ class _PlayerPageState extends State<PlayerPage>
                       color: Colors.white,
                     ),
                   ),
-                // 最小化到任务栏：只在桌面窗口有意义（移动端没有窗口，
+                // 最小化 / 窗口模式（最大化/还原）：只在桌面窗口有意义（移动端没有窗口，
                 // 全屏时缩下去会让人以为播放器崩了）。
-                if (!mini && hasCustomWindowChrome && !_fullscreen)
-                  IconButton(
-                    tooltip: '最小化',
-                    onPressed: () => unawaited(minimizeAppWindow()),
-                    icon: const Icon(Icons.remove_rounded, color: Colors.white),
+                if (!mini && !_fullscreen)
+                  const WindowChromeButtons(
+                    color: Colors.white,
+                    showClose: false,
                   ),
                 if (!mini && hasCustomWindowChrome)
                   IconButton(

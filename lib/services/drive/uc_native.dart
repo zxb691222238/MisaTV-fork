@@ -28,6 +28,7 @@ const _maxTotal = 500;
 
 final _httpUrlRe = RegExp(r'^https?://', caseSensitive: false);
 final _ucFlagRe = RegExp(r'^(?:UC(?:\b|网盘)|优汐)', caseSensitive: false);
+final _quarkFlagRe = RegExp(r'(?:夸克|夸父|quark)', caseSensitive: false);
 final _ucCompoundRe = RegExp(
   r'^(.*?)__([0-9a-f]{32})\+([0-9a-z]{10,32})\+([0-9a-f]{32})$',
   caseSensitive: false,
@@ -154,9 +155,11 @@ UcShareRef? extractUcShare(String text, {String flag = ''}) {
   }
 
   // FTY 系复合集地址：`<name>__<fid>+<pwdId>+<share_fid_token>`。
-  // 结构是 UC 专有的（夸克复合串用 `~~`，且 pwd_id 在末段），不能只看线路名：
-  // 实测「夸克无限」线路会直接下发 UC 分享，按线路名过滤会误判成夸克。
-  final compound = _ucCompoundRe.firstMatch(text.trim());
+  // 潇洒源对夸克复合串也使用相同三段格式，若线路名明确指向夸克，
+  // 应交给夸克通道处理，避免把夸克分享打到 pc-api.uc.cn 报「分享不存在」。
+  final compound = !_quarkFlagRe.hasMatch(flag)
+      ? _ucCompoundRe.firstMatch(text.trim())
+      : null;
   if (compound != null) {
     return UcShareRef(
       pwdId: compound.group(3)!,

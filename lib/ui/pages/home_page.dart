@@ -1286,6 +1286,17 @@ class _HeaderState extends State<_Header> {
     super.dispose();
   }
 
+  void _submitSearch(AppState app) {
+    final q = _searchController.text.trim();
+    if (q.isEmpty) {
+      _searchFocus.requestFocus();
+      return;
+    }
+    _searchFocus.unfocus();
+    app.requestSearch(q);
+    _searchController.clear();
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = AppScope.of(context);

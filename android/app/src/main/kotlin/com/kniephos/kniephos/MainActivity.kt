@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.net.wifi.WifiManager
+import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -27,6 +28,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
+    private var loudnessEnhancer: LoudnessEnhancer? = null
     companion object {
         private const val SLEEP_CHANNEL = "com.kniephos.kniephos/sleep_inhibitor"
         private const val UPDATE_CHANNEL = "com.kniephos.kniephos/update_install"
@@ -461,11 +463,13 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         pendingDirectoryImport = null
         importExecutor.shutdownNow()
-        try {
+        
+      try {
             releaseMulticastLock()
-        } catch (_: Throwable) {
-            // 释放失败随系统回收。
-        }
+        loudnessEnhancer?.enabled = false
+            loudnessEnhancer?.release()
+            loudnessEnhancer = null
+        } catch (_: Throwable) {}
         super.onDestroy()
     }
 
@@ -546,6 +550,24 @@ class MainActivity : FlutterActivity() {
                                 value.coerceIn(0.0f, 1.0f)
                             }
                             window.attributes = lp
+                        }
+                        result.success(null)
+                    }
+                    "setLoudnessGain" -> {
+                        val gainMb = ((call.arguments as? Number)?.toInt() ?: 0).coerceIn(0, 1500)
+                        try {
+                            if (gainMb <= 0) {
+                                loudnessEnhancer?.enabled = false
+                                loudnessEnhancer?.release()
+                                loudnessEnhancer = null
+                            } else {
+                                val enhancer = loudnessEnhancer ?: LoudnessEnhancer(0).also {
+                                    loudnessEnhancer = it
+                                }
+                                enhancer.setTargetGain(gainMb)
+                                enhancer.enabled = true
+                            }
+                        } catch (_: Throwable) {
                         }
                         result.success(null)
                     }
