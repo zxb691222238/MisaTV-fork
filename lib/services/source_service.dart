@@ -150,28 +150,16 @@ class SourceService {
     summarize: (r) => 'items=${r.items.length} page=${r.page}/${r.pagecount}',
   );
 
-  static const _detailCacheTtl = Duration(minutes: 5);
-  static const _detailCacheMax = 100;
   static const _playCacheTtl = Duration(minutes: 2);
   static const _playCacheMax = 40;
 
-  final Map<String, ({DateTime at, VodDetail detail})> _detailCache = {};
   final Map<String, ({DateTime at, PlayResult play})> _playCache = {};
 
   Future<VodDetail?> detail(
     SourceBean site,
     String id, {
     String name = '',
-  }) async {
-    final cacheKey = '${site.key}\n$id';
-    final cached = _detailCache[cacheKey];
-    if (cached != null) {
-      if (DateTime.now().difference(cached.at) < _detailCacheTtl) {
-        return cached.detail;
-      }
-      _detailCache.remove(cacheKey);
-    }
-    final res = await _logged(
+  }) => _logged(
     'detail',
     site,
     () => _detailCached(site, id, name),
@@ -180,15 +168,6 @@ class SourceService {
         ? 'null'
         : 'flags=${d.flags.length} episodes=${d.flags.map((f) => d.episodes[f]?.length ?? 0).join(',')}',
   );
-
-    if (res != null) {
-      if (_detailCache.length >= _detailCacheMax) {
-        _detailCache.remove(_detailCache.keys.first);
-      }
-      _detailCache[cacheKey] = (at: DateTime.now(), detail: res);
-    }
-    return res;
-  }
   Future<List<VodItem>> search(SourceBean site, String keyword) => _logged(
     'search',
     site,
