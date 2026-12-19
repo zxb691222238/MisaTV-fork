@@ -150,6 +150,11 @@ class SourceService {
     summarize: (r) => 'items=${r.items.length} page=${r.page}/${r.pagecount}',
   );
 
+  static const _playCacheTtl = Duration(minutes: 2);
+  static const _playCacheMax = 40;
+
+  final Map<String, ({DateTime at, PlayResult play})> _playCache = {};
+
   Future<VodDetail?> detail(
     SourceBean site,
     String id, {
@@ -163,7 +168,6 @@ class SourceService {
         ? 'null'
         : 'flags=${d.flags.length} episodes=${d.flags.map((f) => d.episodes[f]?.length ?? 0).join(',')}',
   );
-
   Future<List<VodItem>> search(SourceBean site, String keyword) => _logged(
     'search',
     site,
@@ -246,6 +250,17 @@ class SourceService {
     required String rawUrl,
     bool jarReady = false,
   }) async {
+    final cacheable = !site.isJarSpider && site.type != 3;
+    final playKey = '${site.key}\n$flag\n$rawUrl';
+    if (cacheable) {
+      final cached = _playCache[playKey];
+      if (cached != null) {
+        if (DateTime.now().difference(cached.at) < _playCacheTtl) {
+          return cached.play;
+        }
+        _playCache.remove(playKey);
+      }
+    }
     final sw = Stopwatch()..start();
     try {
       final result = await _resolvePlayInner(
@@ -262,6 +277,12 @@ class SourceService {
             'raw=${shorten(redactUrl(rawUrl), 120)} '
             'msg=${shorten(result.message, 160)}',
       );
+      if (cacheable && result.playable) {
+        if (_playCache.length >= _playCacheMax) {
+          _playCache.remove(_playCache.keys.first);
+        }
+        _playCache[playKey] = (at: DateTime.now(), play: result);
+      }
       return result;
     } catch (e, s) {
       AppLog.e(

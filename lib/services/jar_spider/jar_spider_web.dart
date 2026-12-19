@@ -104,6 +104,14 @@ class JarSpiderService {
 
   bool supportsWindowsNativePlaybackScan(String flag) => false;
 
+
+  Future<void> evictPlayServeHost() async {}
+
+  Future<PlayResult?> resolveNativeQuarkFallback(String flag, String id) async =>
+      null;
+
+  static bool isLocalChunkPlayUrl(String url) => false;
+
   String globalJar = '';
 
   bool supportsAListLogin(SourceBean site) => false;

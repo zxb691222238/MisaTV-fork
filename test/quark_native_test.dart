@@ -110,7 +110,7 @@ void main() {
       expect(ref.stoken, 'stoken-1');
     });
 
-    test('baidu：a→uk / b→name / c→shareId / d→fs_id / e→seKey / g→cookie', () {
+    test('baidu：a→fs_id / b→name / c→uk / d→shareId / e→seKey / g→cookie', () {
       // wex 系壳（9280 那套）实际下发的形状，字段名从真机样本抄来。
       final text = _envelope('baidu', <String, Object?>{
         'a': '271762599896626',
@@ -124,10 +124,10 @@ void main() {
       final desc = parseDriveDescriptor(text);
       expect(desc, isNotNull);
       expect(desc!.provider, 'baidu');
-      expect(desc.data['uk'], '271762599896626');
+      expect(desc.data['fs_id'], '271762599896626');
       expect(desc.data['name'], '01 4K.mkv');
-      expect(desc.data['shareId'], '3576627086');
-      expect(desc.data['fs_id'], '10420030909');
+      expect(desc.data['uk'], '3576627086');
+      expect(desc.data['shareId'], '10420030909');
       expect(desc.data['seKey'], 'vlOn10c2a5NjfkUUh4NvdA');
       expect(desc.data['cookie'], contains('BDUSS='));
     });

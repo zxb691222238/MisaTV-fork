@@ -191,6 +191,7 @@ class JarSpiderService {
   JarSpiderHost? _scanHost;
   JarSpiderHost? _pendingScanHost;
   String? _scanSourceKey;
+  final Set<JarSpiderHost> _startingHoldHosts = {};
   Timer? _playReaper;
   Timer? _scanReaper;
   _PlaybackScanAttempt? _activePlaybackScanAttempt;
@@ -818,6 +819,10 @@ class JarSpiderService {
       if (ucCookie.isEmpty) {
         AppLog.w('drive', 'UC 分享播放但未绑定账号，尝试免登录直链：${shorten(id, 80)}');
         tryGuest = true;
+      } else if ((_nativeDriveMisses['uc'] ?? 0) >= _nativeDriveMissLimit ||
+          _nativeDriveDead.contains(driveShareKey('uc', id))) {
+        AppLog.i('drive', 'UC 分享已知免转存不可用，跳过原生解链 ${shorten(id, 80)}');
+        _nativeDriveFailed = true;
       } else {
         final link = await resolveUcDirect(
           id,
@@ -827,10 +832,23 @@ class JarSpiderService {
         );
         if (link.ok) {
           AppLog.i('drive', 'UC 免转存直链 ${shorten(link.url, 120)}');
+          _nativeDriveMisses.remove('uc');
           return PlayResult(url: link.url, flag: flag, headers: link.headers);
         }
         AppLog.w('drive', 'UC 免转存解链失败：${link.reason}');
         tryGuest = true;
+        _nativeDriveFailed = true;
+        if (link.reason.contains('CDN 文件大小')) {
+          _nativeDriveDead.add(driveShareKey('uc', id));
+          _nativeDriveMisses['uc'] = (_nativeDriveMisses['uc'] ?? 0) + 1;
+          if (_nativeDriveMisses['uc']! >= _nativeDriveMissLimit) {
+            AppLog.w(
+              'drive',
+              'UC 原生免转存连续出现试看/大小不一致（${_nativeDriveMisses['uc']} 次），'
+                  '本会话后续直接走 serve host',
+            );
+          }
+        }
       }
     }
     // 夸克线路在桌面端优先走蜘蛛的多线程代理（/chunk 或 5266），避免原生单线程
@@ -900,6 +918,9 @@ class JarSpiderService {
       guest: true,
     );
   }
+  /// 当蜘蛛 `/chunk` 卡死或无法取链时，供播放页按夸克原生免转存直链兜底。
+  Future<PlayResult?> resolveNativeQuarkFallback(String flag, String id) =>
+      _resolveNativeQuarkFallback(flag, id);
 
   Future<PlayResult?> _resolveNativeQuarkFallback(
     String flag,
@@ -1237,6 +1258,14 @@ class JarSpiderService {
         if (quarkFallback != null) return quarkFallback;
       }
       return result;
+    }
+    // 任意原因导致蜘蛛没取到夸克地址（含「未扫码登录无法观看」等），兜底尝试原生免转存直链。
+    if (result.url.isEmpty) {
+      final quarkFallback = await _resolveNativeQuarkFallback(flag, id);
+      if (quarkFallback != null) {
+        await _releasePlayHost();
+        return quarkFallback;
+      }
     }
     if (host != null) {
       if (result.url.isNotEmpty && result.url.contains('127.0.0.1')) {
@@ -1933,6 +1962,8 @@ class JarSpiderService {
     _playReaper = null;
     _scanReaper?.cancel();
     _scanReaper = null;
+    final pendingHold = _startingHoldHosts.toList();
+    _startingHoldHosts.clear();
     final host = _playHost;
     _playHost = null;
     final pendingHost = _pendingPlayHost;
@@ -1957,6 +1988,7 @@ class JarSpiderService {
       hosts.add(playServe);
     }
     await Future.wait([
+      for (final h in pendingHold) h.killNow(),
       if (host != null) host.killNow(),
       if (pendingHost != null && !identical(pendingHost, host))
         pendingHost.killNow(),
@@ -2045,13 +2077,14 @@ class JarSpiderService {
     });
   }
 
+  
   Future<void> _disposePlayServeHost(
     JarServeHost? host,
     String? key,
-    bool borrowed,
+    bool borrowed, {bool evictBorrowed = false},
   ) async {
     if (host == null || key == null) return;
-    if (borrowed) {
+    if (borrowed && !evictBorrowed) {
       // 借来的：留在池里，重置空闲计时器交给正常淘汰。
       if (_servePools.containsKey(key)) _touchServe(key);
       return;
@@ -2072,6 +2105,8 @@ class JarSpiderService {
   Future<void> _releasePlayHost({bool preserveScanHost = true}) async {
     _playReaper?.cancel();
     _playReaper = null;
+    final pendingHold = _startingHoldHosts.toList();
+    _startingHoldHosts.clear();
     final host = _playHost;
     _playHost = null;
     final pendingHost = _pendingPlayHost;
@@ -2165,6 +2200,12 @@ class JarSpiderService {
   /// 不换进程就会一直用「绑定前」的空值（表现：已登录仍提示去配置中心）。
   Future<void> _resetForDriveChange() async {
     _playQueueGeneration++;
+    if (_playHost == null &&
+        _playServeHost == null &&
+        _servePools.isEmpty &&
+        _startingHoldHosts.isEmpty) {
+      return;
+    }
     AppLog.i('jar', '网盘凭据变更：释放常驻取流/浏览进程');
     await _releasePlayHost(preserveScanHost: false);
     await _releaseScanHost();
@@ -4255,14 +4296,16 @@ class JarSpiderService {
     final realShim = hasSo ? await _realShellShim(raw, className) : null;
 
     // 加固壳且没有缓存 payload/内置真实实现：先确认 ARM 桥已安装，避免先花几分钟
-    // dex2jar 转换、最后才提示「加固壳支持不可用」。
+    // dex2jar 转换、最后才提示「需要下载加固壳支持」。
+    List<String>? prefetchedPayloads;
     if (hasSo && realShim == null) {
-      final payloads = await _payloadCandidates(
+      prefetchedPayloads = await _payloadCandidates(
         key,
         className: className,
         preferAssets: true,
       );
-      if (payloads.isEmpty && !await ArmBridgeRuntime.instance.installed()) {
+      if (prefetchedPayloads.isEmpty &&
+          !await ArmBridgeRuntime.instance.installed()) {
         final result = await RuntimeInstallPrompt.instance.ensure(
           RuntimeExtension.guard,
         );
@@ -4314,7 +4357,7 @@ class JarSpiderService {
             ext: ext,
             args: args,
             heap: '256m',
-            timeout: Duration(seconds: site.timeout + 120),
+            timeout: Duration(seconds: site.timeout.clamp(20, 40)),
             jvmDir: jvmDir,
             extraProps: [...alistProps, ...await _proxyProps(jar)],
             onActionHost: onActionHost,
@@ -4398,7 +4441,7 @@ class JarSpiderService {
             ext: ext,
             args: args,
             heap: '384m',
-            timeout: Duration(seconds: site.timeout + 120),
+            timeout: Duration(seconds: site.timeout.clamp(20, 40)),
             jvmDir: jvmDir,
             extraProps: [...baseProps, ...await _proxyProps(jar)],
             onActionHost: onActionHost,
@@ -4459,11 +4502,9 @@ class JarSpiderService {
     // 加固壳：优先 shell-shim 纯 Java 快路径（payload 已解包过）。
     // 缓存里可能同时躺着多个版本的 payload（壳会从远端热更新），只有和本机兼容层
     // 匹配的那份才跑得起来；所以逐个候选试，成功即记为该类的可用包。
-    final ownPayloads = await _payloadCandidates(
-      key,
-      className: className,
-      preferAssets: true,
-    );
+    final ownPayloads =
+        prefetchedPayloads ??
+        await _payloadCandidates(key, className: className, preferAssets: true);
     if (ownPayloads.isNotEmpty) {
       // 站点自己的 payload 可能缺少匿名类（桌面解包产物常见），失败后到其它
       // 壳缓存里找同一个真实实现；壳类只是委托，换包通常能直接跑通。
@@ -4511,7 +4552,7 @@ class JarSpiderService {
               args: args,
               heap: heap,
               timeout: Duration(
-                seconds: site.timeout + (native.ready ? 180 : 120),
+                seconds: site.timeout.clamp(25, 45) + (native.ready ? 15 : 0),
               ),
               jvmDir: jvmDir,
               extraProps: [...baseProps, ...await _proxyProps(jar)],
@@ -5021,6 +5062,7 @@ class JarSpiderService {
         host.onEvent = dialogs.onEvent;
         host.onClosed = dialogs.close;
       }
+      _startingHoldHosts.add(host);
       // JVM 会先在 stderr 报实际绑定端口（[host-proxy] listening port=）；
       // 还没报到时用确定性端口兜底，报到了就不覆盖（端口冲突会退化到临时端口）。
       //
@@ -5038,11 +5080,23 @@ class JarSpiderService {
       try {
         text = await host.firstResult(timeout);
       } catch (e) {
+        final wasCancelled = !_startingHoldHosts.contains(host);
+        _startingHoldHosts.remove(host);
         final tail = host.errorTail;
         await host.close();
         if (identical(_pendingPlayHost, host)) _pendingPlayHost = null;
         if (scanAttempt?.cancelled ?? false) {
-          throw SourceException('扫码授权已取消');
+          throw SourceException('扫码授权已取消'); }
+        if (wasCancelled) {
+          throw SourceException('播放取链已取消');
+        }
+        if (e is TimeoutException) {
+          AppLog.e(
+            'jar',
+            '--hold 超时 (${timeout.inSeconds}s) class=$className method=$method'
+                '${tail.isEmpty ? '' : ' | tail=${shorten(tail, 200)}'}',
+          );
+          throw SourceException('取流进程响应超时（${timeout.inSeconds}s）');
         }
         // 只有真正的 JVM 崩溃才算 payload 不兼容；蜘蛛自己的业务异常（如
         // JSONException: JSONObject["data"] not found）不能把候选包丢掉，
@@ -5067,6 +5121,11 @@ class JarSpiderService {
               ? (described.isEmpty ? '取流进程启动失败' : described)
               : friendly,
         );
+      }
+      final stillValid = _startingHoldHosts.remove(host);
+      if (!stillValid || !host.alive) {
+        await host.killNow();
+        throw SourceException('播放取链已取消');
       }
       if (text.isEmpty && onActionHost == null) {
         final tail = host.errorTail;

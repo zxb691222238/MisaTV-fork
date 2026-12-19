@@ -30,6 +30,7 @@ import '../../services/boss_key/boss_key_service.dart';
 import '../../services/relay/local_relay.dart';
 import '../../services/diagnostics/play_diagnosis.dart';
 import '../widgets/play_diagnosis_panel.dart';
+import '../widgets/app_title_bar.dart';
 import '../widgets/hover_marquee_text.dart';
 import '../widgets/player_overlay_settings.dart';
 import '../widgets/volume_hud.dart';

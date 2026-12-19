@@ -60,10 +60,13 @@ void main() {
       );
       final file = extractBaiduSharedFile(raw);
       expect(file, isNotNull);
-      final orders = baiduShareIdOrders(file!.shareId, file.uk);
+      expect(file!.fsid, '271762599896626');
+      expect(file.uk, '3576627086');
+      expect(file.shareId, '10420030909');
+      final orders = baiduShareIdOrders(file.shareId, file.uk);
       expect(orders.map((o) => '${o.shareId}/${o.uk}').toSet(), <String>{
-        '271762599896626/3576627086',
-        '3576627086/271762599896626',
+        '10420030909/3576627086',
+        '3576627086/10420030909',
       });
     });
   });

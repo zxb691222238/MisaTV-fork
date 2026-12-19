@@ -6,6 +6,7 @@ import '../../models/vod.dart';
 import '../../services/player/external_players.dart';
 import '../../services/relay/local_relay.dart';
 import '../raw_play.dart';
+import '../widgets/app_title_bar.dart';
 import '../widgets/empty_state.dart';
 
 /// WebDAV 目录浏览：只读列目录 + 点开视频播放（播放走本地 `/play?dav=` 中继注凭据）。
@@ -160,6 +161,7 @@ class _DavBrowsePageState extends State<DavBrowsePage> {
             onPressed: _loading ? null : () => _load(_path),
             icon: const Icon(Icons.refresh_rounded),
           ),
+          const WindowChromeButtons(),
         ],
       ),
       body: _loading

@@ -16,6 +16,7 @@ import '../../services/media/media_server_sync_service.dart';
 import '../../services/viewer/member_runtime.dart';
 import '../../state/app_state.dart';
 import '../raw_play.dart';
+import '../widgets/app_title_bar.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/media_library/local_media_playback.dart';
 import 'media_library_index_page.dart';
@@ -617,6 +618,7 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
               onPressed: () => _editServer(app),
               icon: const Icon(Icons.add_rounded),
             ),
+          const WindowChromeButtons(),
         ],
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(52),

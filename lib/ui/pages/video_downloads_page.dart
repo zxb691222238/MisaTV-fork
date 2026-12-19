@@ -16,6 +16,7 @@ import '../../services/download/video_download_service.dart';
 import '../../services/relay/local_relay.dart';
 import '../../services/relay/stream_cache_io.dart';
 import '../../services/torrent/download_folder.dart';
+import '../widgets/app_title_bar.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/offline_download/cache_entry_tile.dart';
 import '../widgets/offline_download/offline_record_tile.dart';
@@ -1097,6 +1098,7 @@ class _VideoDownloadsPageState extends State<VideoDownloadsPage> {
                   ),
                 ],
               ),
+              const WindowChromeButtons(),
             ],
           ),
           body: RefreshIndicator(
