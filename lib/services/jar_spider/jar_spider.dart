@@ -2076,12 +2076,13 @@ class JarSpiderService {
       unawaited(_releasePlayHost());
     });
   }
-
+  Future<void> evictPlayServeHost() async { final playServe = _playServeHost; final playServeKey = _playServeKey; final playServeBorrowed = _playServeBorrowed; _playServeHost = null; _playServeKey = null; _playServeBorrowed = false; await _disposePlayServeHost(playServe, playServeKey, playServeBorrowed, evictBorrowed: true); }
+  
   
   Future<void> _disposePlayServeHost(
     JarServeHost? host,
     String? key,
-    bool borrowed, {bool evictBorrowed = false},
+    bool borrowed, {bool evictBorrowed = false}
   ) async {
     if (host == null || key == null) return;
     if (borrowed && !evictBorrowed) {
