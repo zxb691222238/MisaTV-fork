@@ -103,6 +103,60 @@ void main() {
     await supportDir.delete(recursive: true);
   });
 
+  for (final suffix in ['/?ac=list&token=a%2Bb', '']) {
+    test('CMS 直链预览、导入、刷新及查询参数 $suffix', () async {
+      final url = 'https://cms.example/api.php/provide/vod$suffix';
+      const page =
+          '{"code":1,"list":[{"vod_id":42,"vod_name":"示例"}],'
+          '"class":[{"type_id":3,"type_name":"电影"}]}';
+      final http = _FakeHttp({url: page});
+      final app = await _newApp(http);
+      final preview = await app.previewImportFromUrl(url);
+      expect(preview.siteCount, 1);
+      expect(preview.text, isNot(contains('vod_name')));
+      await app.commitImportPreview(preview);
+      final site = app.activeSite!;
+      expect(site.type, 1);
+      expect(site.api, url);
+      expect(site.name, 'cms.example');
+      final cms = CmsSource(http);
+      expect((await cms.home(site)).classes.single.id, '3');
+      final detail = suffix.isEmpty
+          ? '$url?ac=detail'
+          : url.replaceFirst('ac=list', 'ac=detail');
+      http.responses['$detail&t=3&pg=1'] = page;
+      http.responses['$detail&ids=42'] = page;
+      http.responses['$detail&wd=test'] = page;
+      expect((await cms.category(site, '3', '1', {})).items.single.id, '42');
+      expect((await cms.detail(site, '42'))!.name, '示例');
+      expect((await cms.search(site, 'test')).single.id, '42');
+      http.responses[url] = page.replaceFirst('示例', '新片');
+      await app.refreshProfile(app.profiles.single.id);
+      expect(app.activeSite!.key, site.key);
+      expect(app.profiles.single.url, url);
+      expect(app.profiles.single.rawJson, isNot(contains('新片')));
+    });
+  }
+
+  test('CMS 接口报错和普通 JSON 列表不导入，已有 TVBox 配置优先', () async {
+    const url = 'https://cms.example/api.php/provide/vod';
+    const page = '{"list":[{"vod_id":42,"vod_name":"示例"}]}';
+    final http = _FakeHttp({url: '{"code":0,"list":[]}', _urlOne: page});
+    final app = await _newApp(http);
+    for (final invalid in [url, _urlOne]) {
+      await expectLater(
+        app.previewImportFromUrl(invalid),
+        throwsFormatException,
+      );
+    }
+    http.responses[url] = jsonEncode({
+      ...jsonDecode(page) as Map,
+      ...jsonDecode(_siteConfig('one')) as Map,
+    });
+    await app.importFromUrl(url);
+    expect(app.activeSite!.key, 'one');
+  });
+
   test('只改名：不发请求、写入名称时间戳', () async {
     final http = _FakeHttp({_urlOne: _siteConfig('one')});
     final app = await _newApp(http);

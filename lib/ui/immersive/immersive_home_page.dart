@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
 import '../../core/app_variant.dart';
@@ -20,6 +20,7 @@ import 'immersive_category_page.dart';
 import 'immersive_metrics.dart';
 import 'immersive_picker.dart';
 import 'immersive_widgets.dart';
+import 'tv_assist_page.dart';
 
 /// 沉浸观影首页：大屏海报轮播 + 横图卡片横向货架。
 class ImmersiveHomePage extends StatefulWidget {
@@ -32,6 +33,7 @@ class ImmersiveHomePage extends StatefulWidget {
 class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
   String _siteKey = '__init__';
   String _profileId = '__init__';
+  String _viewerKey = '';
   bool _loading = true;
   String? _error;
   List<ImmersiveHeroItem> _hero = const [];
@@ -110,6 +112,24 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
     final app = AppScope.of(context);
     final key = app.activeSiteKey ?? '';
     final profileId = app.activeProfileId ?? '';
+    final viewerKey = app.activeMemberKey;
+    if (viewerKey != _viewerKey) {
+      final switched = _viewerKey.isNotEmpty;
+      _viewerKey = viewerKey;
+      if (switched) {
+        // 切档先清空上一档案的标题、海报与焦点，再按新档案重载，
+        // 避免儿童档案在下一帧看到成人内容或旧返回栈。
+        setState(() {
+          _hero = const [];
+          _shelves = const [];
+          _classes = const [];
+          _total = 0;
+          _loading = true;
+        });
+        _syncFocusKeys();
+        unawaited(_load(force: true));
+      }
+    }
     if (key == _siteKey && profileId == _profileId) return;
     _siteKey = key;
     _profileId = profileId;
@@ -136,8 +156,12 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
     }
     // JAR 源冷启动要十几秒到几分钟：先把上次成功的首页内容顶上，后台照常请求。
     // 手动点「刷新」时跳过读缓存，但仍会写盘。
+    // 缓存键带上当前成员：同一订阅下的成人/儿童不共用首页快照。
     final cacheKey = site.isJarSpider
-        ? homeCacheKey(profileId: app.activeProfileId ?? '', site: site)
+        ? homeCacheKey(
+            profileId: '${app.activeProfileId ?? ''}#${app.activeMemberKey}',
+            site: site,
+          )
         : null;
     if (cacheKey != null && !force) {
       final text = await homeCacheRead(cacheKey);
@@ -149,40 +173,51 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
               nowMs: DateTime.now().millisecondsSinceEpoch,
             )?.result;
       if (cached != null && cached.items.isNotEmpty) {
-        final items = cached.items;
-        setState(() {
-          _loading = false;
-          _site = site;
-          _total = items.length;
-          _classes = [
-            for (final cls in cached.classes)
-              if (cls.id.trim().isNotEmpty && cls.name.trim().isNotEmpty) cls,
-          ];
-          _hero = [
-            for (final item in items.take(6)) _heroItemOf(item, site, app),
-          ];
-          _shelves = [
-            (
-              title: '当前源 · 热门',
-              items: [for (final item in items.take(24)) _entryOf(item, site)],
-            ),
-          ];
-        });
-        _syncFocusKeys();
-        _restoreFocusSoon();
-        unawaited(
-          _loadHeroInfo([
-            for (final item in items.take(6))
-              (title: item.name, year: item.year),
-          ]),
-        );
-        await _loadContinueWatching(app);
+        // 缓存内容同样先过档案判定，旧快照不能绕过儿童限制。
+        final items = cached.items
+            .where((item) => app.familyAllowsVod(item, surface: 'recommend'))
+            .toList(growable: false);
+        if (items.isNotEmpty) {
+          setState(() {
+            _loading = false;
+            _site = site;
+            _total = items.length;
+            _classes = [
+              for (final cls in cached.classes)
+                if (cls.id.trim().isNotEmpty && cls.name.trim().isNotEmpty) cls,
+            ];
+            _hero = [
+              for (final item in items.take(6)) _heroItemOf(item, site, app),
+            ];
+            _shelves = [
+              (
+                title: '当前源 · 热门',
+                items: [
+                  for (final item in items.take(24)) _entryOf(item, site),
+                ],
+              ),
+            ];
+          });
+          _syncFocusKeys();
+          _restoreFocusSoon();
+          unawaited(
+            _loadHeroInfo([
+              for (final item in items.take(6))
+                (title: item.name, year: item.year),
+            ]),
+          );
+          await _loadContinueWatching(app);
+        }
       }
     }
     try {
       final data = await app.sourceService.home(site);
       if (!mounted || key != (app.activeSiteKey ?? '')) return;
-      final items = data.items;
+      final fetched = data.items;
+      // 首页推荐与普通首页共用同一份档案判定；受限档案先过滤再渲染。
+      final items = fetched
+          .where((item) => app.familyAllowsVod(item, surface: 'recommend'))
+          .toList(growable: false);
       _total = items.length;
       // 缓存渲染出来的「继续观看」货架要留着；分类货架是缓存里没有的，
       // 由下面的 _loadCategoryShelves 重新拉。
@@ -210,7 +245,11 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
       });
       _syncFocusKeys();
       if (items.isNotEmpty) _restoreFocusSoon();
-      if (cacheKey != null && items.isNotEmpty) {
+      // 受限档案的过滤结果不写回缓存：缓存写入按成员隔离，但只保存
+      // 未裁剪的同一份数据，避免不同档案互相覆盖成对方的可见集合。
+      if (cacheKey != null &&
+          items.isNotEmpty &&
+          items.length == fetched.length) {
         unawaited(
           homeCacheWrite(
             cacheKey,
@@ -246,10 +285,21 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
 
   Future<void> _loadContinueWatching(AppState app) async {
     final map = <String, HistoryItem>{};
-    for (final item in app.history.take(12)) {
+    for (final item in app.history.where(app.familyAllowsHistory).take(12)) {
       map.putIfAbsent(item.key, () => item);
     }
-    if (map.isEmpty || !mounted) return;
+    if (!mounted) return;
+    if (map.isEmpty) {
+      // 过滤后为空时必须撤掉上一档案留下的「继续观看」货架，
+      // 否则切到儿童档案后仍能看到成人标题与海报。
+      if (_shelves.any((shelf) => shelf.title == '继续观看')) {
+        setState(() {
+          _shelves = [..._shelves.where((shelf) => shelf.title != '继续观看')];
+        });
+        _syncFocusKeys();
+      }
+      return;
+    }
     final entries = <_HomeEntry>[
       for (final item in map.values)
         _HomeEntry(
@@ -303,7 +353,10 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
           const {},
         );
         if (!mounted || key != (app.activeSiteKey ?? '')) return;
-        final items = result.items.take(20).toList();
+        final items = result.items
+            .where((item) => app.familyAllowsVod(item, surface: 'recommend'))
+            .take(20)
+            .toList(growable: false);
         if (items.isEmpty) continue;
         setState(() {
           _shelves = [
@@ -326,12 +379,20 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
       final sections = await app.discoverService.loadSections();
       if (!mounted) return;
       _classes = const [];
+      if (app.familyRestrictedActive) {
+        // 外部推荐没有可信分级，受限档案不展示，避免未知内容默认放开。
+        setState(() => _loading = false);
+        return;
+      }
       final filled = [
         for (final s in sections)
-          if (s.items.isNotEmpty) s,
+          if (s.items.any((it) => !app.contentFilter.matches(it.title))) s,
       ];
       if (filled.isEmpty) return;
-      final heroSource = filled.first.items.take(6).toList();
+      final heroSource = filled.first.items
+          .where((item) => !app.contentFilter.matches(item.title))
+          .take(6)
+          .toList(growable: false);
       setState(() {
         _hero = [
           for (final item in heroSource)
@@ -349,7 +410,10 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
             (
               title: section.title,
               items: [
-                for (final item in section.items.take(20))
+                for (final item
+                    in section.items
+                        .where((item) => !app.contentFilter.matches(item.title))
+                        .take(20))
                   _HomeEntry(
                     title: item.title,
                     year: item.year?.toString() ?? '',
@@ -626,6 +690,7 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
               title: entry.title,
               subtitle: entry.subtitle,
               fallback: entry.fallback,
+              historyPoster: entry.resume,
               imageHeaders: entry.headers,
               badge: entry.resume ? '继续观看' : entry.badge,
               progress: entry.progress,
@@ -642,6 +707,7 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
             year: entry.year,
             subtitle: entry.subtitle,
             fallback: entry.fallback,
+            historyPoster: entry.resume,
             imageHeaders: entry.headers,
             badge: entry.badge,
             progress: entry.progress,
@@ -684,7 +750,20 @@ class _ImmersiveHomePageState extends State<ImmersiveHomePage> {
       return Center(
         child: ImmersiveEmpty(
           title: '当前源没有内容',
-          message: app.activeSite == null ? '先在设置里导入订阅' : '在右上角切换其它源，或到搜索页检索',
+          message: app.activeSite == null
+              ? '先在设置里导入订阅，或用手机协助让手机提交订阅地址'
+              : '在右上角切换其它源，或到搜索页检索',
+          action: app.activeSite == null
+              ? FilledButton.icon(
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => const TvAssistHostPage(),
+                    ),
+                  ),
+                  icon: const Icon(Icons.phone_iphone_rounded),
+                  label: const Text('手机协助导入'),
+                )
+              : null,
         ),
       );
     }

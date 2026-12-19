@@ -297,8 +297,10 @@ class LiveParser {
       final channel = _Channel()..name = split.first.trim();
       _mergeMetaToChannel(channel, pendingMeta);
       final urls = <String>[];
-      for (final part in split.sublist(1).join(',').trim().split('#')) {
-        final url = part.trim();
+      for (final part in splitPlaylistEntries(
+        split.sublist(1).join(',').trim(),
+      )) {
+        final url = escapeKeycapHash(part.trim());
         if (isLiveUrl(url) && !urls.contains(url)) urls.add(url);
       }
       if (urls.isEmpty) continue;

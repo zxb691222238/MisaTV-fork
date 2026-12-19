@@ -457,15 +457,15 @@ class MovieParser {
   static List<Episode> parseEpisodes(String urls) {
     final out = <Episode>[];
     if (urls.isEmpty) return out;
-    for (final part in urls.split('#')) {
+    for (final part in splitPlaylistEntries(urls)) {
       final t = part.trim();
       if (t.isEmpty) continue;
       final i = t.indexOf(r'$');
       if (i < 0) {
-        out.add(Episode(name: '第${out.length + 1}集', url: t));
+        out.add(Episode(name: '第${out.length + 1}集', url: escapeKeycapHash(t)));
       } else {
         final name = t.substring(0, i).trim();
-        final url = t.substring(i + 1).trim();
+        final url = escapeKeycapHash(t.substring(i + 1).trim());
         out.add(
           Episode(name: name.isEmpty ? '第${out.length + 1}集' : name, url: url),
         );

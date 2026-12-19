@@ -1,9 +1,7 @@
-import 'dart:async';
-
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../models/vod.dart';
-import '../../services/discover/cover_images.dart';
+import 'poster_image.dart';
 import 'hover_marquee_text.dart';
 import 'secondary_long_press.dart';
 
@@ -48,95 +46,26 @@ class _PosterCardState extends State<PosterCard> {
   /// 很容易表现为「鼠标一移上去封面就变空白」。
   final ValueNotifier<bool> _hover = ValueNotifier<bool>(false);
 
-  /// 源里缺图 / 坏图时，用豆瓣按片名补一张（结果按片名缓存，全屏共享）。
-  String? _fallbackUrl;
-  String _itemKey = '';
-  bool _lookupStarted = false;
-
-  /// 源封面加载失败 → 改用豆瓣兜底图。
-  bool _originalFailed = false;
-
   @override
   void dispose() {
     _hover.dispose();
     super.dispose();
   }
 
-  String get _currentKey =>
-      '${widget.item.name}|${widget.item.year}|${widget.item.cleanPic}';
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _syncItem();
-  }
-
-  @override
-  void didUpdateWidget(covariant PosterCard oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    _syncItem();
-  }
-
-  void _syncItem() {
-    final key = _currentKey;
-    if (key != _itemKey) {
-      _itemKey = key;
-      _fallbackUrl = null;
-      _lookupStarted = false;
-      _originalFailed = false;
-    }
-    // 源里本来就没有封面：进屏即去豆瓣找，不必等占位图先闪一下。
-    if (widget.item.cleanPic.isEmpty) _startLookup();
-  }
-
-  void _startLookup() {
-    if (_lookupStarted || widget.item.name.trim().isEmpty) return;
-    _lookupStarted = true;
-    unawaited(_lookup());
-  }
-
-  Future<void> _lookup() async {
-    final key = _itemKey;
-    final url = await CoverImages.instance.resolve(
-      widget.item.name,
-      year: widget.item.year,
-    );
-    if (!mounted || key != _itemKey) return;
-    setState(() => _fallbackUrl = url);
-  }
-
-  /// 图片加载失败发生在 build 里：标脏与补图都推迟到这一帧之后。
-  void _handleImageError() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      if (!_originalFailed && widget.item.cleanPic.isNotEmpty) {
-        setState(() => _originalFailed = true);
-      }
-      _startLookup();
-    });
-  }
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final item = widget.item;
-    final usingOriginal = item.cleanPic.isNotEmpty && !_originalFailed;
-    // 豆瓣图床不带 Referer 会 418：源里直接给的豆瓣封面改走本地中继。
-    final originalUrl = doubanImageDisplayUrl(item.cleanPic);
-    final posterUrl = usingOriginal ? originalUrl : (_fallbackUrl ?? '');
-    final posterHeaders = usingOriginal && !isDoubanImageUrl(item.cleanPic)
-        ? item.picHeaders
-        : const <String, String>{};
     final poster = ClipRRect(
       borderRadius: BorderRadius.circular(16),
       child: Stack(
         fit: StackFit.expand,
         children: [
-          _PosterImage(
-            url: posterUrl,
-            headers: posterHeaders,
+          PosterImage(
             name: item.name,
-            onError: _handleImageError,
+            year: item.year,
+            sources: [(item.cleanPic, item.picHeaders)],
+            placeholder: _Placeholder(name: item.name),
           ),
           const DecoratedBox(
             decoration: BoxDecoration(
@@ -282,45 +211,6 @@ class _PosterCardState extends State<PosterCard> {
           )
         : card;
     return RepaintBoundary(child: withSecondary);
-  }
-}
-
-class _PosterImage extends StatelessWidget {
-  const _PosterImage({
-    required this.url,
-    required this.headers,
-    required this.name,
-    this.onError,
-  });
-
-  final String url;
-  final Map<String, String> headers;
-  final String name;
-
-  /// 加载失败时通知卡片去豆瓣兜底。
-  final VoidCallback? onError;
-
-  @override
-  Widget build(BuildContext context) {
-    if (url.isEmpty) return _Placeholder(name: name);
-    return Image.network(
-      url,
-      fit: BoxFit.cover,
-      headers: headers.isEmpty ? null : headers,
-      filterQuality: FilterQuality.low,
-      // 换图（源图失败 → 豆瓣兜底）时保留上一帧，避免卡片闪成占位图。
-      gaplessPlayback: true,
-      // 卡片物理宽度约 170~380px（含高 DPI），按 320 解码即可，过大只是浪费内存
-      cacheWidth: 320,
-      errorBuilder: (_, _, _) {
-        onError?.call();
-        return _Placeholder(name: name);
-      },
-      loadingBuilder: (context, child, progress) {
-        if (progress == null) return child;
-        return _Placeholder(name: name);
-      },
-    );
   }
 }
 

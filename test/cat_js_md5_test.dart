@@ -22,6 +22,16 @@ void main() {
       );
     });
 
+    test('只去掉路径的 .md5，保留参数、片段和编码', () {
+      expect(
+        AppState.catJsMd5TargetForTest(
+          'HTTPS://a.com/猫.JS.MD5?q=a.md5&k=%2B#b.md5',
+        ),
+        'HTTPS://a.com/猫.JS?q=a.md5&k=%2B#b.md5',
+      );
+      expect(AppState.catJsMd5TargetForTest('https:///a.js.md5'), isNull);
+    });
+
     test('保留查询串', () {
       expect(
         AppState.catJsMd5TargetForTest(

@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
 import '../../models/user_data.dart';
@@ -48,7 +48,10 @@ class _FavoritesPageState extends State<FavoritesPage> {
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
     final theme = Theme.of(context);
-    final updateCount = app.favoriteUpdateCount;
+    final visibleFavorites = app.favorites
+        .where(app.familyAllowsFavorite)
+        .toList(growable: false);
+    final updateCount = visibleFavorites.where((f) => f.hasUpdate).length;
     return LayoutBuilder(
       builder: (context, constraints) {
         final narrow = constraints.maxWidth < 720;
@@ -82,7 +85,7 @@ class _FavoritesPageState extends State<FavoritesPage> {
                                 const SizedBox(height: 3),
                               ],
                               Text(
-                                '收藏 ${app.favorites.length} 部'
+                                '收藏 ${visibleFavorites.length} 部'
                                 '${updateCount > 0 ? ' · $updateCount 部有更新' : ''}',
                                 style: theme.textTheme.bodySmall?.copyWith(
                                   color: updateCount > 0
@@ -114,7 +117,7 @@ class _FavoritesPageState extends State<FavoritesPage> {
                     ),
                   ),
                 ),
-                ..._favoritesSlivers(context, app, narrow),
+                ..._favoritesSlivers(context, app, narrow, visibleFavorites),
                 const SliverToBoxAdapter(child: SizedBox(height: 30)),
               ],
             ),
@@ -128,8 +131,9 @@ class _FavoritesPageState extends State<FavoritesPage> {
     BuildContext context,
     AppState app,
     bool narrow,
+    List<FavoriteItem> items,
   ) {
-    if (app.favorites.isEmpty) {
+    if (items.isEmpty) {
       return [
         const SliverFillRemaining(
           hasScrollBody: false,
@@ -152,7 +156,7 @@ class _FavoritesPageState extends State<FavoritesPage> {
             mainAxisSpacing: 18,
           ),
           delegate: SliverChildBuilderDelegate((context, index) {
-            final item = app.favorites[index];
+            final item = items[index];
             return PosterCard(
               item: VodItem(
                 id: item.vodId,
@@ -191,7 +195,7 @@ class _FavoritesPageState extends State<FavoritesPage> {
               },
               onLongPress: () => _favActions(context, item),
             );
-          }, childCount: app.favorites.length),
+          }, childCount: items.length),
         ),
       ),
     ];

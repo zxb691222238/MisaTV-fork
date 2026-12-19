@@ -1,4 +1,5 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/logging/app_log.dart';
 import '../../models/vod.dart';
@@ -11,7 +12,7 @@ import '../../services/drive/uc_native.dart';
 import '../../state/app_state.dart';
 import '../raw_play.dart';
 
-/// 推送：粘贴网盘分享链接，用本机已绑定的网盘账号解链后直接播放。
+/// 支持 HTTP(S) 媒体直链和已适配的网盘分享。
 ///
 /// 复用播放器里已有的「免转存」原生解链（[resolveQuarkDirect] /
 /// [resolveUcDirect] / [resolveBaiduDirect]），只读分享、不转存、不写用户网盘；
@@ -24,7 +25,8 @@ Future<void> showDriveSharePushDialog(
   final text = await showDialog<String>(
     context: context,
     builder: (ctx) => AlertDialog(
-      title: const Text('推送网盘分享链接'),
+      title: const Text('推送播放'),
+      scrollable: true,
       content: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -34,8 +36,8 @@ Future<void> showDriveSharePushDialog(
             maxLines: 3,
             minLines: 1,
             decoration: const InputDecoration(
-              labelText: '分享链接',
-              hintText: '例如 https://pan.quark.cn/s/xxxx 或 https://pan.baidu.com/s/xxxx',
+              labelText: '视频直链或网盘分享链接',
+              hintText: 'https://example.com/video.m3u8',
             ),
             onChanged: (value) => draft = value,
             onFieldSubmitted: (value) => Navigator.of(ctx).pop(value),
@@ -49,6 +51,21 @@ Future<void> showDriveSharePushDialog(
         TextButton(
           onPressed: () => Navigator.of(ctx).pop(),
           child: const Text('取消'),
+        ),
+        TextButton.icon(
+          onPressed: () async {
+            final data = await Clipboard.getData(Clipboard.kTextPlain);
+            if (!ctx.mounted || ModalRoute.of(ctx)?.isCurrent != true) return;
+            final value = data?.text?.trim() ?? '';
+            if (value.isEmpty) {
+              ScaffoldMessenger.of(ctx)
+                  .showSnackBar(const SnackBar(content: Text('剪贴板中没有链接')));
+              return;
+            }
+            Navigator.of(ctx).pop(value);
+          },
+          icon: const Icon(Icons.content_paste_rounded),
+          label: const Text('粘贴并播放'),
         ),
         FilledButton(
           onPressed: () => Navigator.of(ctx).pop(draft),
@@ -146,6 +163,22 @@ class DriveBindStatus extends StatelessWidget {
   }
 }
 
+/// 保留原始签名查询串。支持没有扩展名的流地址，不接收本地路径或带账号的地址。
+String? directPushUrl(String input) {
+  final text = input.trim();
+  if (RegExp(r'[\s\x00-\x1F\\]').hasMatch(text)) return null;
+  final uri = Uri.tryParse(text);
+  if (uri == null ||
+      !{'http', 'https'}.contains(uri.scheme) ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty ||
+      _providerOf(text) != null ||
+      isLikelyVideoPage(text)) {
+    return null;
+  }
+  return text;
+}
+
 /// 解析分享链接并播放；失败时把原因告诉用户。返回是否成功起播。
 Future<bool> playDriveShare(
   BuildContext context,
@@ -155,8 +188,21 @@ Future<bool> playDriveShare(
   final messenger = ScaffoldMessenger.of(context);
   final provider = _providerOf(text);
   if (provider == null) {
+    final direct = directPushUrl(text);
+    if (direct != null) {
+      await openRawPlayback(
+        context,
+        title: '直链播放',
+        subtitle: '推送',
+        episodes: [Episode(name: '视频', url: direct)],
+        sourceKey: 'direct-push',
+        flag: '推送',
+        forceEmbedded: true,
+      );
+      return true;
+    }
     messenger.showSnackBar(
-      const SnackBar(content: Text('只认夸克 / UC / 百度网盘的分享链接')),
+      const SnackBar(content: Text('请提供 HTTP(S) 视频直链或夸克、UC、百度网盘分享链接')),
     );
     return false;
   }

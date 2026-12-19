@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
-import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:flutter_localizations/flutter_localizations.dart'
+    show GlobalWidgetsLocalizations;
+import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -15,6 +17,7 @@ import 'core/platform/player_window.dart';
 import 'core/platform/portable_app_data.dart';
 import 'core/platform/window_service.dart';
 import 'core/theme/app_theme.dart';
+import 'models/viewer_identity.dart';
 import 'services/cms_source.dart';
 import 'services/jar_spider_service.dart';
 import 'services/js_spider_service.dart';
@@ -32,6 +35,7 @@ import 'services/support_dir_migration.dart';
 import 'state/app_state.dart';
 import 'ui/pages/live_player_page.dart';
 import 'ui/pages/player_page.dart';
+import 'ui/widgets/drive_web_login_dialog.dart';
 
 /// 独立播放器子窗口的完整启动流程。
 ///
@@ -99,6 +103,11 @@ Future<void> runStandalonePlayerWindow(String payloadPath) async {
   sourceService.jar.guestDriveEnabled = () =>
       state.playerSettings.driveGuestLinks;
   await state.init(playerWindow: true);
+  // 子窗口的个人数据写入只进入待处理队列；每次入队尝试通知主窗口处理，
+  // 发送成功不等于已持久化，确认以共享存储里的主窗口落盘回执为准。
+  state.viewerRuntime?.notifyMain = () async {
+    await notifyMainPlayerWindow('viewer-sync');
+  };
   driveSeed.addAll(state.driveLocalSeed);
   state.addListener(
     () => driveSeed
@@ -143,6 +152,11 @@ Future<void> runStandalonePlayerWindow(String payloadPath) async {
     } catch (_) {}
     try {
       await LocalRelay.instance.stop();
+    } catch (_) {}
+    // 关窗前先请主窗口处理未落盘队列并等待确认（有限等待；未确认项保留在
+    // 共享队列，下次主窗口启动/同步时按绑定复查后重放）。
+    try {
+      await state.flushSecondaryViewerEvents();
     } catch (_) {}
     await notifyMainPlayerWindow('closed');
     await deletePlayerWindowPayload(payloadPath);
@@ -205,10 +219,12 @@ class _StandalonePlayerApp extends StatefulWidget {
 class _StandalonePlayerAppState extends State<_StandalonePlayerApp>
     with WindowListener {
   bool _closing = false;
+  final _navigatorKey = GlobalKey<NavigatorState>();
 
   @override
   void initState() {
     super.initState();
+    if (Platform.isWindows) installSpiderDriveLogin(_navigatorKey);
     windowManager.addListener(this);
   }
 
@@ -244,6 +260,7 @@ class _StandalonePlayerAppState extends State<_StandalonePlayerApp>
     return AnimatedBuilder(
       animation: state,
       builder: (context, _) => MaterialApp(
+        navigatorKey: _navigatorKey,
         debugShowCheckedModeBanner: false,
         theme: AppTheme.build(state.accentColor, Brightness.light),
         darkTheme: AppTheme.build(state.accentColor, Brightness.dark),
@@ -253,6 +270,9 @@ class _StandalonePlayerAppState extends State<_StandalonePlayerApp>
         localizationsDelegates: const [
           GlobalMaterialLocalizations.delegate,
           GlobalWidgetsLocalizations.delegate,
+          // 必须用 cupertino_ui 的实现：该包定义了独立的 CupertinoLocalizations
+          // 类型，flutter_localizations 的同名类与之不兼容，替换后 macOS/iOS 的
+          // Cupertino 菜单会静默回落成英文默认值（见 ADR 002）。
           GlobalCupertinoLocalizations.delegate,
         ],
         // 无边框子窗口没有系统边缘，缩放交给 `windowFrame` 的 Flutter 边缘层。
@@ -276,6 +296,9 @@ class _StandalonePlayerAppState extends State<_StandalonePlayerApp>
           startPositionMs: vod.startPositionMs,
           ephemeral: vod.ephemeral,
           historyEpisodeIndex: vod.historyEpisodeIndex,
+          viewerId: vod.viewerId == null ? null : ViewerId(vod.viewerId!),
+          viewerSessionId: vod.viewerSessionId,
+          versionId: vod.versionId,
           loadFullDetail: vod.loadFullDetail
               ? () => widget.state.sourceService.detail(
                   vod.site,

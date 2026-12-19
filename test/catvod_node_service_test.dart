@@ -288,6 +288,100 @@ module.exports = { start, stop };
     final home = jsonDecode(await service.invoke(site, 'home', const []));
     expect((home as Map)['class'], hasLength(1));
   });
+
+  test('Dart 定制版新式猫源依赖 catServerFactory / catDartServerPort 全局也能启动', () async {
+    final node = await _findNode();
+    if (node == null) {
+      markTestSkipped('测试机未安装 Node.js');
+      return;
+    }
+    final root = await Directory.systemTemp.createTemp('kniephos-catpaw-dart-');
+    // 这类 bundle 的 start() 直接引用宿主注入的全局：catServerFactory 用来建
+    // HTTP 服务器，catDartServerPort() 返回 Dart 消息桥端口（桌面端没有，返回 0
+    // 表示不启用）；并且会读传入的 start(config) 里的 config.color。
+    // runner 不补齐这两个全局时，start() 直接抛
+    // `catServerFactory is not defined`，导入报「猫源 Node 服务启动失败」。
+    const source = '''
+const http = require('node:http');
+
+let server = null;
+
+function start(config) {
+  return new Promise((resolve) => {
+    const color = config.color || [];
+    server = catServerFactory((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/config') {
+        res.end(JSON.stringify({
+          color,
+          video: {sites: [{
+            key: 'demo', name: '演示源', type: 3, api: '/spider/demo/3',
+            searchable: 1, quickSearch: 1
+          }]}
+        }));
+        return;
+      }
+      if (req.url === '/spider/demo/3/home') {
+        res.end(JSON.stringify({
+          class: [{type_id: 'movie', type_name: '电影'}], list: [],
+          dartPort: catDartServerPort()
+        }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    }, {});
+    server.listen(
+      Number(process.env.DEV_HTTP_PORT || 0),
+      process.env.DEV_HTTP_HOST || '127.0.0.1',
+      resolve
+    );
+  });
+}
+
+function stop() {
+  return new Promise((resolve) => {
+    if (!server) { resolve(); return; }
+    server.close(() => resolve());
+  });
+}
+
+module.exports = { start, stop };
+''';
+    final checksum = md5.convert(utf8.encode(source)).toString();
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((request) async {
+      if (request.uri.path.endsWith('.md5')) {
+        request.response.write(checksum);
+      } else {
+        request.response.add(utf8.encode(source));
+      }
+      await request.response.close();
+    });
+    final service = NodeCatVodService.forTesting(root: root, node: node);
+    addTearDown(() async {
+      await service.dispose();
+      await server.close(force: true);
+      await root.delete(recursive: true);
+    });
+
+    HttpOverrides.global = null;
+    final url = 'http://127.0.0.1:${server.port}/index.js.md5';
+    final text = await service.loadConfig(url);
+    final config = jsonDecode(text) as Map<String, dynamic>;
+    final sites = config['sites'] as List;
+    expect(sites, hasLength(1));
+    final site = SourceBean.fromJson(
+      Map<String, dynamic>.from(sites.first as Map),
+    );
+    expect(site.api, startsWith('nodecat://'));
+    expect(site.api, endsWith('/spider/demo/3'));
+
+    final home =
+        jsonDecode(await service.invoke(site, 'home', const [])) as Map;
+    expect(home['class'], hasLength(1));
+    expect(home['dartPort'], 0);
+  });
 }
 
 Future<String?> _findNode() async {

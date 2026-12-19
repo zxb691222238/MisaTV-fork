@@ -148,8 +148,13 @@ class _JsWorker {
       );
       final raw = _unwrap(res);
       final decoded = jsonDecode(raw is String ? raw : '$raw');
-      if (decoded is Map && decoded['ok'] != true) {
-        throw StateError('JS 蜘蛛加载失败：${decoded['error'] ?? raw}');
+      if (decoded is Map) {
+        // ok 与否都回显装载告警 / init 错误，避免「方法缺失 / 空列表」这类次要症状
+        // 把真正的根因（模块下载失败、init 抛错）盖住。抛错路径保持原样。
+        _logInitDiagnostics(decoded);
+        if (decoded['ok'] != true) {
+          throw StateError('JS 蜘蛛加载失败：${decoded['error'] ?? raw}');
+        }
       }
     }
 
@@ -168,6 +173,19 @@ class _JsWorker {
       }
     }
     return value;
+  }
+
+  void _logInitDiagnostics(Map<dynamic, dynamic> decoded) {
+    final warnings = decoded['warnings'];
+    if (warnings is List && warnings.isNotEmpty) {
+      final head = warnings.take(3).join(' | ');
+      final more = warnings.length > 3 ? ' …(+${warnings.length - 3})' : '';
+      debugPrint('[js_spider] 装载告警 ${warnings.length} 条：$head$more');
+    }
+    final initError = decoded['initError'];
+    if (initError is String && initError.isNotEmpty) {
+      debugPrint('[js_spider] init 阶段错误：$initError');
+    }
   }
 
   _SiteRuntime _createRuntime(

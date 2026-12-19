@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -20,7 +20,8 @@ import '../../models/source_health.dart';
 import '../../models/user_data.dart';
 import '../../services/artwork/artwork_service.dart';
 import '../../services/artwork/tmdb_auth.dart';
-import '../../services/backup_data.dart';
+import 'family_profiles_page.dart';
+import 'viewing_stats_host_page.dart';
 import '../../services/bundled_runtime.dart';
 import '../../services/update/update_service.dart';
 import '../../services/danmaku/danmaku_endpoints.dart';
@@ -37,8 +38,10 @@ import '../../services/live/live_ua_policy.dart';
 import '../../services/jvm/jvm_runtime.dart';
 import '../../services/mpv_extension.dart';
 import '../../services/player/external_players.dart';
+import '../../services/player/audio_loudness_processor.dart';
 import '../../services/py_runtime_service.dart';
 import '../../services/relay/local_relay.dart';
+import '../../services/playback/cache_download_identity.dart';
 import '../../state/app_state.dart';
 import '../widgets/drive_cookie_dialog.dart';
 import '../widgets/drive_web_login_dialog.dart';
@@ -46,7 +49,10 @@ import '../widgets/empty_state.dart';
 import '../widgets/glass.dart';
 import '../widgets/import_sheet.dart';
 import '../widgets/name_input_dialog.dart';
+import '../widgets/play_diagnosis_panel.dart';
+import '../widgets/backup_restore_flow.dart';
 import '../widgets/repo_picker.dart';
+import '../widgets/site_favorites.dart';
 import '../widgets/special_thanks.dart';
 import '../widgets/uc_tv_login_dialog.dart';
 import '../widgets/update_dialog.dart';
@@ -374,6 +380,11 @@ class SettingsPageState extends State<SettingsPage> {
                                 spacing: 4,
                                 runSpacing: 4,
                                 children: [
+                                  TextButton.icon(
+                                    onPressed: () => showSiteFavorites(context),
+                                    icon: const Icon(Icons.favorite_rounded),
+                                    label: const Text('站点收藏夹'),
+                                  ),
                                   if (!kIsWeb) ...[
                                     TextButton.icon(
                                       onPressed: () =>
@@ -1423,6 +1434,20 @@ class SettingsPageState extends State<SettingsPage> {
                           subtitle: const Text('退出播放器时保存进度，下次继续'),
                           contentPadding: EdgeInsets.zero,
                         ),
+                        if (AudioLoudnessProcessor.supported)
+                          SwitchListTile.adaptive(
+                            value: app.playerSettings.audioNormalize,
+                            onChanged: (v) => app.setPlayerSettings(
+                              app.playerSettings.copyWith(audioNormalize: v),
+                            ),
+                            title: const Text('音量标准化与峰值保护'),
+                            subtitle: Text(
+                              '仅内置播放器：统一到 '
+                              '${AudioLoudnessProcessor.targetLabel}，默认关闭；'
+                              '关闭后恢复原始输出，不改变用户音量/静音',
+                            ),
+                            contentPadding: EdgeInsets.zero,
+                          ),
                         SwitchListTile.adaptive(
                           value: app.playerSettings.miniWindowDragAnywhere,
                           onChanged: (v) => app.setPlayerSettings(
@@ -1461,6 +1486,39 @@ class SettingsPageState extends State<SettingsPage> {
                               app.setPlayerSettings(
                                 app.playerSettings.copyWith(
                                   historyLimit: value,
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                        SwitchListTile.adaptive(
+                          value: app.playerSettings.doubleTapPlayback,
+                          onChanged: (v) => app.setPlayerSettings(
+                            app.playerSettings.copyWith(doubleTapPlayback: v),
+                          ),
+                          title: const Text('双击画面暂停或继续'),
+                          subtitle: const Text('适用于内置点播播放器，关闭时双击切换全屏'),
+                          contentPadding: EdgeInsets.zero,
+                        ),
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('长按快进倍率'),
+                          subtitle: const Text('按住画面临时加速，松开恢复原倍速；关闭后长按不变速'),
+                          trailing: DropdownButton<double>(
+                            value: app.playerSettings.holdToSpeedRate,
+                            underline: const SizedBox.shrink(),
+                            items: [
+                              for (final rate in kHoldToSpeedRateChoices)
+                                DropdownMenuItem(
+                                  value: rate,
+                                  child: Text(holdToSpeedRateLabel(rate)),
+                                ),
+                            ],
+                            onChanged: (value) {
+                              if (value == null) return;
+                              app.setPlayerSettings(
+                                app.playerSettings.copyWith(
+                                  holdToSpeedRate: value,
                                 ),
                               );
                             },
@@ -1689,7 +1747,16 @@ class SettingsPageState extends State<SettingsPage> {
                               '支持暂停 / 继续 / 删除，也可只清记录、保留文件',
                           onTap: () => Navigator.of(context).push(
                             MaterialPageRoute<void>(
-                              builder: (_) => const VideoDownloadsPage(),
+                              builder: (_) => VideoDownloadsPage(
+                                cache: LocalRelay.instance.streamCache,
+                                identityForEntry: (entry) =>
+                                    cacheEntryDownloadIdentity(
+                                      memberId: app.activeViewerId.value,
+                                      subscriptionId: app.activeProfileId ?? '',
+                                      cacheKey: entry.key,
+                                    ),
+                                titleForEntry: cacheEntryDownloadTitle,
+                              ),
                             ),
                           ),
                         ),
@@ -1971,6 +2038,18 @@ class SettingsPageState extends State<SettingsPage> {
                       children: [
                         if (!kIsWeb) ...[
                           _ActionRow(
+                            icon: Icons.family_restroom_rounded,
+                            title: '家庭档案',
+                            subtitle: '成员、儿童限制、切换与按成员备份',
+                            onTap: () => openFamilyProfilesPage(context),
+                          ),
+                          _ActionRow(
+                            icon: Icons.insights_rounded,
+                            title: '年度观看报告',
+                            subtitle: '实际播放时长、观看天数与作品分布（按成员隔离）',
+                            onTap: () => openViewingStatsPage(context),
+                          ),
+                          _ActionRow(
                             icon: Icons.backup_outlined,
                             title: '导出设置备份',
                             subtitle: '订阅、收藏、历史、播放设置与网盘 Cookie（备份文件为明文）',
@@ -1981,6 +2060,15 @@ class SettingsPageState extends State<SettingsPage> {
                             title: '导入设置备份',
                             subtitle: '支持 MisaTV 备份与旧版 Win-Box 备份',
                             onTap: () => _restoreBackup(context),
+                          ),
+                          _ActionRow(
+                            icon: Icons.monitor_heart_outlined,
+                            title: '近期线路质量',
+                            subtitle: '本次运行内最近线路样本；按成员隔离，仅当前窗口',
+                            onTap: () => showRecentLineStatsDialog(
+                              context,
+                              memberKey: app.activeMemberKey,
+                            ),
                           ),
                           const Divider(height: 24),
                           _ActionRow(

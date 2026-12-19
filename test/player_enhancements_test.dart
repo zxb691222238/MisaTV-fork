@@ -6,6 +6,15 @@ import 'package:kniephos/services/player/skip_segments.dart';
 
 void main() {
   group('PlayerFit / PlayerSettings', () {
+    test('旧配置保留双击全屏，暂停偏好可持久化', () {
+      final settings = PlayerSettings.fromJson({});
+      expect(settings.doubleTapPlayback, isFalse);
+      final saved = settings
+          .copyWith(doubleTapPlayback: true)
+          .copyWith(speed: 1.5);
+      expect(PlayerSettings.fromJson(saved.toJson()).doubleTapPlayback, isTrue);
+    });
+
     test('非法画面比例回落到适应', () {
       expect(normalizePlayerFit('cover'), PlayerFit.cover);
       expect(normalizePlayerFit('bad'), PlayerFit.contain);

@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kniephos/app.dart';
@@ -14,12 +14,17 @@ import 'package:kniephos/services/js_spider_service.dart';
 import 'package:kniephos/services/live_service.dart';
 import 'package:kniephos/services/local_store.dart';
 import 'package:kniephos/services/py_spider_service.dart';
+import 'package:kniephos/services/matching/source_ranking.dart';
 import 'package:kniephos/services/search_service.dart';
 import 'package:kniephos/services/source_service.dart';
 import 'package:kniephos/state/app_state.dart';
+import 'package:kniephos/ui/immersive/immersive_history_page.dart';
 import 'package:kniephos/ui/immersive/immersive_library_page.dart';
+import 'package:kniephos/ui/immersive/immersive_widgets.dart';
+import 'package:kniephos/ui/pages/history_page.dart';
 import 'package:kniephos/ui/pages/player_page.dart';
 import 'package:kniephos/ui/widgets/library_tabs.dart';
+import 'package:kniephos/ui/widgets/poster_image.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 // The video_player implementation boundary is needed for deterministic retries.
 // ignore: depend_on_referenced_packages
@@ -156,8 +161,12 @@ class _EmptyHistorySearch extends SearchService {
   );
 
   @override
-  Stream<SearchProgress> search(String keyword, List<SourceBean> sites) =>
-      _results.stream;
+  Stream<SearchProgress> search(
+    String keyword,
+    List<SourceBean> sites, {
+    Set<String> blockedSources = const {},
+    AutoSwitchSearchFilter? autoFilter,
+  }) => _results.stream;
 
   void finish() {
     _results.add(
@@ -206,6 +215,44 @@ Widget _wrap(AppState app, Widget home) => AppScope(
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  testWidgets('历史页共用片名补图，不把播放请求头发给海报站点', (tester) async {
+    final app = await _app();
+    const item = HistoryItem(
+      key: 'movie',
+      name: '测试影片',
+      updatedAt: 1,
+      pic: 'https://example.invalid/poster.jpg',
+      headers: {'Referer': 'https://player.invalid/'},
+    );
+    app.history = [item];
+    for (final page in [const HistoryPage(), const ImmersiveHistoryPage()]) {
+      await tester.pumpWidget(_wrap(app, Scaffold(body: page)));
+      final poster = tester.widget<PosterImage>(find.byType(PosterImage));
+      expect(poster.name, item.name);
+      expect(poster.sources.single.$1, item.pic);
+      expect(poster.sources.single.$2, isEmpty);
+      expect(poster.cacheWidth, page is HistoryPage ? 200 : 420);
+    }
+  });
+
+  testWidgets('继续观看横卡补图，普通横卡保持原有加载方式', (tester) async {
+    for (final history in [true, false]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ImmersiveWideCard(
+              title: '测试影片',
+              fallback: 'https://example.invalid/wide.jpg',
+              historyPoster: history,
+              onTap: () {},
+            ),
+          ),
+        ),
+      );
+      expect(find.byType(PosterImage), history ? findsOneWidget : findsNothing);
+    }
+  });
 
   test('新历史保留成功请求详情的目录 ID，并继续用响应 ID 标识影片', () async {
     final app = await _app(directorySource: true);
@@ -302,7 +349,18 @@ void main() {
       );
       expect(button('上一集').onPressed, isNull);
       expect(button('下一集').onPressed, isNull);
-      button('播放列表').onPressed!();
+      // 顶栏播放列表已按 V3 去重；普通版走底栏「选集」，TV 语义从「更多」进入。
+      final episodesAction = find.byKey(
+        const ValueKey('chrome-action-episodes'),
+      );
+      if (episodesAction.hitTestable().evaluate().isNotEmpty) {
+        await tester.tap(episodesAction);
+      } else {
+        // TV 语义：C 键打开聚合菜单，再从菜单进入选集。
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('选集').last);
+      }
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
       expect(find.text('line · 共 1 集'), findsOneWidget);
@@ -328,7 +386,9 @@ void main() {
       }
       await tester.pumpAndSettle();
       expect(find.text('line · 共 ${detailFails ? 1 : 3} 集'), findsOneWidget);
-      Navigator.of(tester.element(find.text('选集'))).pop();
+      Navigator.of(
+        tester.element(find.text('line · 共 ${detailFails ? 1 : 3} 集')),
+      ).pop();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
       final expectedAction = detailFails ? isNull : isNotNull;
@@ -427,15 +487,8 @@ void main() {
     expect(detailLoads, 1);
     expect(app.history.single.episodeName, '第2集');
     expect(app.history.single.episodeIndex, 1);
-    tester
-        .widget<IconButton>(
-          find.byWidgetPredicate(
-            (widget) => widget is IconButton && widget.tooltip == '播放列表',
-          ),
-        )
-        .onPressed!();
-    await tester.pumpAndSettle();
-    expect(find.text('new · 共 2 集'), findsOneWidget);
+    // 顶栏播放列表已按 V3 去重；补全结果直接看播放器标题里的集名与新线路。
+    expect(find.textContaining('第2集 · 测试源 · new'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 3));
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));

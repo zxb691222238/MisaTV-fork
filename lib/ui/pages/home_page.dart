@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
 import '../../models/site_config.dart';
@@ -175,9 +175,10 @@ class _HomePageState extends State<HomePage> {
 
   /// 内容过滤开启时，把命中屏蔽词的条目从浏览列表里剔除。
   List<VodItem> _visibleItems(AppState app, List<VodItem> items) {
-    final filter = app.contentFilter;
-    if (!filter.active) return items;
-    return items.where((item) => !filter.blocksVod(item)).toList();
+    if (!app.contentFilter.active && !app.familyRestrictedActive) return items;
+    return items
+        .where((item) => app.familyAllowsVod(item, surface: 'recommend'))
+        .toList();
   }
 
   /// 内容过滤开启时，把命中屏蔽词的分类（如「伦理片」）从分类栏剔除，

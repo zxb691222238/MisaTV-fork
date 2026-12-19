@@ -1,0 +1,106 @@
+{
+  "note": "01C-1 匿名合成样本：名称、ID、进度均为虚构，不含真实用户数据、地址、Cookie 或令牌。",
+  "viewers": ["viewer-a", "viewer-b"],
+  "subscriptions": ["sub-main", "sub-backup"],
+  "records": [
+    {
+      "viewer": "viewer-a",
+      "source": {
+        "subscription": "sub-main",
+        "site": "site-alpha",
+        "vod": "1001",
+        "type": "cms"
+      },
+      "episode": { "season": 1, "episode": 16, "version": "standard" },
+      "positionMs": 300000,
+      "durationMs": 2700000,
+      "title": "合成示例剧 S1E16"
+    },
+    {
+      "viewer": "viewer-a",
+      "source": {
+        "subscription": "sub-main",
+        "site": "site-alpha",
+        "vod": "1001",
+        "type": "cms"
+      },
+      "episode": { "season": 2, "episode": 16, "version": "standard" },
+      "positionMs": 420000,
+      "durationMs": 2700000,
+      "title": "合成示例剧 S2E16"
+    },
+    {
+      "viewer": "viewer-a",
+      "source": {
+        "subscription": "sub-main",
+        "site": "site-alpha",
+        "vod": "1001",
+        "type": "cms"
+      },
+      "episode": { "special": 1, "version": "standard" },
+      "positionMs": 60000,
+      "durationMs": 900000,
+      "title": "合成示例剧 特别篇 1"
+    },
+    {
+      "viewer": "viewer-a",
+      "source": {
+        "subscription": "sub-main",
+        "site": "site-alpha",
+        "vod": "1001",
+        "type": "cms"
+      },
+      "episode": { "season": 1, "episode": 16, "version": "director-cut" },
+      "positionMs": 750000,
+      "durationMs": 3000000,
+      "title": "合成示例剧 S1E16 导演剪辑版"
+    },
+    {
+      "viewer": "viewer-a",
+      "source": {
+        "subscription": "sub-main",
+        "site": "site-beta",
+        "vod": "2002",
+        "type": "cms"
+      },
+      "episode": { "season": 1, "episode": 16, "version": "standard" },
+      "positionMs": 480000,
+      "durationMs": 2700000,
+      "title": "合成示例剧 跨源同集"
+    },
+    {
+      "viewer": "viewer-b",
+      "source": {
+        "subscription": "sub-main",
+        "site": "site-alpha",
+        "vod": "1001",
+        "type": "cms"
+      },
+      "episode": { "season": 1, "episode": 16, "version": "standard" },
+      "positionMs": 900000,
+      "durationMs": 2700000,
+      "title": "成员 B 同片不同进度"
+    },
+    {
+      "viewer": "viewer-a",
+      "source": {
+        "subscription": "sub-backup",
+        "site": "site-alpha",
+        "vod": "1001",
+        "type": "cms"
+      },
+      "episode": { "season": 1, "episode": 16, "version": "standard" },
+      "positionMs": 120000,
+      "durationMs": 2700000,
+      "title": "另一订阅同站点同影片号"
+    },
+    {
+      "viewer": "viewer-a",
+      "source": { "site": "site-alpha", "vod": "1001", "type": "cms" },
+      "episode": { "season": 1, "episode": 16, "version": "standard" },
+      "positionMs": 1000,
+      "durationMs": 2700000,
+      "title": "缺订阅上下文旧记录"
+    }
+  ]
+}

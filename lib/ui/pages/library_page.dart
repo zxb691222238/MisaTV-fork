@@ -1,11 +1,13 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
 import '../widgets/library_tabs.dart';
 import 'favorites_page.dart';
+import 'follow_center_page.dart';
 import 'history_page.dart';
+import 'viewing_stats_host_page.dart';
 
 /// 追片：把原本分开的「历史」与「收藏」合并成一个底部导航页。
 ///
@@ -63,10 +65,27 @@ class _LibraryPageState extends State<LibraryPage> {
                   LibrarySegmentedTabs(
                     value: _tab,
                     counts: {
-                      LibraryTab.history: app.history.length,
-                      LibraryTab.favorites: app.favorites.length,
+                      LibraryTab.history: app.history
+                          .where(app.familyAllowsHistory)
+                          .length,
+                      LibraryTab.favorites: app.favorites
+                          .where(app.familyAllowsFavorite)
+                          .length,
                     },
                     onChanged: _select,
+                  ),
+                  const Spacer(),
+                  TextButton.icon(
+                    key: const Key('library-open-viewing-stats'),
+                    onPressed: () => openViewingStatsPage(context),
+                    icon: const Icon(Icons.insights_rounded, size: 18),
+                    label: const Text('年度报告'),
+                  ),
+                  TextButton.icon(
+                    key: const Key('library-open-follow'),
+                    onPressed: () => openFollowCenterPage(context),
+                    icon: const Icon(Icons.playlist_play_rounded, size: 18),
+                    label: const Text('追剧中心'),
                   ),
                 ],
               ),

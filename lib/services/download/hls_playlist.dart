@@ -3,6 +3,12 @@
 // 只解析下载所需的最小信息：码率选择、分片地址、AES-128 密钥、初始化段、
 // BYTERANGE。中继已经把清单里的绝对地址改写回 `/play`，这里仍然按标准
 // 相对地址解析一次，兼容没有被改写的直连清单。
+//
+// MISA-05-01: 增加清单指纹与直播/未结束判断，防止源变更后把旧分片与新清单混拼。
+
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
 
 /// 主清单里的一档码率。
 class HlsVariant {
@@ -167,4 +173,34 @@ String resolveHlsUrl(String base, String ref) {
   } catch (_) {
     return value;
   }
+}
+
+/// 清单是否未结束（直播 / 仍在更新的点播清单）：没有 `#EXT-X-ENDLIST`。
+bool isHlsLivePlaylist(String text) => !text.contains('#EXT-X-ENDLIST');
+
+/// 分片地址的稳定部分：去掉查询串（签名 token 会轮换），保留路径。
+String _hlsStableUrlPart(String url) {
+  final uri = Uri.tryParse(url);
+  if (uri == null) return url;
+  final path = uri.path.isEmpty ? url : uri.path;
+  return path;
+}
+
+/// 媒体清单指纹：分片数量、序号、路径、BYTERANGE、加密/初始化标记一致才算同一份。
+///
+/// 源站换了清单（增删分片、换清晰度、改加密方式）时指纹不同，下载器必须
+/// 丢弃旧 `.part` 安全重下，不能把两份清单的分片拼在一起。
+String hlsPlaylistFingerprint(HlsPlaylist playlist) {
+  final buffer = StringBuffer();
+  buffer.writeln(
+    'init:${playlist.initUri == null ? '' : _hlsStableUrlPart(playlist.initUri!)}',
+  );
+  for (final segment in playlist.segments) {
+    buffer.writeln(
+      '${segment.sequence}|${_hlsStableUrlPart(segment.url)}|'
+      '${segment.range?.value ?? ''}|'
+      '${segment.keyUri == null ? 0 : 1}|${segment.ivHex ?? ''}',
+    );
+  }
+  return sha256.convert(utf8.encode(buffer.toString())).toString();
 }

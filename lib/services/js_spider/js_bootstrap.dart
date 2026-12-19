@@ -105,12 +105,42 @@ const String spiderJsBootstrap = r'''
       buffer: Number(opts.buffer == null ? 0 : opts.buffer),
       redirect: opts.redirect === 0 ? 0 : 1
     }), null);
-    if (!res || typeof res !== 'object') return { headers: {}, content: '' };
+    if (!res || typeof res !== 'object') {
+      return {
+        headers: {},
+        content: '',
+        status: 0,
+        ok: false,
+        url: String(url == null ? '' : url),
+        error: '请求失败：宿主无响应 ' + String(url == null ? '' : url)
+      };
+    }
     if (res.headers == null) res.headers = {};
     if (res.content == null) res.content = '';
     return res;
   }
   function req(url, options) { return __request(url, options); }
+  // curl 层失败（DNS / 连接 / 超时 / TLS）没有 HTTP 状态码。只有 catvod 路径
+  // （net.req / net.fetch）需要显式 error 字段；用 Object.defineProperty 非枚举挂载，
+  // 既不进 JSON.stringify(res)，也不会被 for...in 枚举成伪 header。全局 req / http
+  // 不补写，避免旧 drpy 源的 res 多出字段（回归面不可控）。
+  function __markCatVodFailure(res, url) {
+    if (!res || typeof res !== 'object') return res;
+    if (Number(res.status || 0) === 0 && res.error == null) {
+      try {
+        Object.defineProperty(res, 'error', {
+          enumerable: false, configurable: true, writable: true,
+          value: '请求失败：' + String(url == null ? '' : url)
+        });
+        Object.defineProperty(res, 'ok', {
+          enumerable: false, configurable: true, writable: true,
+          value: false
+        });
+      } catch (e) {}
+    }
+    return res;
+  }
+  function __catReq(url, opts) { return __markCatVodFailure(req(url, opts), url); }
   function _http(url, options) {
     if (options && options.async === false) return __request(url, options);
     var p = Promise.resolve(__request(url, options));
@@ -214,6 +244,225 @@ const String spiderJsBootstrap = r'''
   var __LOADING = {};
   var __MAIN_URL = '';
 
+  // catvod 虚拟模块：CatVod 5.9.x 宿主注入，提供可 `extends` 的 Spider 基类与网络通道。
+  // 新版 drpy2 脚本（qist lib/dual.js）首行就是 `import {Spider, net} from "catvod"`；
+  // 缺了它 Spider 为 undefined，`class App extends Spider` 直接抛
+  // 「parent class must be constructor」，整批源加载失败。
+  var __CATVOD = null;
+  // 运行级标记：本 QuickJS 引擎是否 import 过 catvod 虚拟模块。引擎按站点 key 创建
+  // （js_spider_worker.dart:129 `_runtimes[key]`），一源一引擎，标记即「该源用过 catvod」。
+  // 不在 __initSpider 里重置——模块体只在首次 init 执行，重置会让第二次 init 丢失形状。
+  var __CATVOD_USED = false;
+  function CatVodSpider() {}
+  // CatVod 的 fetch 是 Web 语义（Response）：源里常见 `fetch(url).then(r => r.text())`，
+  // 只回 {content,headers,status} 会在取 text()/json() 时 TypeError。这里按 Web Response
+  // 的常用面（text / json / arrayBuffer / blob / clone）做最小实现；
+  // QuickJS 没有 ReadableStream，`body` 只能是 null。
+  function __utf8Bytes(str) {
+    var out = [];
+    for (var i = 0; i < str.length; i++) {
+      var c = str.charCodeAt(i);
+      if (c < 0x80) {
+        out.push(c);
+      } else if (c < 0x800) {
+        out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+      } else if (c >= 0xd800 && c <= 0xdbff) {
+        // 高位代理项：只有后继落在低位代理区才算成对。孤立高位代理项（末尾或后跟
+        // 另一个高位）按 TextEncoder 语义输出 U+FFFD（EF BF BD），且不吞掉后继码元。
+        var d = i + 1 < str.length ? str.charCodeAt(i + 1) : -1;
+        if (d >= 0xdc00 && d <= 0xdfff) {
+          i++;
+          var cp = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00);
+          out.push(
+            0xf0 | (cp >> 18),
+            0x80 | ((cp >> 12) & 0x3f),
+            0x80 | ((cp >> 6) & 0x3f),
+            0x80 | (cp & 0x3f)
+          );
+        } else {
+          out.push(0xef, 0xbf, 0xbd);
+        }
+      } else if (c >= 0xdc00 && c <= 0xdfff) {
+        // 孤立低位代理项：同样输出 U+FFFD。
+        out.push(0xef, 0xbf, 0xbd);
+      } else {
+        out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+      }
+    }
+    return out;
+  }
+  function __bytesToArrayBuffer(bytes) {
+    var buf = new ArrayBuffer(bytes.length);
+    var view = new Uint8Array(buf);
+    for (var i = 0; i < bytes.length; i++) view[i] = bytes[i];
+    return buf;
+  }
+  // base64 → 原始字节（buffer:2 时宿主原生输出 base64，作为无损字节来源）。base64Decode
+  // 走宿主 __b64d，返回「每字符一字节」的字符串，逐字符取低 8 位即原始字节。
+  function __b64ToBytes(b64) {
+    var out = [];
+    try {
+      var decoded = base64Decode(String(b64 == null ? '' : b64));
+      for (var i = 0; i < decoded.length; i++) out.push(decoded.charCodeAt(i) & 0xff);
+    } catch (e) {}
+    return out;
+  }
+  // Web Headers 的常用面（get / has / forEach）。用非枚举属性挂到原对象上，
+  // 保留 headers['content-type'] 直读，也不会让上面的 for...in 把方法当成 header。
+  function __extendHeaders(h) {
+    if (!h || typeof h !== 'object' || typeof h.get === 'function') return h;
+    var lower = function (name) { return String(name == null ? '' : name).toLowerCase(); };
+    Object.defineProperty(h, 'get', {
+      enumerable: false, configurable: true, writable: true,
+      value: function (name) {
+        var key = lower(name);
+        for (var k in this) {
+          if (Object.prototype.hasOwnProperty.call(this, k) && String(k).toLowerCase() === key) {
+            return String(this[k]);
+          }
+        }
+        return null;
+      }
+    });
+    Object.defineProperty(h, 'has', {
+      enumerable: false, configurable: true, writable: true,
+      value: function (name) { return this.get(name) !== null; }
+    });
+    Object.defineProperty(h, 'forEach', {
+      enumerable: false, configurable: true, writable: true,
+      value: function (cb, thisArg) {
+        for (var k in this) {
+          if (Object.prototype.hasOwnProperty.call(this, k)) cb.call(thisArg, this[k], k, this);
+        }
+      }
+    });
+    return h;
+  }
+  function __catvodResponse(res, buffer, sharedBytes) {
+    var r = (res && typeof res === 'object') ? res : {};
+    var bufMode = Number(buffer == null ? 0 : buffer);
+    // 二进制模式：宿主 buffer:1 回字节数组（js_spider_worker.dart:342）、buffer:2 回 base64
+    // 文本（:343）。两者都不该被当文本 String 化（否则得到 "1,2,3" / base64 伪文本），
+    // 统一按二进制处理，字节走 arrayBuffer()/blob()。
+    var rawBytes = Array.isArray(r.content) ? r.content : null;
+    var content = r.content == null ? '' : String(r.content);
+    var binary = bufMode === 2 || rawBytes != null;
+    if (rawBytes != null) content = ''; // buffer:1：字节经 arrayBuffer() 取，content 置空
+    var status = Number(r.status || 0);
+    var headers = r.headers || {};
+    __extendHeaders(headers);
+    var type = '';
+    for (var k in headers) {
+      if (String(k).toLowerCase() === 'content-type') { type = String(headers[k]); break; }
+    }
+    // 字节只在首次 arrayBuffer()/blob() 时算一次；clone() 共享同一份缓存，
+    // 避免大 JSON 在每次 fetch / 每个方法 / clone 时重复全量编码。
+    var __bytesCache = null;
+    function __bytes() {
+      if (sharedBytes) return sharedBytes();
+      if (__bytesCache == null) {
+        if (rawBytes != null) __bytesCache = rawBytes;
+        else if (bufMode === 2) __bytesCache = __b64ToBytes(content);
+        else __bytesCache = __utf8Bytes(content);
+      }
+      return __bytesCache;
+    }
+    // 二进制响应上的文本方法必须显式拒绝：文案含 arrayBuffer，便于脚本作者定位。
+    function __rejectBinary() {
+      return Promise.reject(new Error('catvod net.fetch 的响应是二进制（buffer），请用 arrayBuffer()/blob()'));
+    }
+    return {
+      // catvod Response 按 Web fetch 语义：只有 200–299 才算 ok。
+      // 宿主 __net 的 ok 字段是 2xx+3xx 口径（js_spider_worker.dart:331），两者不共用；
+      // 这里只额外尊重宿主显式给的 ok:false（curl 层失败时 status 可能缺失）。
+      ok: (r.ok !== false) && status >= 200 && status < 300,
+      status: status,
+      url: r.url == null ? '' : String(r.url),
+      headers: headers,
+      body: null,
+      content: content,
+      text: function () { return binary ? __rejectBinary() : Promise.resolve(content); },
+      json: function () {
+        if (binary) return __rejectBinary();
+        return new Promise(function (resolve, reject) {
+          try { resolve(JSON.parse(content)); } catch (e) { reject(e); }
+        });
+      },
+      arrayBuffer: function () { return Promise.resolve(__bytesToArrayBuffer(__bytes())); },
+      blob: function () {
+        return Promise.resolve({
+          size: __bytes().length,
+          type: type,
+          text: function () { return binary ? __rejectBinary() : Promise.resolve(content); },
+          arrayBuffer: function () { return Promise.resolve(__bytesToArrayBuffer(__bytes())); }
+        });
+      },
+      clone: function () {
+        // headers 复用同一引用：__extendHeaders 对已有 get 的对象短路，重复包装无副作用；
+        // buffer 与字节缓存一并透传，clone 出的响应与本体口径一致。
+        return __catvodResponse(Object.assign({}, r, { headers: headers }), buffer, __bytes);
+      }
+    };
+  }
+  function __catvodModule() {
+    __CATVOD_USED = true;
+    if (__CATVOD) return __CATVOD;
+    var net = {
+      // catvod 源普遍 `await net.req(...)`。旧实现返回裸对象，await 同步通过，但一旦
+      // 脚本写 `.then()` / `Promise.all([net.req(...)])` 就会崩。这里在微任务里包一层，
+      // 调用即拿到可 await 的 Promise，res 引用不变（同步取值路径不受影响）。
+      req: function (url, opts) {
+        return Promise.resolve().then(function () { return __catReq(url, opts); });
+      },
+      fetch: function (url, opts) {
+        // buffer:1 → 字节数组、buffer:2 → base64 文本，均由 __catvodResponse 按二进制
+        // 处理（text()/json() 会显式拒绝，字节走 arrayBuffer()/blob()）。
+        var buffer = opts && opts.buffer != null ? Number(opts.buffer) : 0;
+        return Promise.resolve().then(function () {
+          var res = __catReq(url, opts);
+          if (res && res.error) throw new Error(String(res.error));
+          return __catvodResponse(res, buffer);
+        });
+      }
+    };
+    __CATVOD = { Spider: CatVodSpider, net: net, req: req, http: http };
+    return __CATVOD;
+  }
+  // 裸说明符 `catvod` / `catvod.js` 是宿主虚拟模块（Node 语义下这是模块名，不是文件路径），
+  // 命中即返回，不走宿主 __module 通道，避免多一次网络解析与抓取。
+  // 带路径的文件型说明符（`./catvod.js`、`.../lib/catvod.js?v=1`）可能是源自己的同名
+  // helper，先按真实文件加载，取不到源码再由 __looksCatVodFile 回退虚拟模块。
+  function __cleanSpec(spec) {
+    return String(spec == null ? '' : spec).split('?')[0].split('#')[0];
+  }
+  function __isCatVodSpec(spec) {
+    var s = __cleanSpec(spec);
+    return s === 'catvod' || s === 'catvod.js';
+  }
+  function __looksCatVodFile(spec) {
+    return /(^|\/)catvod\.js$/i.test(__cleanSpec(spec).replace(/\\/g, '/'));
+  }
+  function __isCatVodInstance(o) {
+    try { return o instanceof CatVodSpider; } catch (e) { return false; }
+  }
+  function __moduleWarn(spec, baseUrl, reason) {
+    try {
+      var text = '[module] 加载失败 spec=' + spec + ' base=' + String(baseUrl || '') +
+        ' reason=' + __errText(reason);
+      if (typeof console !== 'undefined' && console.warn) console.warn(text);
+      // 同时收集到全局，供 __kniephosInitSpider 的返回体回传给宿主日志（去重、上限 20 条）。
+      var list = G.__kniephosWarnings;
+      if (!Array.isArray(list)) { list = []; G.__kniephosWarnings = list; }
+      if (list.length < 20) {
+        var dup = false;
+        for (var i = 0; i < list.length; i++) { if (list[i] === text) { dup = true; break; } }
+        if (!dup) list.push(text);
+      } else if (list[list.length - 1] !== '…(已截断)') {
+        list.push('…(已截断)');
+      }
+    } catch (e) {}
+  }
+
   function __evalModule(code, key) {
     if (Object.prototype.hasOwnProperty.call(__MODULES, key)) return __MODULES[key];
     var module = { exports: {} };
@@ -231,9 +480,31 @@ const String spiderJsBootstrap = r'''
   function __requireFrom(spec, baseUrl) {
     spec = String(spec == null ? '' : spec);
     if (!spec) return {};
+    if (__isCatVodSpec(spec)) return __catvodModule();
     if (spec.indexOf('net.js') >= 0) return { req: req, http: http };
+    // 路径型 catvod.js 取不到源码时会回退虚拟模块。回退结果必须缓存，否则多个模块
+    // 各自 require 同名 catvod.js 时会重复做相对路径解析 + 最长 20s 的同步抓取。
+    // key 用 baseUrl 所在目录而非完整 base 文件，同目录的两个模块才能共享回退结果。
+    var catKey = null;
+    if (__looksCatVodFile(spec)) {
+      var catBase = String(baseUrl || '');
+      var cut = catBase.lastIndexOf('/');
+      if (cut >= 0) catBase = catBase.substring(0, cut + 1);
+      catKey = '@catvod:' + catBase + ':' + __cleanSpec(spec);
+    }
+    if (catKey && Object.prototype.hasOwnProperty.call(__MODULES, catKey)) {
+      return __MODULES[catKey];
+    }
     var r = __json(__callNative('__module', { spec: spec, baseUrl: String(baseUrl || '') }), null);
-    if (!r || !r.ok) return {};
+    if (!r || !r.ok) {
+      if (catKey) {
+        __moduleWarn(spec, baseUrl, '同名 catvod.js 未取到源码，回退虚拟模块');
+        __MODULES[catKey] = __catvodModule();
+        return __MODULES[catKey];
+      }
+      __moduleWarn(spec, baseUrl, '模块不存在或下载失败');
+      return {};
+    }
     var key = r.key || spec;
     if (Object.prototype.hasOwnProperty.call(__MODULES, key)) return __MODULES[key];
     if (__LOADING[key]) return {};
@@ -242,6 +513,7 @@ const String spiderJsBootstrap = r'''
       return __evalModule(r.source, key);
     } catch (e) {
       __MODULES[key] = {};
+      __moduleWarn(spec, baseUrl, e);
       return {};
     } finally {
       delete __LOADING[key];
@@ -471,6 +743,10 @@ const String spiderJsBootstrap = r'''
   function __hasModuleSyntax(src) {
     return /(^|[\n;])\s*(import|export)\b/.test(src);
   }
+  // 记录装载期被吞掉的异常根因，供最终「未导出蜘蛛对象」的错误文本附加。
+  function __notePickError(e) {
+    try { G.__kniephosPickError = __errText(e); } catch (_) {}
+  }
   function __pickSpider(exp) {
     var spider = null;
     var isCat = false;
@@ -479,9 +755,40 @@ const String spiderJsBootstrap = r'''
         spider = exp.__jsEvalReturn();
         isCat = true;
       }
-    } catch (e) {}
+    } catch (e) { __notePickError(e); }
+    // 新版 dual.js 在兼容分支把旧方法名对象写到 __JS_SPIDER__，优先采用。
+    if (!spider && __looksLikeSpider(G.__JS_SPIDER__)) spider = G.__JS_SPIDER__;
     if (!spider && exp && exp.default != null) {
-      try { spider = typeof exp.default === 'function' ? exp.default() : exp.default; } catch (e) {}
+      var d = exp.default;
+      if (typeof d === 'function') {
+        // 带 prototype 的函数既可能是 class，也可能是普通工厂函数。对工厂函数来说
+        // `new d()` 会先执行一遍函数体，若结果不是蜘蛛对象再调用 d() 就会执行第二次
+        // （init 发请求、建 timer、写全局等副作用被叠加）。因此这里保证函数体最多执行
+        // 一次：可 new 的只走 new（工厂返回对象时 new 会直接采用返回值），箭头函数 /
+        // 方法简写等不可 new 的才直接调用。
+        // 另：箭头函数 / 方法简写 / async 函数没有 prototype，走下面的直接调用分支；
+        // generator（含 async generator）有 prototype 却不可 new，会进 ctorLike 分支
+        // 被 catch 吞掉且不回退，因此不支持作为默认导出。
+        var ctorLike = false;
+        try { ctorLike = d.prototype != null && typeof d.prototype === 'object'; } catch (e) {}
+        if (ctorLike) {
+          try {
+            var inst = new d();
+            if (__looksLikeSpider(inst)) {
+              spider = inst;
+              // catvod 类源的 init 收 {stype, skey, ext}（与 hiker / cat.js 同构）
+              if (__isCatVodInstance(inst)) isCat = true;
+            }
+          } catch (e) { __notePickError(e); }
+        } else {
+          try {
+            var v = d();
+            if (__looksLikeSpider(v)) spider = v;
+          } catch (e) { __notePickError(e); }
+        }
+      } else if (__looksLikeSpider(d)) {
+        spider = d;
+      }
     }
     if (!__looksLikeSpider(spider) && __looksLikeSpider(exp)) spider = exp;
     if (!__looksLikeSpider(spider)) {
@@ -490,10 +797,37 @@ const String spiderJsBootstrap = r'''
     }
     return { spider: spider, isCat: isCat };
   }
+  // catvod 类源的 init 入参：新写法读 `ext.ext` / `ext.stype` / `ext.skey`，而同一批
+  // 源里仍有旧写法直接 `JSON.parse(ext)` / `String(ext)`。宿主传入的 extText 是
+  // 二次编码后的 JSON 文本，parsed 是解码一次得到的原文。对象上挂非枚举的
+  // toString / valueOf 返回解码后的原文，于是 JSON.parse 的非字符串入参会经 ToString
+  // 走到原文，两种写法同时成立；非枚举保证 JSON.stringify 只看到三个字段。
+  function __catvodInitArg(extText, parsed) {
+    var raw = parsed == null ? extText : parsed;
+    var text = typeof raw === 'string' ? raw : __stringifyArg(raw);
+    var arg = { stype: 3, skey: '', ext: raw };
+    try {
+      Object.defineProperty(arg, 'toString', {
+        enumerable: false, configurable: true, writable: true,
+        value: function () { return text; }
+      });
+      Object.defineProperty(arg, 'valueOf', {
+        enumerable: false, configurable: true, writable: true,
+        value: function () { return text; }
+      });
+    } catch (e) {}
+    return arg;
+  }
   function __initSpider(source, apiUrl, ext, isModule) {
     __MAIN_URL = String(apiUrl || '');
     __SPIDER = null;
     __STYLE = 'unknown';
+    // 同一个 QuickJS 运行时会被多个站点复用，清掉上一个源写下的全局蜘蛛。
+    try { G.__JS_SPIDER__ = undefined; } catch (e) {}
+    try { G.__kniephosPickError = undefined; } catch (e) {}
+    // 每次装载重置告警与 init 错误快照，避免上一源的信息串进本次返回体。
+    try { G.__kniephosWarnings = []; } catch (e) {}
+    try { G.__kniephosInitError = undefined; } catch (e) {}
     var exp;
     if (isModule) {
       var key = __MAIN_URL || 'spider.js';
@@ -508,7 +842,9 @@ const String spiderJsBootstrap = r'''
       if (mod && __looksLikeSpider(mod)) picked.spider = mod;
     }
     if (!__looksLikeSpider(picked.spider)) {
-      throw new Error('脚本未导出可识别的蜘蛛对象（__jsEvalReturn / default / 方法集）');
+      var pickErr = '';
+      try { pickErr = G.__kniephosPickError ? '\n' + G.__kniephosPickError : ''; } catch (e) {}
+      throw new Error('脚本未导出可识别的蜘蛛对象（__jsEvalReturn / default / 方法集）' + pickErr);
     }
     __SPIDER = picked.spider;
     var has = function (m) { return typeof __SPIDER[m] === 'function'; };
@@ -518,10 +854,17 @@ const String spiderJsBootstrap = r'''
       var arg = ext == null ? '' : ext;
       var parsedExt = null;
       if (typeof arg === 'string') parsedExt = __json(arg, null);
-      var initArg = picked.isCat
-        ? { stype: 3, skey: '', ext: parsedExt == null ? arg : parsedExt }
+      // 用 catvod 形状的 init 入参：本引擎用过 catvod 虚拟模块（dual.js / cat.js），
+      // 或被 __isCatVodInstance 识别（new Spider() 子类）。单靠 picked.isCat 会漏掉
+      // 「模块级 import catvod 后导出普通对象、init 里内联 new Spider()」的 dual.js。
+      var initArg = (__CATVOD_USED || picked.isCat)
+        ? __catvodInitArg(arg, parsedExt)
         : (parsedExt == null ? arg : parsedExt);
-      try { __SPIDER.init(initArg); } catch (e) {}
+      try { __SPIDER.init(initArg); } catch (e) {
+        // init 内的失败不能静默：告警进日志，错误文本留到全局供诊断。
+        __moduleWarn('init', __MAIN_URL, e);
+        G.__kniephosInitError = __errText(e);
+      }
     }
     return __STYLE;
   }
@@ -529,6 +872,17 @@ const String spiderJsBootstrap = r'''
     if (v == null) return '';
     if (typeof v === 'string') return v;
     try { return JSON.stringify(v); } catch (e) { return String(v); }
+  }
+  // 运行期失败的统一出口：若 init 曾抛错，把根因前置到错误文本里（§14.5）。
+  // 只在真失败时拼接，正常返回不受影响。
+  function __failText(e) {
+    var msg = __errText(e);
+    try {
+      if (G.__kniephosInitError != null && String(G.__kniephosInitError) !== '') {
+        msg = 'init 阶段错误: ' + String(G.__kniephosInitError) + '\n' + msg;
+      }
+    } catch (_) {}
+    return msg;
   }
   function __callSpider(action, args) {
     var names = __METHODS[action] || [action];
@@ -542,12 +896,12 @@ const String spiderJsBootstrap = r'''
         var r = fn.apply(__SPIDER, args || []);
         if (r && typeof r.then === 'function') {
           r.then(function (v) { resolve(__stringifyResult(v)); },
-                 function (e) { resolve(JSON.stringify({ __error: __errText(e) })); });
+                 function (e) { resolve(JSON.stringify({ __error: __failText(e) })); });
         } else {
           resolve(__stringifyResult(r));
         }
       } catch (e) {
-        resolve(JSON.stringify({ __error: __errText(e) }));
+        resolve(JSON.stringify({ __error: __failText(e) }));
       }
     });
   }
@@ -557,6 +911,14 @@ const String spiderJsBootstrap = r'''
     if (!Array.isArray(args)) args = [args];
     return __callSpider(action, args);
   }
+  function __warningsOf() {
+    try { return Array.isArray(G.__kniephosWarnings) ? G.__kniephosWarnings.slice() : []; }
+    catch (e) { return []; }
+  }
+  function __initErrorOf() {
+    try { return G.__kniephosInitError == null ? null : String(G.__kniephosInitError); }
+    catch (e) { return null; }
+  }
   G.__kniephosInitSpider = function (source, apiUrl, extJson, isModule) {
     try {
       var style = __initSpider(
@@ -565,9 +927,21 @@ const String spiderJsBootstrap = r'''
         extJson,
         isModule === true
       );
-      return JSON.stringify({ ok: true, style: style });
+      // 成功也回传 warnings / initError：装载期吞掉的模块异常、init 抛错的根因，
+      // 都要能在宿主侧落日志，否则只表现为「方法缺失 / 空列表」的次要症状。
+      return JSON.stringify({
+        ok: true,
+        style: style,
+        warnings: __warningsOf(),
+        initError: __initErrorOf()
+      });
     } catch (e) {
-      return JSON.stringify({ ok: false, error: __errText(e) });
+      return JSON.stringify({
+        ok: false,
+        error: __errText(e),
+        warnings: __warningsOf(),
+        initError: __initErrorOf()
+      });
     }
   };
   G.__kniephosInvoke = function (action, argsJson) {

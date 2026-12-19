@@ -74,6 +74,9 @@ class LocalRelay {
   /// 边播边缓存的磁盘实现；未启用 / 未配置目录时为 null。
   StreamDiskCache? _streamCache;
 
+  /// 当前档案：完整视频缓存条目带上 owner，下载页按成员展示/保留。
+  String Function()? cacheOwnerProvider;
+
   /// `/img` 的封面磁盘缓存：跨启动复用，避免每次打开都重新下载 200KB 图。
   ///
   /// 只缓存 200 状态的图片响应，上限 256MB（超过后按最后修改时间淘汰到 200MB）。
@@ -455,6 +458,9 @@ class LocalRelay {
 
   /// 边播缓存的磁盘目录（播放器「下载视频」复用它，空 = 未启用）。
   String get streamCacheDir => _streamCache?.dir ?? '';
+
+  /// 公共缓存实例：下载页、设置页、淘汰与保留必须共用同一份内存状态。
+  StreamDiskCache? get streamCache => _streamCache;
 
   /// 清空边播缓存目录。
   Future<void> clearStreamCache() async {
@@ -1032,11 +1038,20 @@ class LocalRelay {
         upstream.statusCode == 200 &&
         _responseHeader(upstream, HttpHeaders.contentEncodingHeader).isEmpty &&
         _cacheableContentType(contentType);
+    final wholeVideo =
+        cacheable &&
+        _responseHeader(upstream, HttpHeaders.contentRangeHeader).isEmpty &&
+        upstream.contentLength > 0 &&
+        _wholeVideoContentType(contentType);
     final writer = cacheable
         ? await _streamCache!.open(
             cacheKey,
             contentType: contentType,
             length: upstream.contentLength,
+            persistable: wholeVideo,
+            wholeResource: wholeVideo,
+            notPersistableReason: wholeVideo ? '' : '分片或非完整视频响应',
+            owner: wholeVideo ? (cacheOwnerProvider?.call() ?? '') : '',
           )
         : null;
 
@@ -1213,6 +1228,19 @@ class LocalRelay {
         value.contains('octet-stream') ||
         value.contains('mp2t') ||
         value.contains('mp4');
+  }
+
+  /// 只有整段完整视频才可转离线：HLS 分片/清单、音频、图片都不算。
+  static bool _wholeVideoContentType(String type) {
+    final value = type.toLowerCase().split(';').first.trim();
+    return value == 'video/mp4' ||
+        value == 'video/x-matroska' ||
+        value == 'video/quicktime' ||
+        value == 'video/webm' ||
+        value == 'video/x-msvideo' ||
+        value == 'video/x-flv' ||
+        value == 'video/mpeg' ||
+        value == 'video/x-m4v';
   }
 
   Future<void> _handleFile(HttpRequest request) async {

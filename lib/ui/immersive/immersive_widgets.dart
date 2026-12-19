@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:ui' show ImageFilter;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../../app.dart';
@@ -13,6 +13,7 @@ import '../detail_opener.dart';
 import '../spider_action_opener.dart';
 import '../widgets/hover_marquee_text.dart';
 import '../widgets/mouse_drag_scroll.dart';
+import '../widgets/poster_image.dart';
 import 'designed_title.dart';
 import 'hero_title_style.dart';
 import 'immersive_metrics.dart';
@@ -515,15 +516,26 @@ class _ImmersivePoster extends StatelessWidget {
   const _ImmersivePoster({
     required this.url,
     required this.title,
+    required this.historyPoster,
     this.headers = const <String, String>{},
   });
 
   final String url;
+  final bool historyPoster;
   final String title;
   final Map<String, String> headers;
 
   @override
   Widget build(BuildContext context) {
+    if (historyPoster) {
+      return PosterImage(
+        name: title,
+        year: '',
+        sources: [(url, headers)],
+        cacheWidth: 420,
+        placeholder: _placeholder(context),
+      );
+    }
     final display = doubanImageDisplayUrl(url);
     if (display.isEmpty) return _placeholder(context);
     return Image.network(
@@ -575,6 +587,7 @@ class ImmersiveCard extends StatefulWidget {
     this.year = '',
     this.subtitle = '',
     this.fallback = '',
+    this.historyPoster = false,
     this.imageHeaders = const <String, String>{},
     this.badge = '',
     required this.onTap,
@@ -592,6 +605,7 @@ class ImmersiveCard extends StatefulWidget {
   final String year;
   final String subtitle;
   final String fallback;
+  final bool historyPoster;
   final Map<String, String> imageHeaders;
   final String badge;
   final VoidCallback onTap;
@@ -681,6 +695,7 @@ class _ImmersiveCardState extends State<ImmersiveCard> {
                         duration: const Duration(milliseconds: 220),
                         curve: Curves.easeOut,
                         child: _ImmersivePoster(
+                          historyPoster: widget.historyPoster,
                           url: widget.fallback,
                           headers: widget.imageHeaders,
                           title: widget.title,
@@ -836,6 +851,7 @@ class ImmersiveWideCard extends StatelessWidget {
     required this.onTap,
     this.subtitle = '',
     this.fallback = '',
+    this.historyPoster = false,
     this.imageHeaders = const <String, String>{},
     this.badge = '',
     this.progress = 0,
@@ -850,6 +866,7 @@ class ImmersiveWideCard extends StatelessWidget {
   final String title;
   final String subtitle;
   final String fallback;
+  final bool historyPoster;
   final Map<String, String> imageHeaders;
   final String badge;
   final double progress;
@@ -910,6 +927,7 @@ class ImmersiveWideCard extends StatelessWidget {
                         duration: const Duration(milliseconds: 240),
                         curve: Curves.easeOut,
                         child: _ImmersivePoster(
+                          historyPoster: historyPoster,
                           url: fallback,
                           headers: imageHeaders,
                           title: title,

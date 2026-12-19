@@ -1,6 +1,8 @@
 package com.kniephos.uibridge;
 
 import android.app.Dialog;
+import android.widget.EditText;
+import android.widget.TextView;
 
 /**
  * 桌面端「原生对话框 → Flutter」桥接的入口。
@@ -17,6 +19,8 @@ public final class UiBridge {
         void onDialogShown(Dialog dialog);
 
         void onDialogDismissed(Dialog dialog);
+
+        default void onTextChanged(TextView view) {}
     }
 
     private static volatile Listener listener;
@@ -44,6 +48,16 @@ public final class UiBridge {
             } catch (Throwable t) {
                 System.err.println("[UiBridge] onDialogDismissed 失败: " + t);
             }
+        }
+    }
+    public static void textChanged(TextView view) {
+        Listener current = listener;
+        // Editable fields can contain credentials and use a Flutter-owned input controller.
+        if (current == null || view instanceof EditText) return;
+        try {
+            current.onTextChanged(view);
+        } catch (Throwable t) {
+            System.err.println("[UiBridge] onTextChanged failed: " + t.getClass().getSimpleName());
         }
     }
 }

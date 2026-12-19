@@ -520,32 +520,10 @@ Future<void> _restoreBackup(BuildContext context) async {
     );
     if (path == null) return;
     final text = await FileDialogService.readText(path);
-    final data = BackupData.parse(text);
     if (!context.mounted) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('导入设置备份？'),
-        content: const Text(
-          '会用备份内容覆盖当前的订阅档案、收藏、历史、播放设置与网盘 Cookie。\n'
-          '备份文件里的网盘凭据是明文，请只导入你信任的文件。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('覆盖导入'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) return;
-    await app.restoreBackupData(data);
+    final result = await restoreBackupNormal(context, app, rawText: text);
     if (!context.mounted) return;
-    _settingsSnack(context, '设置备份已导入');
+    _settingsSnack(context, result.message);
   } catch (e) {
     if (context.mounted) _settingsSnack(context, '导入备份失败：$e');
   }

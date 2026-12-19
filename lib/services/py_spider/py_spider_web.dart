@@ -38,6 +38,10 @@ class PySpiderService {
 
   Future<String> live(SourceBean site, String url) async => '';
 
+  Future<String> action(SourceBean site, String action) async => '';
+
+  void clearScriptCache() {}
+
   Future<SpiderProxyResult> proxy(
     SourceBean site,
     Map<String, String> params,

@@ -1,4 +1,5 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kniephos/app.dart';
 import 'package:kniephos/core/net/app_http.dart';
@@ -14,6 +15,8 @@ import 'package:kniephos/state/app_state.dart';
 import 'package:kniephos/ui/immersive/immersive_features_page.dart';
 import 'package:kniephos/ui/immersive/immersive_settings_page.dart';
 import 'package:kniephos/ui/immersive/immersive_settings_widgets.dart';
+import 'package:kniephos/ui/immersive/immersive_tokens.dart';
+import 'package:kniephos/ui/immersive/immersive_widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 Future<AppState> _app() async {
@@ -41,6 +44,11 @@ Widget _wrap(AppState app, Widget home) => AppScope(
     home: Scaffold(body: home),
   ),
 );
+
+FocusNode _focusUnder(WidgetTester tester, Finder item) {
+  final focus = find.descendant(of: item, matching: find.byType(Focus)).first;
+  return tester.widget<Focus>(focus).focusNode!;
+}
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
@@ -81,7 +89,7 @@ void main() {
     expect(find.text('允许其他设备推送到本机'), findsOneWidget);
   });
 
-  testWidgets('手机横屏：设置条目不再被头部挤到屏幕外', (tester) async {
+  testWidgets('手机横屏：设置条目不再被头部挤到屏幕外（TV/普通均无溢出）', (tester) async {
     tester.view.physicalSize = const Size(851, 393);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
@@ -89,12 +97,109 @@ void main() {
     final app = await _app();
     await tester.pumpWidget(_wrap(app, const ImmersiveSettingsPage()));
     await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
 
     final rows = find.byType(TvSettingRow);
     expect(rows, findsWidgets);
-    // 第一条设置必须完整落在可视区内：原来头部（标题 + 四行胶囊）就占满整屏。
+    // 第一条设置必须完整落在可视区内：原来头部（标题 + 四行胶囊）就占满整屏，
+    // TV 定义下会触发底部 39px 的 RenderFlex 溢出。
     final first = tester.getRect(rows.first);
     expect(first.top, greaterThanOrEqualTo(0));
     expect(first.bottom, lessThanOrEqualTo(393));
+  });
+
+  testWidgets('多尺寸设置页：无溢出、首项可见、遥控器可聚焦并切换分类', (tester) async {
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+    for (final size in const [
+      Size(851, 393),
+      Size(960, 540),
+      Size(1280, 720),
+      Size(1920, 1080),
+      Size(390, 844),
+    ]) {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1.0;
+      final app = await _app();
+      await tester.pumpWidget(_wrap(app, const ImmersiveSettingsPage()));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull, reason: 'size=$size 不应出现布局溢出');
+      final rows = find.byType(TvSettingRow);
+      expect(rows, findsWidgets, reason: 'size=$size 应有设置条目');
+      final first = tester.getRect(rows.first);
+      expect(first.top, greaterThanOrEqualTo(0), reason: 'size=$size 首项顶部可见');
+      expect(
+        first.bottom,
+        lessThanOrEqualTo(size.height),
+        reason: 'size=$size 首项底部可见',
+      );
+
+      // 前两个分类胶囊无论顶栏滚不滚动都在首屏内：验证遥控器可达、
+      // 确定键切换分类，切换后焦点环保持可见。
+      Finder pillOf(String title) => find
+          .ancestor(
+            of: find.text(title),
+            matching: find.byType(ImmersiveFocusable),
+          )
+          .first;
+      final firstPill = pillOf('订阅配置');
+      final firstNode = _focusUnder(tester, firstPill);
+      firstNode.requestFocus();
+      await tester.pump();
+      expect(firstNode.hasFocus, isTrue, reason: 'size=$size 首个分类胶囊可聚焦');
+      final firstPillRect = tester.getRect(firstPill);
+      expect(
+        firstPillRect.left,
+        greaterThanOrEqualTo(0),
+        reason: 'size=$size 首个胶囊左侧可见',
+      );
+      expect(
+        firstPillRect.right,
+        lessThanOrEqualTo(size.width),
+        reason: 'size=$size 首个胶囊右侧可见',
+      );
+
+      final pill = pillOf('站点');
+      final node = _focusUnder(tester, pill);
+      node.requestFocus();
+      await tester.pump();
+      expect(node.hasFocus, isTrue, reason: 'size=$size 分类胶囊可聚焦');
+      final pillRect = tester.getRect(pill);
+      expect(
+        pillRect.left,
+        greaterThanOrEqualTo(0),
+        reason: 'size=$size 胶囊左侧可见',
+      );
+      expect(
+        pillRect.right,
+        lessThanOrEqualTo(size.width),
+        reason: 'size=$size 胶囊右侧可见',
+      );
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.text('可用站点'), findsOneWidget, reason: 'size=$size 应切到站点分类');
+      final container = tester.widget<AnimatedContainer>(
+        find
+            .ancestor(
+              of: find.text('站点'),
+              matching: find.byType(AnimatedContainer),
+            )
+            .first,
+      );
+      final decoration = container.decoration! as BoxDecoration;
+      final accent = Theme.of(tester.element(find.text('站点')))
+          .colorScheme
+          .primary;
+      expect(
+        decoration.border!.top.color,
+        ImmersiveTokens.focusRing(accent),
+        reason: 'size=$size 切换分类后焦点环可见',
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
   });
 }

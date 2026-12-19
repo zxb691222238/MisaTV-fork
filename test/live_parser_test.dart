@@ -4,6 +4,15 @@ import 'package:kniephos/services/live_parser.dart';
 import 'package:kniephos/services/live_service.dart';
 
 void main() {
+  test('直播线路中的井号键帽和线路分隔符可同时出现', () {
+    final groups = LiveParser.parseToGroups(
+      '电视台,https://example.org/#️⃣/1.m3u8#https://example.org/2.m3u8',
+    );
+    final urls = groups.single.channels.single.urls;
+    expect(urls, hasLength(2));
+    expect(Uri.parse(urls.first).pathSegments, ['#️⃣', '1.m3u8']);
+  });
+
   group('根部 headers 按 host 补频道请求头', () {
     test('命中的频道补 UA / Referer，未命中的不动', () {
       const txt = '''

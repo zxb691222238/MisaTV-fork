@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Typeface;
 import android.text.Editable;
 import android.view.View;
+import com.kniephos.uibridge.UiBridge;
 
 /**
  * 桌面端 TextView stub。
@@ -32,6 +33,7 @@ public class TextView extends View {
 
     public void setText(CharSequence text) {
         mText = text == null ? "" : text;
+        UiBridge.textChanged(this);
     }
 
     public void setText(int resid) {}

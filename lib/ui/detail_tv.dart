@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'detail_opener.dart';
 import 'tv_detail_page.dart';

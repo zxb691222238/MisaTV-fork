@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
 import '../../models/live.dart';
@@ -659,7 +659,7 @@ class _ChannelGrid extends StatelessWidget {
           : () => onCatchup(channel, programsOf),
       onTap: () {
         if (lines.isEmpty) return;
-        // 多条线路时默认起播源 1；其余线路在播放器顶栏的「N 条线路」里切换。
+        // 播放器优先恢复上次成功线路，默认起播源 1；其余线路在播放器顶栏的「N 条线路」里切换。
         onPlay(channel, lines.first);
       },
     );

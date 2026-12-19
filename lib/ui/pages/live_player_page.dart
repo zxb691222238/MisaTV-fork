@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:fvp/fvp.dart';
 import 'package:video_player/video_player.dart';
@@ -16,6 +16,7 @@ import '../../core/net/proxy_runtime.dart';
 import '../../core/platform/sleep_inhibitor.dart';
 import '../../core/platform/window_service.dart';
 import '../../core/utils/text_utils.dart';
+import '../../services/player/media_info_compat.dart';
 import '../../models/live.dart';
 import '../../models/site_config.dart';
 import '../../models/user_data.dart';
@@ -27,6 +28,8 @@ import '../../services/live/tvbus.dart';
 import '../../services/live_service.dart';
 import '../../services/boss_key/boss_key_service.dart';
 import '../../services/relay/local_relay.dart';
+import '../../services/diagnostics/play_diagnosis.dart';
+import '../widgets/play_diagnosis_panel.dart';
 import '../widgets/app_title_bar.dart';
 import '../widgets/hover_marquee_text.dart';
 import '../widgets/player_overlay_settings.dart';
@@ -47,6 +50,7 @@ class LivePlayerPage extends StatefulWidget {
     this.epgEntries = const {},
     this.initialGroup = '',
     this.onExit,
+    this.ephemeral = false,
   });
 
   final LiveBean bean;
@@ -65,6 +69,9 @@ class LivePlayerPage extends StatefulWidget {
 
   /// 独立窗口模式下退出播放器（关闭子窗口）；为空 = 普通路由返回。
   final Future<void> Function()? onExit;
+
+  /// 临时 / 无痕直播会话：不归档统计样本，也不生成可复制报告。
+  final bool ephemeral;
 
   @override
   State<LivePlayerPage> createState() => _LivePlayerPageState();
@@ -107,9 +114,16 @@ class _LivePlayerPageState extends State<LivePlayerPage>
   bool _sleepHeld = false;
   String _error = '';
   int _openSeq = 0;
+
+  // 02A 播放诊断（直播）：请求/尝试句柄只记录固定枚举与相对耗时。
+  int? _liveDiagReqId;
+  _LiveDiagHandle? _liveDiag;
+  bool _liveDiagInitialized = false;
+  bool _liveDiagHadRequest = false;
+  bool _liveDiagBufferingActive = false;
   Timer? _hideTimer;
 
-  /// 打开失败时是否已经自动换过线路：每次进入页面最多自动切一次，避免循环重切。
+  /// 打开失败时是否已经自动换过线路：每次换台最多自动切一次，避免循环重切。
   bool _autoSwitchTried = false;
 
   /// 「详情」悬浮层开关与每秒刷新时钟 / 码率 / EPG 进度的计时器。
@@ -186,6 +200,7 @@ class _LivePlayerPageState extends State<LivePlayerPage>
     if (_opened) return;
     _opened = true;
     final app = AppScope.of(context);
+    _line = app.store.preferredLine(widget.bean, _channel, widget.initialLine);
     _immersiveMode = app.playerSettings.immersiveMode;
     // 移动端播放时自动横屏：进入直播播放器即请求横屏并隐藏系统栏（沉浸模式），
     // 避免白色状态栏/导航条盖住播放器按键；退出时（dispose）恢复。
@@ -214,10 +229,146 @@ class _LivePlayerPageState extends State<LivePlayerPage>
     WidgetsBinding.instance.addPostFrameCallback((_) => _open(_line));
   }
 
+  bool _lineRecorded = false;
+
+  PlayKernel _diagLiveKernel() {
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      return PlayKernel.exoPlayer;
+    }
+    if (defaultTargetPlatform == TargetPlatform.windows ||
+        defaultTargetPlatform == TargetPlatform.linux ||
+        defaultTargetPlatform == TargetPlatform.macOS) {
+      return PlayKernel.fvpLibmdk;
+    }
+    return PlayKernel.unknown;
+  }
+
+  PlayPlatform _diagLivePlatform() {
+    switch (defaultTargetPlatform) {
+      case TargetPlatform.windows:
+        return PlayPlatform.windows;
+      case TargetPlatform.android:
+        return PlayPlatform.android;
+      case TargetPlatform.iOS:
+        return PlayPlatform.ios;
+      case TargetPlatform.macOS:
+        return PlayPlatform.macos;
+      case TargetPlatform.linux:
+        return PlayPlatform.linux;
+      case TargetPlatform.fuchsia:
+        return kIsWeb ? PlayPlatform.web : PlayPlatform.unknown;
+    }
+  }
+
+  void _diagBeginLiveRequest() {
+    final recorder = PlayDiagnosisRecorder.instance;
+    _liveDiagReqId = recorder.beginRequest(
+      kind: PlayKind.live,
+      platform: _diagLivePlatform(),
+      kernel: _diagLiveKernel(),
+      startKind: _liveDiagHadRequest ? PlayStartKind.warm : PlayStartKind.cold,
+      ephemeral: widget.ephemeral,
+      memberKey: AppScope.of(context).activeMemberKey,
+    );
+    _liveDiagHadRequest = true;
+    _liveDiag = null;
+    _liveDiagInitialized = false;
+    _liveDiagBufferingActive = false;
+  }
+
+  _LiveDiagHandle? _diagBeginLiveAttempt(
+    int? requestId, {
+    required bool switched,
+    required LiveLine line,
+  }) {
+    if (requestId == null) return null;
+    // 稳定线路标识：订阅/分组/频道/线路名与线路序号，不含临时签名地址。
+    final lineIndex = _lines.indexWhere((l) => l.url == line.url);
+    final stableName = line.name.trim().isNotEmpty
+        ? line.name.trim()
+        : 'idx:$lineIndex';
+    // 用当前频道 `_channel` 而不是打开时的 `widget.channel`：换台后请求归属
+    // 必须跟随当前频道，否则归档样本会覆盖到原频道统计上。
+    final lineIdentity =
+        'live|${widget.bean.name}|$_groupName|${_channel.name}|$lineIndex|$stableName';
+    final sourceIdentity = 'live|${widget.bean.name}|${_channel.name}';
+    final token = PlayDiagnosisRecorder.instance.beginAttempt(
+      requestId,
+      isRetry: switched,
+      isSwitched: switched,
+      lineIdentity: lineIdentity,
+      sourceIdentity: sourceIdentity,
+    );
+    final handle = token == null ? null : _LiveDiagHandle(requestId, token);
+    _liveDiag = handle;
+    _liveDiagInitialized = false;
+    _liveDiagBufferingActive = false;
+    return handle;
+  }
+
+  void _diagLiveFail(
+    _LiveDiagHandle? diag,
+    AttemptOutcome outcome,
+    DiagnoseFailure failure,
+  ) {
+    diag?.endAttempt(outcome, failure);
+  }
+
+  void _diagTrackLiveBuffering(VideoPlayerValue value) {
+    final diag = _liveDiag;
+    if (diag == null || !_liveDiagInitialized) return;
+    final recorder = PlayDiagnosisRecorder.instance;
+    final active =
+        value.isBuffering &&
+        value.isPlaying &&
+        _error.isEmpty &&
+        !_resolvingLive;
+    if (active && !_liveDiagBufferingActive) {
+      _liveDiagBufferingActive = true;
+      recorder.markBufferingStart(
+        diag.requestId,
+        userPaused: !value.isPlaying,
+        started: true,
+      );
+    } else if (!active && _liveDiagBufferingActive) {
+      _liveDiagBufferingActive = false;
+      recorder.markBufferingEnd(diag.requestId);
+    }
+  }
+
+  void _diagLiveClosePlayback() {
+    final diag = _liveDiag;
+    if (diag == null) return;
+    PlayDiagnosisRecorder.instance.closePlayback(diag.requestId);
+    _liveDiagInitialized = false;
+    _liveDiagBufferingActive = false;
+  }
+
+  bool get _resolvingLive => _controller == null;
+
+  Future<void> _showLiveDiagnosis() async {
+    await showPlayDiagnosisSheet(
+      context,
+      recorder: PlayDiagnosisRecorder.instance,
+      memberKey: AppScope.of(context).activeMemberKey,
+    );
+  }
+
   void _onPlayerValue() {
     final controller = _controller;
     if (controller == null || !mounted) return;
     final value = controller.value;
+    if (!_lineRecorded &&
+        !value.hasError &&
+        value.isPlaying &&
+        !value.isBuffering &&
+        value.position > Duration.zero &&
+        _lines.length > 1) {
+      _lineRecorded = true;
+      unawaited(
+        AppScope.of(context).store.rememberLine(widget.bean, _channel, _line),
+      );
+    }
     setState(() {
       _playing = value.isPlaying;
       _buffering = value.isBuffering;
@@ -229,6 +380,24 @@ class _LivePlayerPageState extends State<LivePlayerPage>
       }
     });
     _syncSleepInhibitor();
+    if (value.hasError) {
+      final diag = _liveDiag;
+      if (diag != null) {
+        if (diag.startupSucceeded) {
+          PlayDiagnosisRecorder.instance.notePlaybackFailure(diag.requestId);
+        } else {
+          PlayDiagnosisRecorder.instance.endRequest(
+            diag.requestId,
+            outcome: RequestOutcome.failed,
+            failure: DiagnoseFailure.playbackError,
+          );
+        }
+        _liveDiagInitialized = false;
+        _liveDiagBufferingActive = false;
+      }
+    } else {
+      _diagTrackLiveBuffering(value);
+    }
   }
 
   /// 直播播放中同样阻止系统自动休眠 / 关屏；暂停、出错时恢复默认策略。
@@ -341,22 +510,22 @@ class _LivePlayerPageState extends State<LivePlayerPage>
     return '打开直播失败：$raw';
   }
 
-  /// 当前线路打不开时自动换下一条（每次进入页面最多一次，避免循环重切）。
+  /// 当前线路打不开时自动换下一条（每次换台最多一次，避免循环重切）。
   bool _scheduleNextLine(int seq) {
     if (_autoSwitchTried || _lines.length < 2) return false;
     final idx = _lines.indexWhere((l) => l.url == _line.url);
-    if (idx < 0 || idx + 1 >= _lines.length) return false;
-    final next = _lines[idx + 1];
+    if (idx < 0) return false;
+    final next = _lines[(idx + 1) % _lines.length];
     _autoSwitchTried = true;
     AppLog.i('live', '线路失败自动切换 ${_channel.name} -> ${redactUrl(next.url)}');
     Future<void>.delayed(const Duration(milliseconds: 700), () {
       if (!mounted || seq != _openSeq) return;
-      unawaited(_open(next));
+      unawaited(_open(next, autoSwitch: true));
     });
     return true;
   }
 
-  Future<void> _open(LiveLine line) async {
+  Future<void> _open(LiveLine line, {bool autoSwitch = false}) async {
     // 频道地址可能带 `@referer=...@user-agent=...` 形式的头（TVBox 常见写法）：
     // 直接丢给 Uri.parse 会得到一个无效地址，播放器只能报 invalid media。
     var cleanUrl = splitUrlHeadersClean(line.url);
@@ -384,7 +553,31 @@ class _LivePlayerPageState extends State<LivePlayerPage>
           'ua=${headers['User-Agent'] ?? ''} ref=${headers['Referer'] ?? ''} '
           'url=${redactUrl(cleanUrl)}',
     );
+    _lineRecorded = false;
     final seq = ++_openSeq;
+    if (!autoSwitch ||
+        _liveDiagReqId == null ||
+        !PlayDiagnosisRecorder.instance.isRequestOpen(_liveDiagReqId!)) {
+      _diagBeginLiveRequest();
+    }
+    final diagReq = _liveDiagReqId;
+    final diag = _diagBeginLiveAttempt(
+      diagReq,
+      switched: autoSwitch,
+      line: line,
+    );
+    diag?.stageStart(PlayStage.link);
+    void cancelStale() {
+      diag?.endAttempt(AttemptOutcome.cancelled, DiagnoseFailure.cancelled);
+      if (diagReq != null) {
+        PlayDiagnosisRecorder.instance.endRequest(
+          diagReq,
+          outcome: RequestOutcome.cancelled,
+          failure: DiagnoseFailure.cancelled,
+        );
+      }
+    }
+
     setState(() {
       _line = line;
       _error = '';
@@ -395,6 +588,7 @@ class _LivePlayerPageState extends State<LivePlayerPage>
     _controller = null;
     old?.removeListener(_onPlayerValue);
     unawaited(old?.dispose());
+    var attemptInitialized = false;
     try {
       // TVBus P2P：频道地址是 tvbus://，交给 Go 引擎换成它自己起的本地 HLS。
       if (cleanUrl.startsWith('tvbus://')) {
@@ -440,6 +634,20 @@ class _LivePlayerPageState extends State<LivePlayerPage>
       if (viaRelay) {
         AppLog.i('live', '经中继/代理打开直播 ${redactUrl(cleanUrl)}');
       }
+      if (diag != null) {
+        diag.stageEnd(PlayStage.link);
+        if (viaRelay) {
+          diag.stageStart(PlayStage.relay);
+          diag.stageEnd(PlayStage.relay);
+          diag.setRelayThroughput(
+            ThroughputAvailability.unattributedSharedCounter,
+          );
+        } else {
+          diag.stageUnknown(PlayStage.relay);
+          diag.setRelayThroughput(ThroughputAvailability.directNoRelay);
+        }
+        diag.stageUnknown(PlayStage.resolve);
+      }
       final controller = VideoPlayerController.networkUrl(
         Uri.parse(target),
         httpHeaders: viaRelay ? const {} : headers,
@@ -451,10 +659,20 @@ class _LivePlayerPageState extends State<LivePlayerPage>
       );
       _controller = controller;
       controller.addListener(_onPlayerValue);
+      diag?.stageStart(PlayStage.init);
       await controller.initialize();
+      diag?.stageEnd(PlayStage.init);
+      diag?.firstFrameUnavailable();
+      attemptInitialized = true;
       await controller.setVolume(_volume);
       await controller.play();
-      if (seq != _openSeq || !mounted) return;
+      if (seq != _openSeq || !mounted) {
+        cancelStale();
+        return;
+      }
+      final wasCurrent = identical(diag, _liveDiag);
+      diag?.freezeStartup();
+      if (wasCurrent) _liveDiagInitialized = true;
       setState(() {
         _buffering = false;
         _playing = controller.value.isPlaying;
@@ -462,13 +680,41 @@ class _LivePlayerPageState extends State<LivePlayerPage>
       _syncSleepInhibitor();
       _showControls();
     } catch (e) {
-      if (seq != _openSeq || !mounted) return;
+      if (seq != _openSeq || !mounted) {
+        cancelStale();
+        return;
+      }
       AppLog.e('live', '打开直播失败 ${_channel.name} url=${redactUrl(cleanUrl)}', e);
+      final failure = e is TimeoutException
+          ? DiagnoseFailure.initTimeout
+          : PlayDiagnosisRecorder.classifyFailure(
+              kind: '$e'.contains('Source error') || '$e'.contains('VideoError')
+                  ? 'format'
+                  : 'init',
+              message: '$e',
+            );
+      if (diag != null && diag.startupSucceeded) {
+        PlayDiagnosisRecorder.instance.notePlaybackFailure(diag.requestId);
+      } else {
+        if (!attemptInitialized) {
+          diag?.stageEnd(PlayStage.init, failed: true);
+        }
+        _diagLiveFail(diag, AttemptOutcome.failed, failure);
+      }
       final controller = _controller;
       _controller = null;
       controller?.removeListener(_onPlayerValue);
       unawaited(controller?.dispose());
       final switching = _scheduleNextLine(seq);
+      if (!switching && diagReq != null) {
+        PlayDiagnosisRecorder.instance.endRequest(
+          diagReq,
+          outcome: RequestOutcome.failed,
+          failure: failure,
+        );
+      }
+      _liveDiagInitialized = false;
+      _liveDiagBufferingActive = false;
       setState(() {
         _buffering = false;
         _controls = true;
@@ -823,23 +1069,19 @@ class _LivePlayerPageState extends State<LivePlayerPage>
     final controller = _controller;
     if (controller == null) return null;
     try {
-      final info = controller.getMediaInfo();
+      final info = compatMediaInfo(controller.getMediaInfo());
       if (info == null) return null;
-      final video = (info.video?.isNotEmpty ?? false)
-          ? info.video!.first
-          : null;
-      final audio = (info.audio?.isNotEmpty ?? false)
-          ? info.audio!.first
-          : null;
+      final video = info.video.isNotEmpty ? info.video.first : null;
+      final audio = info.audio.isNotEmpty ? info.audio.first : null;
       return _LiveMediaStats(
-        width: video?.codec.width ?? 0,
-        height: video?.codec.height ?? 0,
-        fps: video?.codec.frameRate ?? 0,
+        width: video?.width ?? 0,
+        height: video?.height ?? 0,
+        fps: video?.frameRate ?? 0,
         bitRate: info.bitRate,
-        videoCodec: video?.codec.codec ?? '',
-        audioCodec: audio?.codec.codec ?? '',
-        audioChannels: audio?.codec.channels ?? 0,
-        format: info.format ?? '',
+        videoCodec: video?.codec ?? '',
+        audioCodec: audio?.codec ?? '',
+        audioChannels: audio?.channels ?? 0,
+        format: info.format,
       );
     } catch (_) {
       return null;
@@ -933,6 +1175,7 @@ class _LivePlayerPageState extends State<LivePlayerPage>
   }
 
   Future<void> _exitPage() async {
+    _diagLiveClosePlayback();
     final exit = widget.onExit;
     if (exit != null) {
       await exit();
@@ -1116,6 +1359,7 @@ class _LivePlayerPageState extends State<LivePlayerPage>
 
   @override
   void dispose() {
+    _diagLiveClosePlayback();
     if (_channel.urls.any((url) => url.startsWith('tvbus://'))) {
       unawaited(TvBusService.instance.stop());
     }
@@ -1288,6 +1532,12 @@ class _LivePlayerPageState extends State<LivePlayerPage>
                                     ),
                                     const SizedBox(width: 8),
                                   ],
+                                  TextButton(
+                                    key: const Key('live-error-diagnosis'),
+                                    onPressed: _showLiveDiagnosis,
+                                    child: const Text('本次播放诊断'),
+                                  ),
+                                  const SizedBox(width: 8),
                                   TextButton(
                                     onPressed: _requestExit,
                                     child: const Text('返回'),
@@ -1514,6 +1764,12 @@ class _LivePlayerPageState extends State<LivePlayerPage>
                                               onTap: _toggleDetails,
                                               onLongPress: _showDetailsSettings,
                                             ),
+                                            _barAction(
+                                              icon:
+                                                  Icons.monitor_heart_outlined,
+                                              label: '诊断',
+                                              onTap: _showLiveDiagnosis,
+                                            ),
                                             IconButton(
                                               tooltip: '刷新',
                                               onPressed: () => _open(_line),
@@ -1689,7 +1945,9 @@ class _LivePlayerPageState extends State<LivePlayerPage>
       _error = '';
       _controls = true;
     });
-    unawaited(_open(lines.first));
+    _autoSwitchTried = false;
+    final store = AppScope.of(context).store;
+    unawaited(_open(store.preferredLine(widget.bean, channel, lines.first)));
   }
 
   Future<void> _showLines() async {
@@ -2127,6 +2385,42 @@ class _ChannelPickerSheetState extends State<_ChannelPickerSheet> {
 }
 
 /// 桌面端从 fvp（libmdk）读到的直播媒体信息，供「详情」悬浮层显示。
+/// 直播不可变诊断句柄：旧回调只持有旧句柄，不会改写新尝试/新请求。
+class _LiveDiagHandle {
+  _LiveDiagHandle(this.requestId, this.token);
+
+  final int requestId;
+  final PlayAttemptToken token;
+  bool startupSucceeded = false;
+
+  PlayDiagnosisRecorder get _r => PlayDiagnosisRecorder.instance;
+
+  void stageStart(PlayStage stage) =>
+      _r.markStageStart(requestId, token, stage);
+
+  void stageEnd(PlayStage stage, {bool failed = false}) =>
+      _r.markStageEnd(requestId, token, stage, failed: failed);
+
+  void stageUnknown(PlayStage stage) =>
+      _r.markStageUnknown(requestId, token, stage);
+
+  void endAttempt(AttemptOutcome outcome, DiagnoseFailure failure) =>
+      _r.endAttempt(requestId, token, outcome, failure: failure);
+
+  void setRelayThroughput(ThroughputAvailability availability) =>
+      _r.setRelayThroughput(requestId, token, availability);
+
+  void firstFrameUnavailable() =>
+      _r.markFirstFrameUnavailable(requestId, token);
+
+  void freezeStartup() {
+    if (startupSucceeded) return;
+    startupSucceeded = true;
+    _r.endAttempt(requestId, token, AttemptOutcome.success);
+    _r.freezeStartup(requestId, success: true);
+  }
+}
+
 class _LiveMediaStats {
   const _LiveMediaStats({
     this.width = 0,

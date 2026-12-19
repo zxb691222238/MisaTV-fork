@@ -1,7 +1,9 @@
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kniephos/core/app_variant.dart';
+import 'package:kniephos/ui/immersive/immersive_tokens.dart';
 import 'package:kniephos/ui/pages/player/player_sheet.dart';
 
 /// 播放器面板条目的鼠标悬停焦点。
@@ -161,11 +163,12 @@ void main() {
     expect(toggled, isTrue);
   });
 
-  testWidgets('普通模式下聚焦也不画焦点环', (tester) async {
+  testWidgets('普通模式聚焦不画焦点环；TV 定义聚焦画环、失焦后消失', (tester) async {
     final first = FocusNode();
     addTearDown(first.dispose);
 
-    // 没有 AppScope（或普通模式）= 非遥控器语义：焦点照常接管，但不画绿框。
+    // 没有 AppScope（或普通模式）= 非遥控器语义：焦点照常接管，但不画绿框；
+    // TV 定义会强制遥控器焦点语义（kMisaTv），聚焦必须显示焦点环。
     await tester.pumpWidget(_host(first: first));
     await _mouseIn(tester, find.text('画面比例'));
     expect(first.hasFocus, isTrue);
@@ -174,7 +177,26 @@ void main() {
       find.byType(AnimatedContainer).first,
     );
     final decoration = container.decoration! as BoxDecoration;
-    expect(decoration.border!.top.color, Colors.transparent);
-    expect(decoration.boxShadow, isNull);
+    if (!kMisaTv) {
+      expect(decoration.border!.top.color, Colors.transparent);
+      expect(decoration.boxShadow, isNull);
+      return;
+    }
+
+    final accent = Theme.of(tester.element(find.text('画面比例')))
+        .colorScheme
+        .primary;
+    expect(decoration.border!.top.color, ImmersiveTokens.focusRing(accent));
+    expect(decoration.boxShadow, isNotNull);
+
+    first.unfocus();
+    await tester.pumpAndSettle();
+    final after =
+        tester
+                .widget<AnimatedContainer>(find.byType(AnimatedContainer).first)
+                .decoration!
+            as BoxDecoration;
+    expect(after.border!.top.color, Colors.transparent);
+    expect(after.boxShadow, isNull);
   });
 }

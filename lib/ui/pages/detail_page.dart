@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../../app.dart';
@@ -15,6 +15,7 @@ import '../../services/discover/cover_images.dart';
 import '../../services/discover/discover_models.dart';
 import '../../services/drive/drive_line_hint.dart';
 import '../../services/jar_spider/hyms_native.dart';
+import '../../services/player/episode_target.dart';
 import '../../services/torrent/torrent_play.dart';
 import '../../state/app_state.dart';
 import '../open_player.dart';
@@ -27,6 +28,7 @@ import '../widgets/hover_marquee_text.dart';
 import '../widgets/hyms_captcha_dialog.dart';
 import '../widgets/mouse_drag_scroll.dart';
 import '../widgets/poster_card.dart';
+import '../widgets/poster_image.dart';
 import '../immersive/designed_title.dart';
 import '../immersive/hero_title_style.dart';
 import '../immersive/immersive_category_page.dart';
@@ -42,6 +44,9 @@ class DetailPage extends StatefulWidget {
     required this.item,
     this.autoPlay = false,
     this.fromStart = false,
+    this.initialEpisodeName,
+    this.initialEpisodeNumber,
+    this.initialStartPositionMs = 0,
   });
   final VodItem item;
 
@@ -50,6 +55,12 @@ class DetailPage extends StatefulWidget {
 
   /// 配合 [autoPlay]：忽略历史进度，从第一集 / 开头播放。
   final bool fromStart;
+
+  /// 明确目标集（追剧卡片 / 通知点击）：按名称或可信集号定位，
+  /// 不再退回历史记录的模糊续播。名称与集号都为空时才按历史。
+  final String? initialEpisodeName;
+  final int? initialEpisodeNumber;
+  final int initialStartPositionMs;
 
   @override
   State<DetailPage> createState() => _DetailPageState();
@@ -228,19 +239,30 @@ class _DetailPageState extends State<DetailPage> {
         final flag = _flag ?? '';
         final episodes = detail.episodeList(flag);
         if (episodes.isNotEmpty) {
+          final explicit = _resolveInitialEpisode(episodes);
+          final hasExplicit =
+              (widget.initialEpisodeName?.trim().isNotEmpty ?? false) ||
+              widget.initialEpisodeNumber != null;
           final sameLine =
               history != null && (history.flag.isEmpty || history.flag == flag);
           final resumeIndex = history?.episodeIndex ?? 0;
           final canResume =
               sameLine && resumeIndex >= 0 && resumeIndex < episodes.length;
-          final index = widget.fromStart ? 0 : (canResume ? resumeIndex : 0);
-          final startMs = widget.fromStart || !canResume
-              ? 0
-              : history.positionMs;
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (!mounted) return;
-            unawaited(_playEpisode(index, startMs: startMs));
-          });
+          final index =
+              explicit ??
+              (widget.fromStart ? 0 : (canResume ? resumeIndex : 0));
+          final startMs = explicit != null
+              ? widget.initialStartPositionMs
+              : (widget.fromStart || !canResume ? 0 : history.positionMs);
+          if (hasExplicit && explicit == null) {
+            // 明确目标已失效：停在此页让用户选集，不能静默用历史或第一集顶替。
+            _toast('目标剧集不在当前线路，请手动选择');
+          } else {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) return;
+              unawaited(_playEpisode(index, startMs: startMs));
+            });
+          }
         }
       }
     } catch (e) {
@@ -335,8 +357,7 @@ class _DetailPageState extends State<DetailPage> {
     Navigator.of(context).popUntil((route) => route.isFirst);
   }
 
-  void _openCover(String url, Map<String, String> headers) {
-    if (url.isEmpty) return;
+  void _openCover(ImageProvider image) {
     showDialog<void>(
       context: context,
       builder: (ctx) => Dialog(
@@ -348,9 +369,8 @@ class _DetailPageState extends State<DetailPage> {
             maxScale: 4,
             child: ClipRRect(
               borderRadius: BorderRadius.circular(16),
-              child: Image.network(
-                url,
-                headers: headers.isEmpty ? null : headers,
+              child: Image(
+                image: image,
                 fit: BoxFit.contain,
                 errorBuilder: (_, _, _) => const SizedBox.shrink(),
               ),
@@ -442,6 +462,15 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
+  /// 明确目标集定位：先精确名称，再按可信集号（季+集）匹配；
+  /// 特别篇/未知集号不退回数组下标，避免线路顺序变化导致错播。
+  int? _resolveInitialEpisode(List<Episode> episodes) =>
+      resolveEpisodeIndexForTarget(
+        episodes: episodes,
+        name: widget.initialEpisodeName,
+        number: widget.initialEpisodeNumber,
+      );
+
   /// 打开播放器：先在详情页遮罩下取链 / 解析 / 登录，成功后带已解析地址
   /// 进入播放器；失败或超时则在同一个遮罩里显示错误。
   Future<void> _playEpisode(
@@ -466,6 +495,8 @@ class _DetailPageState extends State<DetailPage> {
     // 可选增强（哔哩）不拦：没 Cookie 也能播 360P / 480P，只是画质低。
     final hint = driveHintFromFlag(flag);
     if (allowLogin &&
+        !(site.isJarSpider &&
+            app.sourceService.jar.supportsWindowsNativePlaybackScan(flag)) &&
         hint != null &&
         hint.supported &&
         !hint.optional &&
@@ -524,6 +555,28 @@ class _DetailPageState extends State<DetailPage> {
     final config = app.config;
     if (config == null) return;
 
+    // The standalone player owns a separate Flutter isolate and its own
+    // JarSpiderService. Start playback there so the first QR authorization and
+    // later episode switches share that same authenticated JVM.
+    if (site.isJarSpider &&
+        app.sourceService.jar.supportsWindowsNativePlaybackScan(flag) &&
+        shouldUseStandalonePlayer(app)) {
+      await openVodPlayer(
+        context,
+        app,
+        PlayerSession(
+          detail: detail,
+          site: site,
+          flag: flag,
+          episodeIndex: index,
+          episodes: episodes,
+          startPositionMs: startMs,
+        ),
+        rootNavigator: true,
+      );
+      return;
+    }
+
     var cancelled = false;
     var stopped = false;
     final gate = ValueNotifier<_PlayGateState>(const _PlayGateState.loading());
@@ -555,6 +608,10 @@ class _DetailPageState extends State<DetailPage> {
           : detail.name.trim();
       if (name.isEmpty) return;
       cancelled = true;
+      if (site.isJarSpider &&
+          app.sourceService.jar.supportsWindowsNativePlaybackScan(flag)) {
+        unawaited(app.sourceService.jar.stopPlayback());
+      }
       removeGate();
       _search(name);
     }
@@ -575,6 +632,10 @@ class _DetailPageState extends State<DetailPage> {
       if (cancelled) return;
       cancelled = true;
       stopped = true;
+      if (site.isJarSpider &&
+          app.sourceService.jar.supportsWindowsNativePlaybackScan(flag)) {
+        unawaited(app.sourceService.jar.stopPlayback());
+      }
       _opening = false;
       cancelHintTimer?.cancel();
       removeGate();
@@ -611,6 +672,11 @@ class _DetailPageState extends State<DetailPage> {
         isCancelled: () => stopped,
       ).timeout(timeout);
     } on TimeoutException {
+      if (!cancelled &&
+          site.isJarSpider &&
+          app.sourceService.jar.supportsWindowsNativePlaybackScan(flag)) {
+        unawaited(app.sourceService.jar.stopPlayback());
+      }
       showError(
         '加载超时',
         '资源加载超过 ${timeout.inMinutes >= 2 ? '${timeout.inMinutes} 分钟' : '${timeout.inSeconds} 秒'}'
@@ -1964,23 +2030,7 @@ class _DetailPageState extends State<DetailPage> {
                                       introText,
                                       fromDouban: detail.des.trim().isEmpty,
                                     ),
-                                    onOpenCover: () {
-                                      final raw = detail.cleanPic.isNotEmpty
-                                          ? detail.cleanPic
-                                          : (douban?.coverUrl ??
-                                                widget.item.cleanPic);
-                                      final isDouban = isDoubanImageUrl(raw);
-                                      _openCover(
-                                        isDouban
-                                            ? doubanImageDisplayUrl(raw)
-                                            : raw,
-                                        isDouban
-                                            ? const <String, String>{}
-                                            : (detail.cleanPic.isNotEmpty
-                                                  ? detail.picHeaders
-                                                  : widget.item.picHeaders),
-                                      );
-                                    },
+                                    onOpenCover: _openCover,
                                     onPlay: () {
                                       final index =
                                           history != null &&
@@ -2421,7 +2471,7 @@ class _DetailHeader extends StatelessWidget {
   final String introText;
   final bool introFromDouban;
   final VoidCallback onExpandIntro;
-  final VoidCallback onOpenCover;
+  final ValueChanged<ImageProvider> onOpenCover;
   final VoidCallback onPlay;
   final String playLabel;
   final double progress;
@@ -2444,18 +2494,6 @@ class _DetailHeader extends StatelessWidget {
     final title = override.isNotEmpty
         ? override
         : (detail.name.trim().isNotEmpty ? detail.name : fallbackTitle);
-    final detailCover = detail.cleanPic.isNotEmpty
-        ? detail.cleanPic
-        : (douban?.coverUrl ?? '');
-    final coverUrl = detailCover.isNotEmpty ? detailCover : fallbackCover;
-    // 兜底海报可能来自资源站，需要带上该站的防盗链请求头。
-    final coverHeaders = coverUrl.isEmpty
-        ? const <String, String>{}
-        : coverUrl == detail.cleanPic
-        ? detail.picHeaders
-        : coverUrl == fallbackCover
-        ? fallbackCoverHeaders
-        : const <String, String>{};
     // 手机上收窄海报，给右侧标题 / 评分 / 主演留出可读宽度。
     final screenWidth = MediaQuery.sizeOf(context).width;
     final mobileLayout =
@@ -2464,45 +2502,35 @@ class _DetailHeader extends StatelessWidget {
         ? (screenWidth * 0.30).clamp(96.0, 132.0).toDouble()
         : (narrow ? 170.0 : 210.0);
     final posterHeight = posterWidth * 1.5;
-    final poster = MouseRegion(
-      cursor: coverUrl.isEmpty
-          ? SystemMouseCursors.basic
-          : SystemMouseCursors.click,
-      child: GestureDetector(
-        onTap: coverUrl.isEmpty ? null : onOpenCover,
-        child: Container(
-          width: posterWidth,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(20),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.2),
-                blurRadius: 30,
-                offset: const Offset(0, 16),
-              ),
-            ],
+    final poster = Container(
+      width: posterWidth,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(20),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.2),
+            blurRadius: 30,
+            offset: const Offset(0, 16),
           ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(20),
-            child: AspectRatio(
-              aspectRatio: 2 / 3,
-              child: coverUrl.isEmpty
-                  ? Container(
-                      color: theme.colorScheme.primary.withValues(alpha: 0.18),
-                    )
-                  : Image.network(
-                      doubanImageDisplayUrl(coverUrl),
-                      fit: BoxFit.cover,
-                      headers: coverHeaders.isEmpty ? null : coverHeaders,
-                      // 详情海报物理宽度 ~260px，按原图尺寸解码会浪费内存
-                      cacheWidth: 360,
-                      errorBuilder: (_, _, _) => Container(
-                        color: theme.colorScheme.primary.withValues(
-                          alpha: 0.18,
-                        ),
-                        child: const Icon(Icons.movie_outlined, size: 40),
-                      ),
-                    ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(20),
+        child: AspectRatio(
+          aspectRatio: 2 / 3,
+          child: PosterImage(
+            name: title,
+            year: detail.year,
+            sources: [
+              (detail.cleanPic, detail.picHeaders),
+              (douban?.coverUrl ?? '', const <String, String>{}),
+              (fallbackCover, fallbackCoverHeaders),
+            ],
+            cacheWidth: 360,
+            onPreview: onOpenCover,
+            placeholder: Container(
+              color: theme.colorScheme.primary.withValues(alpha: 0.18),
+              child: const Icon(Icons.movie_outlined, size: 40),
             ),
           ),
         ),

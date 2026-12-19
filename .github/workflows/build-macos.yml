@@ -4,6 +4,12 @@ name: Build macOS APP
 # 而且 macOS 版目前是首次适配，频率不需要那么高）。手动触发或发 Release 时出包。
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Upload to the release or draft for this tag (leave blank for artifacts only)'
+        type: string
+        required: false
+        default: ''
   release:
     types: [published]
 
@@ -16,6 +22,8 @@ concurrency:
 
 jobs:
   build:
+    # Skip a duplicate build when the draft was published with this asset.
+    if: github.event_name != 'release' || !contains(github.event.release.assets.*.name, 'MisaTV-1.7.0-macos-arm64.zip')
     name: macOS release
     # 固定 macos-latest（当前为 Apple Silicon / arm64）。Flutter 没有官方的
     # universal2 开关，产物是 arm64 单架构；Intel Mac 需 Rosetta 或另建一份 x64。
@@ -55,6 +63,7 @@ jobs:
         run: flutter analyze
 
       - name: 单元测试
+        if: inputs.release_tag == ''
         # 与 Windows 工作流一致：整套测试偶发被整体中止，用重试吸收，
         # 连试 3 次仍失败才是真实失败。
         shell: bash
@@ -77,27 +86,28 @@ jobs:
           test -d "$APP"
           # 用 ditto 而不是 zip：它会保留 .app 里的符号链接、可执行位与扩展属性，
           # 用 zip -r 打出来的包解压后常因权限丢失而「已损坏无法打开」。
-          ditto -c -k --sequesterRsrc --keepParent "$APP" MisaTV-1.6.0-macos-arm64.zip
-          ls -lh MisaTV-1.6.0-macos-arm64.zip
+          ditto -c -k --sequesterRsrc --keepParent "$APP" MisaTV-1.7.0-macos-arm64.zip
+          ls -lh MisaTV-1.7.0-macos-arm64.zip
           echo "--- 包内顶层 ---"
-          unzip -l MisaTV-1.6.0-macos-arm64.zip | head -8
+          unzip -l MisaTV-1.7.0-macos-arm64.zip | sed -n '1,8p'
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: MisaTV-1.6.0-macos-arm64
-          path: MisaTV-1.6.0-macos-arm64.zip
+          name: MisaTV-1.7.0-macos-arm64
+          path: MisaTV-1.7.0-macos-arm64.zip
           if-no-files-found: error
           retention-days: 14
 
       - name: 挂到 Release 资产
-        if: github.event_name == 'release'
+        if: github.event_name == 'release' || inputs.release_tag != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
         run: |
-          gh release upload "${{ github.event.release.tag_name }}" \
-            MisaTV-1.6.0-macos-arm64.zip --clobber
+          gh release upload "$TAG" \
+            MisaTV-1.7.0-macos-arm64.zip --clobber
 
       - name: 失败时打印诊断
         if: failure()

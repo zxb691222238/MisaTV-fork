@@ -15,6 +15,7 @@ Future<void> registerMainPlayerWindowBridge({
   required Future<void> Function() onSync,
   required Future<void> Function(String keyword) onSearch,
   required Future<void> Function() onClosed,
+  Future<void> Function()? onViewerSync,
 }) async {}
 
 Future<void> notifyMainPlayerWindow(String method, {Object? arguments}) async {}

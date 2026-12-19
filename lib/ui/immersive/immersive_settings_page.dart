@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
 import '../../state/app_state.dart';
@@ -41,9 +41,15 @@ class _ImmersiveSettingsPageState extends State<ImmersiveSettingsPage> {
       builder: (context, _) {
         final groups = _groups(app);
         final group = groups[_group.clamp(0, groups.length - 1)];
-        // 手机（竖屏 / 横屏）可视高度只有三四百像素：标题缩小、分类胶囊收成
-        // 一行横向滚动，否则光头部就占满整屏，设置条目一条都看不到。
-        final tight = m.compact || m.short;
+        // 手机（竖屏 / 横屏）以及 TV 窄而矮的顶栏窗口（如 851×393）可视高度
+        // 只有三四百像素：标题缩小、分类胶囊收成一行横向滚动，否则光头部就
+        // 占满整屏（TV 定义下曾出现底部 39px 溢出），设置条目一条都看不到。
+        // 只在本页按实际可用高度收紧，不改变 ImmersiveMetrics.short 的 TV 语义；
+        // 960×540 等使用侧栏的 TV 尺寸仍保留原分类胶囊换行布局。
+        final tight =
+            m.compact ||
+            m.short ||
+            (!m.useRail && MediaQuery.sizeOf(context).height < 560);
         return Padding(
           padding: EdgeInsets.fromLTRB(m.gutter, m.contentTop, m.gutter, 24),
           child: Column(

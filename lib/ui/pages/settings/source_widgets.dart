@@ -1835,26 +1835,7 @@ class _SiteRow extends StatelessWidget {
               Checkbox(value: selected, onChanged: (_) => onSelect?.call()),
               const SizedBox(width: 2),
             ],
-            Container(
-              width: 34,
-              height: 34,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: theme.colorScheme.primary.withValues(
-                  alpha: usable ? 0.12 : 0.05,
-                ),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Text(
-                site.displayName.characters.first,
-                style: TextStyle(
-                  fontWeight: FontWeight.w800,
-                  color: usable
-                      ? theme.colorScheme.primary
-                      : theme.disabledColor,
-                ),
-              ),
-            ),
+            if (!selecting) SiteFavoriteButton(site: site),
             const SizedBox(width: 10),
             Expanded(
               child: Column(

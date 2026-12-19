@@ -21,6 +21,9 @@ class VodWindowSession {
     this.ephemeral = false,
     this.loadFullDetail = false,
     this.historyEpisodeIndex,
+    this.viewerId,
+    this.viewerSessionId,
+    this.versionId,
   });
 
   final VodDetail detail;
@@ -32,9 +35,17 @@ class VodWindowSession {
   final int startPositionMs;
   final bool ephemeral;
 
+  /// 主窗口传入的可信剪辑版本（null = 未知）。
+  final String? versionId;
+
   /// 快速起播会话只有当前一集，子窗口启动后自行补全完整选集。
   final bool loadFullDetail;
   final int? historyEpisodeIndex;
+
+  /// 主窗口在载荷生成时绑定的成员/会话：子窗口晚启动或主窗口切换成员后
+  /// 仍按打开时的归属记录进度。
+  final String? viewerId;
+  final String? viewerSessionId;
 
   Map<String, dynamic> toJson() => {
     'detail': detail.toJson(),
@@ -47,35 +58,42 @@ class VodWindowSession {
     'ephemeral': ephemeral,
     'loadFullDetail': loadFullDetail,
     if (historyEpisodeIndex != null) 'historyEpisodeIndex': historyEpisodeIndex,
+    if (viewerId != null) 'viewerId': viewerId,
+    if (viewerSessionId != null) 'viewerSessionId': viewerSessionId,
+    if (versionId != null) 'versionId': versionId,
   };
 
-  factory VodWindowSession.fromJson(Map<String, dynamic> json) =>
-      VodWindowSession(
-        detail: VodDetail.fromJson(
-          Map<String, dynamic>.from(json['detail'] as Map? ?? const {}),
-        ),
-        site: SourceBean.fromJson(
-          Map<String, dynamic>.from(json['site'] as Map? ?? const {}),
-        ),
-        flag: (json['flag'] ?? '').toString(),
-        episodeIndex: (json['episodeIndex'] as num?)?.toInt() ?? 0,
-        episodes: [
-          for (final item
-              in (json['episodes'] is List
-                  ? json['episodes'] as List
-                  : const []))
-            if (item is Map) Episode.fromJson(Map<String, dynamic>.from(item)),
-        ],
-        initialPlay: json['initialPlay'] is Map
-            ? PlayResult.fromJson(
-                Map<String, dynamic>.from(json['initialPlay'] as Map),
-              )
-            : null,
-        startPositionMs: (json['startPositionMs'] as num?)?.toInt() ?? 0,
-        ephemeral: (json['ephemeral'] as bool?) ?? false,
-        loadFullDetail: (json['loadFullDetail'] as bool?) ?? false,
-        historyEpisodeIndex: (json['historyEpisodeIndex'] as num?)?.toInt(),
-      );
+  factory VodWindowSession.fromJson(
+    Map<String, dynamic> json,
+  ) => VodWindowSession(
+    detail: VodDetail.fromJson(
+      Map<String, dynamic>.from(json['detail'] as Map? ?? const {}),
+    ),
+    site: SourceBean.fromJson(
+      Map<String, dynamic>.from(json['site'] as Map? ?? const {}),
+    ),
+    flag: (json['flag'] ?? '').toString(),
+    episodeIndex: (json['episodeIndex'] as num?)?.toInt() ?? 0,
+    episodes: [
+      for (final item
+          in (json['episodes'] is List ? json['episodes'] as List : const []))
+        if (item is Map) Episode.fromJson(Map<String, dynamic>.from(item)),
+    ],
+    initialPlay: json['initialPlay'] is Map
+        ? PlayResult.fromJson(
+            Map<String, dynamic>.from(json['initialPlay'] as Map),
+          )
+        : null,
+    startPositionMs: (json['startPositionMs'] as num?)?.toInt() ?? 0,
+    ephemeral: (json['ephemeral'] as bool?) ?? false,
+    loadFullDetail: (json['loadFullDetail'] as bool?) ?? false,
+    historyEpisodeIndex: (json['historyEpisodeIndex'] as num?)?.toInt(),
+    viewerId: json['viewerId'] is String ? json['viewerId'] as String : null,
+    viewerSessionId: json['viewerSessionId'] is String
+        ? json['viewerSessionId'] as String
+        : null,
+    versionId: json['versionId'] is String ? json['versionId'] as String : null,
+  );
 }
 
 /// 交给独立播放器窗口的一次直播会话快照。

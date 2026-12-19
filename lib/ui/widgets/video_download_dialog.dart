@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../models/download_task.dart';
 import '../../models/video_download.dart';
@@ -82,10 +82,12 @@ class _VideoDownloadDialogState extends State<_VideoDownloadDialog> {
                       Text(details, style: theme.textTheme.labelSmall),
                   ],
                 ),
-                if (progress.error.isNotEmpty) ...[
+                if (progress.failed) ...[
                   const SizedBox(height: 10),
                   Text(
-                    progress.error,
+                    progress.error.isNotEmpty
+                        ? progress.error
+                        : progress.failureCode.message,
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: theme.colorScheme.error,
                     ),
@@ -93,6 +95,15 @@ class _VideoDownloadDialogState extends State<_VideoDownloadDialog> {
                 ],
                 if (progress.done && progress.path.isNotEmpty) ...[
                   const SizedBox(height: 10),
+                  Text(
+                    progress.verified ? '完整性校验通过（SHA-256 已记录）' : '未通过完整性校验',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: progress.verified
+                          ? theme.colorScheme.primary
+                          : theme.colorScheme.error,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
                   SelectableText(
                     progress.path,
                     maxLines: 3,

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// 全窗口共享背景（对角渐变），自绘标题栏与页面共用同一层。
 ///

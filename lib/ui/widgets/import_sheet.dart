@@ -1,7 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
 import '../../services/file_dialog_service.dart';
@@ -448,7 +448,7 @@ class _ImportSheetState extends State<_ImportSheet>
                                   controller: _url,
                                   keyboardType: TextInputType.url,
                                   decoration: const InputDecoration(
-                                    hintText: 'https://example.com/tvbox.json 或直播源 .m3u/.txt',
+                                    hintText: 'TVBox 订阅、CMS 采集接口或直播源 .m3u/.txt',
                                     prefixIcon: Icon(Icons.link_rounded),
                                   ),
                                   onSubmitted: (_) => _submit(true),

@@ -1,11 +1,13 @@
 import 'dart:async';
 
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../app.dart';
 import '../../models/site_config.dart';
 import '../../models/vod.dart';
+import '../../services/matching/source_ranking.dart';
 import '../../services/matching/title_matching.dart';
 import '../../state/app_state.dart';
 import '../spider_action_opener.dart';
@@ -35,6 +37,9 @@ class _SearchPageState extends State<SearchPage> {
 
   /// 非 null 时只显示该源的结果；null 表示显示各源原始结果的汇总。
   String? _filterSourceKey;
+
+  /// 结果页清晰度筛选（未知独立成桶；全部含未知项）。
+  ClarityFilter _clarityFilter = ClarityFilter.all;
 
   /// 输入 `关键词@` 后选定的「置顶源」：后续搜索只查它。
   String? _pinnedSiteKey;
@@ -523,9 +528,10 @@ class _SearchPageState extends State<SearchPage> {
   /// 按内容过滤生成展示用的进度快照（合并结果与各源结果都过滤）。
   SearchProgress _filterProgress(AppState app, SearchProgress progress) {
     final filter = app.contentFilter;
-    if (!filter.active) return progress;
-    List<VodItem> keep(List<VodItem> items) =>
-        items.where((item) => !filter.blocksVod(item)).toList();
+    if (!filter.active && !app.familyRestrictedActive) return progress;
+    List<VodItem> keep(List<VodItem> items) => items
+        .where((item) => app.familyAllowsVod(item, surface: 'search'))
+        .toList();
     return SearchProgress(
       items: keep(progress.items),
       allItems: keep(progress.aggregatedItems),
@@ -589,11 +595,13 @@ class _SearchPageState extends State<SearchPage> {
         }
       }
     }
-    final visibleItems = progress == null
+    final baseVisibleItems = progress == null
         ? const <VodItem>[]
         : _filterSourceKey == null
         ? progress.aggregatedItems
         : (progress.sourceItems[_filterSourceKey] ?? const <VodItem>[]);
+    final clarityCounts = clarityFilterCounts(baseVisibleItems);
+    final visibleItems = applyClarityFilter(baseVisibleItems, _clarityFilter);
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -808,6 +816,51 @@ class _SearchPageState extends State<SearchPage> {
                               ? null
                               : key;
                         }),
+                      ),
+                    ),
+                  ),
+                if (progress != null && baseVisibleItems.isNotEmpty)
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        narrow ? 18 : 28,
+                        0,
+                        narrow ? 18 : 28,
+                        10,
+                      ),
+                      child: ScrollConfiguration(
+                        behavior: const MouseDragScrollBehavior(),
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              for (final f in ClarityFilter.values) ...[
+                                if (f != ClarityFilter.all)
+                                  const SizedBox(width: 8),
+                                KeyedSubtree(
+                                  key: ValueKey('clarity-filter-${f.name}'),
+                                  child: _SourceChip(
+                                    label:
+                                        '${clarityFilterLabel(f)} ${clarityCounts[f] ?? 0}',
+                                    selected: _clarityFilter == f,
+                                    onTap: () => setState(() {
+                                      _clarityFilter = f;
+                                    }),
+                                  ),
+                                ),
+                              ],
+                              const SizedBox(width: 10),
+                              Text(
+                                '声明/预测/实际分辨率不一致时按实际优先；未知单列；全部含未知项',
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: theme.colorScheme.onSurface.withValues(
+                                    alpha: 0.6,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
                     ),
                   ),

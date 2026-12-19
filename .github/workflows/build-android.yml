@@ -3,6 +3,11 @@ name: Build Android APK
 on:
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: 'Upload to the release or draft for this tag (leave blank for artifacts only)'
+        type: string
+        required: false
+        default: ''
       shell_jars:
         description: 'Restore optional assets/jvm/shell-real/*.jar from the SHELL_REAL_JARS_B64 secret (otherwise only jars committed to the repo are used)'
         type: boolean
@@ -22,6 +27,8 @@ concurrency:
 
 jobs:
   build:
+    # Skip a duplicate build when the draft was published with this asset.
+    if: github.event_name != 'release' || !contains(github.event.release.assets.*.name, 'MisaTV-1.7.0-android-arm64.apk')
     name: Build MisaTV APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -345,12 +352,13 @@ jobs:
           retention-days: 30
 
       - name: 挂到 Release 资产
-        if: github.event_name == 'release'
+        if: github.event_name == 'release' || inputs.release_tag != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
         run: |
-          cp build/app/outputs/flutter-apk/app-full-release.apk MisaTV-1.6.0-android-arm64.apk
-          ls -lh MisaTV-1.6.0-android-arm64.apk
-          gh release upload "${{ github.event.release.tag_name }}" \
-            MisaTV-1.6.0-android-arm64.apk --clobber
+          cp build/app/outputs/flutter-apk/app-full-release.apk MisaTV-1.7.0-android-arm64.apk
+          ls -lh MisaTV-1.7.0-android-arm64.apk
+          gh release upload "$TAG" \
+            MisaTV-1.7.0-android-arm64.apk --clobber

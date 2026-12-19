@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kniephos/app.dart';
@@ -14,10 +14,12 @@ import 'package:kniephos/services/js_spider_service.dart';
 import 'package:kniephos/services/live_service.dart';
 import 'package:kniephos/services/local_store.dart';
 import 'package:kniephos/services/py_spider_service.dart';
+import 'package:kniephos/services/matching/source_ranking.dart';
 import 'package:kniephos/services/search_service.dart';
 import 'package:kniephos/services/source_service.dart';
 import 'package:kniephos/state/app_state.dart';
 import 'package:kniephos/ui/pages/search_page.dart';
+import 'package:kniephos/ui/widgets/site_favorites.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// 记录每次搜索实际下发的站点范围，不真的打源站。
@@ -27,7 +29,12 @@ class _RecordingSearchService extends SearchService {
   final List<List<SourceBean>> calls = [];
 
   @override
-  Stream<SearchProgress> search(String keyword, List<SourceBean> sites) {
+  Stream<SearchProgress> search(
+    String keyword,
+    List<SourceBean> sites, {
+    Set<String> blockedSources = const {},
+    AutoSwitchSearchFilter? autoFilter,
+  }) {
     calls.add(List<SourceBean>.from(sites));
     return Stream<SearchProgress>.value(
       SearchProgress(
@@ -118,6 +125,49 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(pathProvider, null);
     await supportDir.delete(recursive: true);
+  });
+
+  test('跨订阅收藏同 key 站点互不影响，已删除站点不显示', () async {
+    final app = (await _newApp()).app;
+    final other = app.profiles.first.copyWith(id: 'p2');
+    app.profiles.add(other);
+    await app.toggleFavoriteSite('p1', 'a');
+    await app.toggleFavoriteSite('p2', 'a');
+    expect(app.favoriteSites().map((e) => e.profile.id), ['p1', 'p2']);
+    await app.toggleFavoriteSite('p1', 'a');
+    expect(app.isFavoriteSite('a'), isFalse);
+    expect((await LocalStore.create()).siteFavorites('p2'), ['a']);
+    app.profiles[1] = other.copyWith(deletedSiteKeys: ['a']);
+    expect(app.favoriteSites(), isEmpty);
+  });
+
+  testWidgets('收藏夹选站同时激活所属订阅和站点', (tester) async {
+    final app = (await _newApp()).app;
+    app.profiles.add(app.profiles.first.copyWith(id: 'p2', name: '第二份订阅'));
+    await app.toggleFavoriteSite('p2', 'b');
+    await tester.pumpWidget(
+      AppScope(
+        state: app,
+        child: MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => TextButton(
+                onPressed: () => showSiteFavorites(context),
+                child: const Text('打开'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    expect(find.text('第二份订阅'), findsOneWidget);
+    await tester.tap(find.text('B 站'));
+    await tester.pumpAndSettle();
+    expect(app.activeProfileId, 'p2');
+    expect(app.activeSiteKey, 'b');
+    expect(find.text('站点收藏夹'), findsNothing);
   });
 
   testWidgets('带站点 key 的外部搜索只查该站点', (tester) async {

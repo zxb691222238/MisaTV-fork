@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/platform/player_window.dart';
 import '../models/live.dart';
@@ -53,6 +53,19 @@ Future<void> openVodPlayer(
   if (!forceEmbedded && shouldUseStandalonePlayer(app)) {
     // 首播地址可能已经指向主窗口 JVM 的本机 /chunk：子窗口播放期间不能回收。
     app.sourceService.jar.holdPlaybackForExternal();
+    // 打开时绑定成员/会话：子窗口初始化前主窗口切成员也不会改变归属。
+    final binding = await app.prepareStandalonePlaybackBinding(
+      detail: session.detail,
+      site: session.site,
+      flag: session.flag,
+      episodeIndex: session.episodeIndex,
+      episodeName:
+          session.episodeIndex >= 0 &&
+              session.episodeIndex < session.episodes.length
+          ? session.episodes[session.episodeIndex].name
+          : '',
+      totalEpisodes: session.episodes.length,
+    );
     final opened = await openStandalonePlayerWindow(
       payload: PlayerWindowPayload.vod(
         VodWindowSession(
@@ -64,8 +77,11 @@ Future<void> openVodPlayer(
           initialPlay: session.initialPlay,
           startPositionMs: session.startPositionMs,
           ephemeral: session.ephemeral,
+          versionId: session.versionId,
           loadFullDetail: session.loadFullDetail != null,
           historyEpisodeIndex: session.historyEpisodeIndex,
+          viewerId: binding?.viewerId,
+          viewerSessionId: binding?.sessionId,
         ),
       ),
     );

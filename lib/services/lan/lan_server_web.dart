@@ -1,6 +1,19 @@
 import '../sync/sync_bundle.dart';
 import 'flow_payload.dart';
 
+/// 与 IO 版一致的局域网地址归一（Web 版仅供地址解析，不提供监听）。
+String normalizeLanBase(String raw) {
+  var text = raw.trim();
+  if (text.isEmpty) return '';
+  if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(text)) {
+    text = 'http://$text';
+  }
+  while (text.endsWith('/')) {
+    text = text.substring(0, text.length - 1);
+  }
+  return text;
+}
+
 /// Web 版不能监听局域网端口：保留同样的接口，调用方给出可读提示。
 class LanServer {
   LanServer({

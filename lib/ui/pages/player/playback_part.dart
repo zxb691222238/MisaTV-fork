@@ -59,10 +59,61 @@ extension _PlayerPlaybackExt on _PlayerPageState {
                 onTap: _showExternalPlayers,
               ),
               item(
+                icon: Icons.bookmark_outline_rounded,
+                title: '视频书签',
+                subtitle: _live ? '直播不可用' : '当前时间添加 / 改名 / 跳转 / 删除',
+                onTap: _showBookmarks,
+              ),
+              if (_frameCaptureAvailable)
+                item(
+                  icon: Icons.photo_camera_outlined,
+                  title: '保存当前画面',
+                  subtitle: '仅保存当前视频帧（fvp 桌面），不截控件树',
+                  onTap: _captureCurrentFrame,
+                ),
+              item(
+                icon: Icons.keyboard_alt_outlined,
+                title: '界面与快捷键',
+                subtitle: '控制栏按钮显隐 / 顺序 / 快捷键 / 恢复默认',
+                onTap: _showChromeAndShortcutSettings,
+              ),
+              PlayerSheetSwitchTile(
+                value: _assistantPrefs.pauseIntro,
+                onChanged: (_) {
+                  Navigator.of(ctx).pop();
+                  unawaited(_togglePauseIntroPref());
+                },
+                secondary: const Icon(Icons.info_outline_rounded),
+                title: const Text('暂停时显示简介'),
+                subtitle: const Text('默认关闭，不覆盖原有暂停行为；开启后暂停时展示已有简介/演员'),
+              ),
+              PlayerSheetSwitchTile(
+                value: _assistantPrefs.timelinePreview,
+                onChanged: (_) {
+                  Navigator.of(ctx).pop();
+                  unawaited(_toggleTimelinePreviewPref());
+                },
+                secondary: const Icon(Icons.photo_library_outlined),
+                title: const Text('时间轴缩略图预览'),
+                subtitle: const Text('悬停/拖动进度条显示时间点预览；关闭后保留时间提示与原定位'),
+              ),
+              item(
                 icon: Icons.download_rounded,
                 title: '下载视频',
-                subtitle: '保存到边播缓存目录下的 downloads 文件夹',
+                subtitle: _app.familyRestrictedActive
+                    ? '当前档案限制了下载'
+                    : '保存到边播缓存目录下的 downloads 文件夹',
+                enabled: !_app.familyRestrictedActive,
                 onTap: _downloadCurrentVideo,
+              ),
+              item(
+                icon: Icons.download_for_offline_outlined,
+                title: '批量下载选集',
+                subtitle: _app.familyRestrictedActive
+                    ? '当前档案限制了下载'
+                    : '选择多集加入下载队列，重启后可继续',
+                enabled: !_app.familyRestrictedActive,
+                onTap: _downloadSelectedEpisodes,
               ),
               PlayerSheetSwitchTile(
                 value: _ephemeral,
@@ -80,8 +131,18 @@ extension _PlayerPlaybackExt on _PlayerPageState {
                 ),
               ),
               const SizedBox(height: 6),
+              item(
+                icon: Icons.fast_forward_rounded,
+                title: '长按快进倍率',
+                subtitle: holdToSpeedRateLabel(
+                  _app.playerSettings.holdToSpeedRate,
+                ),
+                onTap: _showHoldToSpeedRate,
+              ),
               Text(
-                '长按画面可临时 1.5x 快进，松开恢复原倍速；长按底栏「弹幕」可单独调整速度 / 屏占 / 屏蔽词；小窗按钮在顶栏。',
+                _app.playerSettings.holdToSpeedRate <= 0
+                    ? '长按加速已关闭；可在“播放设置 → 长按快进倍率”重新开启。'
+                    : '长按画面可临时 ${holdToSpeedRateLabel(_app.playerSettings.holdToSpeedRate)} 快进，松开恢复原倍速；长按底栏「弹幕」可单独调整速度 / 屏占 / 屏蔽词；小窗按钮在顶栏。',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: theme.colorScheme.onSurface.withValues(alpha: 0.76),
                   height: 1.5,
@@ -91,6 +152,47 @@ extension _PlayerPlaybackExt on _PlayerPageState {
           ),
         );
       },
+    );
+  }
+
+  Future<void> _showHoldToSpeedRate() async {
+    await showPlayerSheet<void>(
+      context,
+      title: '长按快进倍率',
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '按住画面临时加速，松开恢复原倍速。只升不降：普通倍速更高时保持普通倍速。',
+              style: Theme.of(ctx).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final rate in kHoldToSpeedRateChoices)
+                  ChoiceChip(
+                    key: ValueKey('hold-rate-option-$rate'),
+                    label: Text(holdToSpeedRateLabel(rate)),
+                    selected:
+                        (_app.playerSettings.holdToSpeedRate - rate).abs() <
+                        0.001,
+                    onSelected: (_) {
+                      Navigator.of(ctx).pop();
+                      _app.setPlayerSettings(
+                        _app.playerSettings.copyWith(holdToSpeedRate: rate),
+                      );
+                    },
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 

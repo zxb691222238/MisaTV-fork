@@ -155,68 +155,94 @@ extension _PlayerCastExt on _PlayerPageState {
   String _audioLabel(_AudioOption option) {
     final parts = <String>[];
     if (option.title.isNotEmpty) parts.add(option.title);
-    final lang = _languageLabel(option.language);
+    final lang = trackLanguageLabel(option.language);
     if (lang.isNotEmpty && !parts.contains(lang)) parts.add(lang);
     if (parts.isEmpty) parts.add('音轨 ${option.index + 1}');
     parts.add(option.codec.toUpperCase());
     return parts.join(' · ');
   }
 
-  String _languageLabel(String raw) {
-    final v = raw.trim().toLowerCase();
-    if (v.isEmpty || v == 'und' || v == 'unknown') return '';
-    if (v == 'chi' ||
-        v == 'zho' ||
-        v == 'chs' ||
-        v == 'cht' ||
-        v.startsWith('zh')) {
-      return '中文';
-    }
-    if (v == 'eng' || v.startsWith('en')) return '英语';
-    if (v == 'jpn' || v.startsWith('ja')) return '日语';
-    if (v == 'kor' || v.startsWith('ko')) return '韩语';
-    if (v == 'fra' || v == 'fre' || v.startsWith('fr')) return '法语';
-    if (v == 'deu' || v == 'ger' || v.startsWith('de')) return '德语';
-    if (v == 'spa' || v.startsWith('es')) return '西班牙语';
-    if (v == 'rus' || v.startsWith('ru')) return '俄语';
-    return raw;
-  }
-
   Future<void> _showSpeed() async {
     const rates = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
-    await showModalBottomSheet<void>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('播放速度', style: Theme.of(ctx).textTheme.titleLarge),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final r in rates)
-                    ChoiceChip(
-                      label: Text('${r}x'),
-                      selected: _rate == r,
-                      onSelected: (_) async {
-                        final app = _app;
-                        Navigator.of(ctx).pop();
-                        _setState(() => _rate = r);
-                        await _controller?.setPlaybackSpeed(r);
-                        await app.setPlayerSettings(
-                          app.playerSettings.copyWith(speed: r),
-                        );
-                      },
-                    ),
-                ],
-              ),
-            ],
-          ),
+    final store = PerSeriesSpeedStore(_app.store);
+    final workKey = _workKeyOf(_detail);
+    final remembered = store.speedFor(workKey);
+    // 统一走 showPlayerSheet：遥控器返回键逐层关闭、焦点落在当前倍速项，
+    // 方向键可遍历全部档位与「记住本剧 / 重置本剧」。
+    await showPlayerSheet<void>(
+      context,
+      title: '播放速度',
+      builder: (ctx) => SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '本次临时 ${_rate.toStringAsFixed(_rate % 1 == 0 ? 0 : 2)}x'
+              '${remembered == null ? ' · 本剧未记住' : ' · 本剧记忆 ${remembered.toStringAsFixed(remembered % 1 == 0 ? 0 : 2)}x'}',
+              style: Theme.of(ctx).textTheme.bodySmall,
+              key: const Key('speed-summary'),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final r in rates)
+                  ChoiceChip(
+                    key: ValueKey('speed-$r'),
+                    label: Text('${r}x'),
+                    selected: _rate == r,
+                    autofocus: _rate == r,
+                    onSelected: (_) async {
+                      Navigator.of(ctx).pop();
+                      // 用户明确调速优先：结束长按临时加速，避免松手回滚覆盖。
+                      _cancelHoldRate();
+                      _setState(() => _rate = r);
+                      await _controller?.setPlaybackSpeed(r);
+                    },
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.tonal(
+                  key: const Key('speed-remember-series'),
+                  onPressed: () async {
+                    final ok = await store.remember(
+                      workKey,
+                      _rate,
+                      incognito: _ephemeral || _app.playerSettings.incognito,
+                    );
+                    if (!ctx.mounted) return;
+                    Navigator.of(ctx).pop();
+                    _toast(
+                      ok
+                          ? '已记住本剧倍速 ${_rate.toStringAsFixed(_rate % 1 == 0 ? 0 : 2)}x'
+                          : '临时 / 无痕会话不写入本剧倍速记忆',
+                    );
+                  },
+                  child: const Text('记住本剧'),
+                ),
+                OutlinedButton(
+                  key: const Key('speed-reset-series'),
+                  onPressed: () async {
+                    final ok = await store.reset(
+                      workKey,
+                      incognito: _ephemeral || _app.playerSettings.incognito,
+                    );
+                    if (!ctx.mounted) return;
+                    Navigator.of(ctx).pop();
+                    _toast(ok ? '已重置本剧倍速记忆' : '临时 / 无痕会话不修改倍速记忆');
+                  },
+                  child: const Text('重置本剧'),
+                ),
+              ],
+            ),
+          ],
         ),
       ),
     );

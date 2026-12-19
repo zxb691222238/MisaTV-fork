@@ -29,6 +29,7 @@ concurrency:
 
 jobs:
   verify:
+    if: github.event_name != 'release' || !contains(github.event.release.assets.*.name, 'MisaTV-1.7.0-windows-x64.zip')
     name: analyze + test
     runs-on: windows-latest
     timeout-minutes: 30
@@ -66,6 +67,7 @@ jobs:
         run: flutter analyze
 
       - name: 单元测试
+        if: inputs.release_tag == ''
         # 已知偶发：整套测试在 CI 上偶尔被整体中止，受害者随机（表现为某个 test
         # 文件整批 did not complete、单跑该文件却全过，日志里没有任何超时或异常）。
         # 已实测：同一 runner、同一提交，单独跑 3 次全过，全量串行也 +984 全过，
@@ -88,6 +90,8 @@ jobs:
         run: flutter doctor -v
 
   windows:
+    # Skip a duplicate build when the draft was published with this asset.
+    if: github.event_name != 'release' || !contains(github.event.release.assets.*.name, 'MisaTV-1.7.0-windows-x64.zip')
     name: windows release
     # 固定在 VS 2022 镜像：windows-latest 已是 VS 2026（MSVC 14.51），
     # flutter_inappwebview_windows 依赖 <experimental/coroutine>，在 VS 2026 下是硬错误。
@@ -166,7 +170,7 @@ jobs:
           Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           # 显式排除 userdata：本地跑过会生成订阅 / 历史 / 登录态，绝不能进发布包。
-          Copy-Item -Path (Join-Path $src '*') -Destination $stage -Recurse -Force -Exclude 'userdata'
+          Copy-Item -Path (Join-Path $src '*') -Destination $stage -Recurse -Force -Exclude 'userdata*'
           # 随包运行时：放到 exe 旁的 runtime/，App 启动时优先用它，缺失才回落下载。
           $rt = 'runtime'
           foreach ($need in @(
@@ -184,7 +188,8 @@ jobs:
             }
           }
           Copy-Item -Path $rt -Destination $stage -Recurse -Force
-          $zip = "MisaTV-1.6.0-windows-x64.zip"
+          Copy-Item -Path 'LICENSE', 'THIRD-PARTY-NOTICES.md' -Destination $stage
+          $zip = "MisaTV-1.7.0-windows-x64.zip"
           if (Test-Path $zip) { Remove-Item $zip -Force }
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
           # 断言：包里不能出现 userdata，防止排除逻辑失效后静默上线。
@@ -207,8 +212,8 @@ jobs:
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: MisaTV-1.6.0-windows-x64
-          path: MisaTV-1.6.0-windows-x64.zip
+          name: MisaTV-1.7.0-windows-x64
+          path: MisaTV-1.7.0-windows-x64.zip
           if-no-files-found: error
           retention-days: 14
 
@@ -224,7 +229,7 @@ jobs:
           if [ -z "$TAG" ]; then TAG=$INPUT_TAG; fi
           if [ -z "$TAG" ]; then echo '::error::没有可用的 release tag'; exit 1; fi
           echo "upload to release: $TAG"
-          gh release upload "$TAG" "MisaTV-1.6.0-windows-x64.zip" --clobber
+          gh release upload "$TAG" "MisaTV-1.7.0-windows-x64.zip" --clobber
 
       - name: 失败时打印诊断
         if: failure()

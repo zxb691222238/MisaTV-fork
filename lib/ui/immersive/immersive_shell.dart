@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../../app.dart';
@@ -30,7 +30,7 @@ class _ImmersiveShellState extends State<ImmersiveShell> {
   int _handledSearchSeq = 0;
   Timer? _clock;
   String _time = '';
-  DateTime? _lastRootBackAt;
+  Timer? _backConfirmation;
 
   /// 导航显隐：顶部栏模式下是「滑出 / 滑入」，左侧栏模式下是「收起 / 展开」。
   /// 鼠标 / 焦点进入导航时出现，静止 4 秒后收起。
@@ -122,6 +122,7 @@ class _ImmersiveShellState extends State<ImmersiveShell> {
     immersiveBackRequests.removeListener(_onBackRequest);
     HardwareKeyboard.instance.removeHandler(_onAnyKey);
     _chromeTimer?.cancel();
+    _backConfirmation?.cancel();
     _chromeFocus.dispose();
     for (final node in _tabNodes) {
       node.dispose();
@@ -147,32 +148,25 @@ class _ImmersiveShellState extends State<ImmersiveShell> {
   void _onBackRequest() {
     if (!mounted) return;
     if (_index != 0) {
-      _lastRootBackAt = null;
+      _backConfirmation?.cancel();
       setState(() => _index = 0);
       _tabNodes[0].requestFocus();
       _showChrome();
       return;
     }
-    if (kMisaTv) {
-      _lastRootBackAt = null;
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(const SnackBar(content: Text('已经在 TV 首页')));
+    if (_backConfirmation?.isActive ?? false) {
+      _backConfirmation?.cancel();
+      unawaited(kMisaTv ? SystemNavigator.pop() : _exitImmersive());
       return;
     }
-    final now = DateTime.now();
-    final last = _lastRootBackAt;
-    if (last != null && now.difference(last) < const Duration(seconds: 2)) {
-      _lastRootBackAt = null;
-      unawaited(_exitImmersive());
-      return;
-    }
-    _lastRootBackAt = now;
+    _backConfirmation = Timer(const Duration(seconds: 2), () {
+      _backConfirmation = null;
+    });
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
         const SnackBar(
-          content: Text('再按一次返回键退出沉浸观影'),
+          content: Text(kMisaTv ? '再按一次返回键退出应用' : '再按一次返回键退出沉浸观影'),
           duration: Duration(seconds: 2),
         ),
       );
@@ -238,9 +232,42 @@ class _ImmersiveShellState extends State<ImmersiveShell> {
     setState(() => _chromeVisible = false);
   }
 
+  // TV 侧栏与内容叠放，几何遍历会把上下键送到另一侧的卡片。
+  KeyEventResult _railKey(FocusNode node, KeyEvent event) {
+    if (event is KeyUpEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key != LogicalKeyboardKey.arrowUp &&
+        key != LogicalKeyboardKey.arrowDown) {
+      return KeyEventResult.ignored;
+    }
+    final current = _tabNodes.indexWhere((n) => n.hasPrimaryFocus);
+    if (current < 0) return KeyEventResult.ignored;
+    final next = current + (key == LogicalKeyboardKey.arrowDown ? 1 : -1);
+    if (next >= 0 && next < _tabNodes.length) _tabNodes[next].requestFocus();
+    return KeyEventResult.handled;
+  }
+
+  // 先在内容区向左移动。只有到达左边界才回到当前栏目。
+  KeyEventResult _contentKey(FocusNode node, KeyEvent event) {
+    if (event is KeyUpEvent ||
+        event.logicalKey != LogicalKeyboardKey.arrowLeft) {
+      return KeyEventResult.ignored;
+    }
+    final focus = FocusManager.instance.primaryFocus;
+    if (focus == null ||
+        focus.context?.findAncestorWidgetOfExactType<EditableText>() != null) {
+      return KeyEventResult.ignored;
+    }
+    if (!focus.focusInDirection(TraversalDirection.left)) {
+      _tabNodes[_index].requestFocus();
+    }
+    return KeyEventResult.handled;
+  }
+
   void _select(int index) {
     if (index == _index) return;
     setState(() {
+      _backConfirmation?.cancel();
       _builtTabs.add(index);
       _index = index;
     });
@@ -300,12 +327,13 @@ class _ImmersiveShellState extends State<ImmersiveShell> {
             child: Focus(
               // 焦点进入导航栏就展开，离开后收起成图标栏。
               focusNode: _chromeFocus,
+              onKeyEvent: kMisaTv ? _railKey : null,
               skipTraversal: true,
               onFocusChange: (focused) {
                 if (focused) {
                   _showChrome();
                 } else {
-                  _hideChrome();
+                  _hideChrome(force: kMisaTv);
                 }
               },
               child: MouseRegion(
@@ -394,7 +422,7 @@ class _ImmersiveShellState extends State<ImmersiveShell> {
         data: immersiveTheme(context),
         child: PopScope(
           // 沉浸模式是根页面：系统返回（Android TV / 遥控器）先回首页 Tab，
-          // 不直接退出应用；窗口关闭仍走正常的窗口按钮。
+          // 首页二次返回时由 _onBackRequest 区分 TV 和普通版。
           canPop: false,
           onPopInvokedWithResult: (didPop, _) {
             if (didPop) return;
@@ -450,7 +478,15 @@ class _ImmersiveShellState extends State<ImmersiveShell> {
                       ),
                     ),
                   ),
-                  Positioned.fill(child: pages),
+                  Positioned.fill(
+                    child: kMisaTv && metrics.useRail
+                        ? FocusScope(
+                            skipTraversal: true,
+                            onKeyEvent: _contentKey,
+                            child: pages,
+                          )
+                        : pages,
+                  ),
                   chrome,
                 ],
               ),
@@ -653,7 +689,7 @@ class _NavTab extends StatelessWidget {
           child: Container(
             margin: EdgeInsets.symmetric(horizontal: compact ? 1 : 4),
             padding: compact
-                ? const EdgeInsets.symmetric(horizontal: 2, vertical: 7)
+                ? EdgeInsets.symmetric(horizontal: 2, vertical: tvMode ? 4 : 7)
                 : EdgeInsets.symmetric(
                     horizontal: tvMode ? 18 : 14,
                     vertical: tvMode ? 11 : 8,

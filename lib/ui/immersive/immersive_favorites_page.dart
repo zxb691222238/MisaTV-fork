@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
 import '../../models/vod.dart';
@@ -19,7 +19,10 @@ class ImmersiveFavoritesPage extends StatelessWidget {
     final app = AppScope.of(context);
     final theme = Theme.of(context);
     final m = ImmersiveMetrics.of(context);
-    final items = app.favorites;
+    // 与普通收藏页共用同一份档案内容判定：受限档案下先过滤，再计数与渲染。
+    final items = app.favorites
+        .where(app.familyAllowsFavorite)
+        .toList(growable: false);
 
     // 嵌入追片页时外层已经加过 gutter / contentTop，这里不能再加一遍。
     return Padding(

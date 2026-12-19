@@ -11,6 +11,11 @@ name: Build Android TV APK
 on:
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: 'Upload to the release or draft for this tag (leave blank for artifacts only)'
+        type: string
+        required: false
+        default: ''
       shell_jars:
         description: 'Restore optional assets/jvm/shell-real/*.jar from the SHELL_REAL_JARS_B64 secret'
         type: boolean
@@ -27,6 +32,8 @@ concurrency:
 
 jobs:
   build-tv:
+    # Skip a duplicate build when the draft was published with this asset.
+    if: github.event_name != 'release' || !contains(github.event.release.assets.*.name, 'MisaTV-1.7.0-TV-arm64.apk')
     name: Build MisaTV TV APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -122,6 +129,11 @@ jobs:
           # flutter build 默认也会跑 pub get，这里显式写一次让意图更明确，
           # 也避免某些 Flutter 版本缓存了旧的 asset 清单。
           flutter pub get
+          # 与全功能版一致，AGP 9.1 已移除旧的默认 ProGuard 文件。
+          # 只修改 runner 上插件本身的 Gradle 配置，跳过 example 工程。
+          for f in "${PUB_CACHE:-$HOME/.pub-cache}"/hosted/*/flutter_inappwebview_android-*/android/build.gradle; do
+            sed -i 's/proguard-android\.txt/proguard-android-optimize.txt/g' "$f"
+          done
           # --target lib/main_tv.dart 是体积优化的关键：
           # 它只 import ui/shell/tv_shell.dart，不碰 app_shell.dart，
           # 于是六个常规页面（约 7600 行）不进编译单元。
@@ -198,23 +210,23 @@ jobs:
       - name: Rename APK
         run: |
           cp build/app/outputs/flutter-apk/app-tv-release.apk \
-             build/app/outputs/flutter-apk/MisaTV-1.6.0-TV-arm64.apk
+             build/app/outputs/flutter-apk/MisaTV-1.7.0-TV-arm64.apk
 
       - name: Upload TV APK
         uses: actions/upload-artifact@v4
         with:
           name: misatv-android-tv
-          path: build/app/outputs/flutter-apk/MisaTV-1.6.0-TV-arm64.apk
+          path: build/app/outputs/flutter-apk/MisaTV-1.7.0-TV-arm64.apk
           if-no-files-found: error
           retention-days: 30
 
       - name: 挂到 Release 资产
-        if: github.event_name == 'release'
+        if: github.event_name == 'release' || inputs.release_tag != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
         run: |
-          tag="${{ github.event.release.tag_name }}"
-          gh release upload "$tag" \
-            build/app/outputs/flutter-apk/MisaTV-1.6.0-TV-arm64.apk \
+          gh release upload "$TAG" \
+            build/app/outputs/flutter-apk/MisaTV-1.7.0-TV-arm64.apk \
             --repo "${{ github.repository }}" --clobber

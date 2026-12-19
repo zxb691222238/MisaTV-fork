@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../services/subtitle/subtitle_models.dart';
 import '../../services/subtitle/subtitle_service.dart';

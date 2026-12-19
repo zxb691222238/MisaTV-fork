@@ -389,6 +389,11 @@ class SourceService {
         externalLink: target,
       );
     }
+    // 本地已下载/离线副本：选集地址可能是 Windows 绝对路径，直接交给内核播放，
+    // 不能落进“需要第三方解析”的兜底。
+    if (RegExp(r'^[A-Za-z]:[\\/]').hasMatch(target)) {
+      return PlayResult(url: target, flag: flag);
+    }
     if (spiderError != null && spiderError.isNotEmpty) {
       return PlayResult(url: '', flag: flag, message: spiderError);
     }

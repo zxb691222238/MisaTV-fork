@@ -1,17 +1,19 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
 import '../../core/utils/text_utils.dart';
 import '../../models/site_config.dart';
 import '../../models/user_data.dart';
 import '../../models/vod.dart';
-import '../../services/discover/cover_images.dart';
-import '../../services/player/history_playlist.dart';
+import '../../models/viewer_identity.dart' show AssociationState;
+import '../../services/matching/association_store.dart';
+import '../../services/player/history_resume.dart';
 import '../../state/app_state.dart';
 import '../open_player.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/glass.dart';
 import '../widgets/hover_marquee_text.dart';
+import '../widgets/poster_image.dart';
 import '../widgets/secondary_long_press.dart';
 import 'player_page.dart';
 
@@ -61,7 +63,7 @@ class _HistoryPageState extends State<HistoryPage> {
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
     final theme = Theme.of(context);
-    final all = app.history;
+    final all = app.history.where(app.familyAllowsHistory).toList();
     final sourceNames = <String, String>{};
     final sourceCounts = <String, int>{};
     for (final item in all) {
@@ -125,6 +127,15 @@ class _HistoryPageState extends State<HistoryPage> {
                               ),
                             ],
                           ),
+                        ),
+                        TextButton.icon(
+                          key: const Key('history-associations-button'),
+                          onPressed: () => showDialog<void>(
+                            context: context,
+                            builder: (_) => _AssociationManagerDialog(app: app),
+                          ),
+                          icon: const Icon(Icons.hub_outlined, size: 18),
+                          label: const Text('来源关联'),
                         ),
                         if (all.isNotEmpty)
                           TextButton.icon(
@@ -468,37 +479,29 @@ class _HistoryPageState extends State<HistoryPage> {
       _toast(context, '重新获取失败，请回到详情页重新播放');
       return;
     }
-    var match = locateHistoryEpisode(
-      freshDetail,
-      flag: item.flag,
-      name: item.episodeName,
-      rawUrl: '',
+    final decision = resolveHistoryResume(
+      freshDetail: freshDetail,
+      oldFlag: item.flag,
+      episodeName: item.episodeName,
+      rawUrl: storedRaw,
       historyIndex: item.episodeIndex,
+      profileId: app.activeProfileId,
+      siteKey: site.key,
     );
-    if (match == null) {
-      // 源站改线 / 重排集数后按线路名和集名都对不上：不能直接拒绝续播（那等于
-      // 历史记录彻底失效），退回「第一条线路 + 原集数下标」，并明确告诉用户
-      // 位置是按原集数推算的，可能差一集。
-      final fallbackEpisodes = freshDetail.episodeList(freshDetail.flags.first);
-      if (fallbackEpisodes.isEmpty) {
-        _toast(context, '未找到历史记录中的选集，请回到详情页重新播放');
-        return;
-      }
-      match = (
-        flag: freshDetail.flags.first,
-        index: item.episodeIndex.clamp(0, fallbackEpisodes.length - 1),
-      );
-      _toast(context, '源站选集已变动，已按原集数位置继续播放');
+    if (!decision.playable) {
+      // 明确错季、缺集、歧义或旧线路失效：不自动开播，也不按旧下标猜。
+      _toast(context, decision.message);
+      return;
     }
-    final episodes = freshDetail.episodeList(match.flag);
+    final episodes = freshDetail.episodeList(decision.flag);
     await openVodPlayer(
       context,
       app,
       PlayerSession(
         detail: freshDetail.copyWith(id: item.vodId),
         site: site,
-        flag: match.flag,
-        episodeIndex: match.index,
+        flag: decision.flag,
+        episodeIndex: decision.index,
         episodes: episodes,
         startPositionMs: item.positionMs,
       ),
@@ -539,6 +542,177 @@ class _HistoryPageState extends State<HistoryPage> {
   }
 }
 
+/// 跨源历史聚合与关联决定管理：查看原始来源、拒绝、拆分、撤销。
+class _AssociationManagerDialog extends StatefulWidget {
+  const _AssociationManagerDialog({required this.app});
+  final AppState app;
+
+  @override
+  State<_AssociationManagerDialog> createState() =>
+      _AssociationManagerDialogState();
+}
+
+class _AssociationManagerDialogState extends State<_AssociationManagerDialog> {
+  String? _expandedId;
+
+  String get _subscriptionKey => widget.app.activeProfileId ?? '';
+
+  String _normName(String name) =>
+      name.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+
+  Future<void> _update(Future<AssociationStoreData> future) async {
+    await future;
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final store = AssociationStore(widget.app.store);
+    final data = store.loadSync();
+    final decisions = data.decisions
+        .where(
+          (d) =>
+              d.memberKey == widget.app.activeMemberKey &&
+              d.subscriptionKey == _subscriptionKey,
+        )
+        .toList();
+    // 跨源历史聚合：按作品名归一聚合不同来源的观看记录。
+    final groups = <String, List<HistoryItem>>{};
+    for (final item in widget.app.history.where(
+      widget.app.familyAllowsHistory,
+    )) {
+      groups.putIfAbsent(_normName(item.name), () => []).add(item);
+    }
+    final multiSource = groups.entries
+        .where((e) => e.value.map((h) => h.sourceKey).toSet().length > 1)
+        .toList();
+    return AlertDialog(
+      title: const Text('来源关联与跨源历史'),
+      content: SizedBox(
+        width: 520,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('跨源历史聚合', style: theme.textTheme.titleSmall),
+              if (multiSource.isEmpty)
+                const Text('当前历史没有同名跨源条目。')
+              else
+                for (final g in multiSource)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Text(
+                      '${g.value.first.name}：${g.value.length} 条 · '
+                      '${g.value.map((h) => h.sourceName.isEmpty ? h.sourceKey : h.sourceName).toSet().join(' / ')}',
+                    ),
+                  ),
+              const Divider(),
+              Text('关联决定（按成员与订阅隔离）', style: theme.textTheme.titleSmall),
+              if (decisions.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Text('暂无关联决定；可在播放器跨源确认弹窗中拒绝关联。'),
+                ),
+              for (final d in decisions) ...[
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '${d.sourceTitle} · ${d.siteKey}/${d.flag} · ${d.episodeName} · '
+                        '${switch (d.state) {
+                          AssociationState.rejected => '已拒绝',
+                          AssociationState.split => '已拆分',
+                          AssociationState.confirmed => '已确认',
+                          AssociationState.candidate => '候选',
+                        }}',
+                      ),
+                    ),
+                    TextButton(
+                      key: ValueKey('assoc-source-${d.id}'),
+                      onPressed: () => setState(
+                        () => _expandedId = _expandedId == d.id ? null : d.id,
+                      ),
+                      child: const Text('原始来源'),
+                    ),
+                  ],
+                ),
+                if (_expandedId == d.id)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6, left: 8),
+                    child: Text(
+                      '原始来源：${d.sourceSiteKey.isEmpty ? d.siteKey : d.sourceSiteKey}'
+                      ' · ${d.sourceFlag.isEmpty ? (d.flag.isEmpty ? '默认线路' : d.flag) : d.sourceFlag}'
+                      ' · ${d.sourceEpisodeName.isEmpty ? d.episodeName : d.sourceEpisodeName}'
+                      ' → 候选：${d.siteKey} · ${d.flag.isEmpty ? '默认线路' : d.flag} · ${d.episodeName}'
+                      '${d.originalTargetKey == null ? '' : ' · 原始目标 ${d.originalTargetKey}'}',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    if (d.state != AssociationState.rejected)
+                      OutlinedButton(
+                        key: ValueKey('assoc-reject-${d.id}'),
+                        onPressed: () => _update(
+                          store.humanDecision(
+                            AssociationDecision(
+                              id: d.id,
+                              memberKey: d.memberKey,
+                              subscriptionKey: d.subscriptionKey,
+                              canonicalKey: d.canonicalKey,
+                              pairKey: d.pairKey,
+                              siteKey: d.siteKey,
+                              flag: d.flag,
+                              episodeName: d.episodeName,
+                              sourceTitle: d.sourceTitle,
+                              sourceSiteKey: d.sourceSiteKey,
+                              sourceFlag: d.sourceFlag,
+                              sourceEpisodeName: d.sourceEpisodeName,
+                              state: AssociationState.rejected,
+                              decidedBy: d.decidedBy,
+                              updatedAtMs: d.updatedAtMs,
+                            ),
+                          ),
+                        ),
+                        child: const Text('拒绝'),
+                      ),
+                    if (d.state != AssociationState.split)
+                      OutlinedButton(
+                        key: ValueKey('assoc-split-${d.id}'),
+                        onPressed: () => _update(
+                          store.humanDecision(
+                            d.copyWith(state: AssociationState.split),
+                          ),
+                        ),
+                        child: const Text('拆分'),
+                      ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('assoc-undo'),
+          onPressed: data.undoStack.isEmpty
+              ? null
+              : () => _update(store.undo()),
+          child: const Text('撤销'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('关闭'),
+        ),
+      ],
+    );
+  }
+}
+
 class _HistoryTile extends StatelessWidget {
   const _HistoryTile({
     required this.item,
@@ -569,22 +743,15 @@ class _HistoryTile extends StatelessWidget {
                 child: SizedBox(
                   width: 68,
                   height: 96,
-                  child: item.pic.isEmpty
-                      ? Container(
-                          color: theme.colorScheme.primary.withValues(
-                            alpha: 0.14,
-                          ),
-                        )
-                      : Image.network(
-                          doubanImageDisplayUrl(item.pic),
-                          fit: BoxFit.cover,
-                          cacheWidth: 200,
-                          errorBuilder: (_, _, _) => Container(
-                            color: theme.colorScheme.primary.withValues(
-                              alpha: 0.14,
-                            ),
-                          ),
-                        ),
+                  child: PosterImage(
+                    name: item.name,
+                    year: '',
+                    sources: [(item.pic, const {})],
+                    cacheWidth: 200,
+                    placeholder: ColoredBox(
+                      color: theme.colorScheme.primary.withValues(alpha: 0.14),
+                    ),
+                  ),
                 ),
               ),
               const SizedBox(width: 12),

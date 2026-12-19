@@ -1,7 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/app_variant.dart';
 
@@ -42,6 +42,15 @@ class ImmersiveMetrics {
   /// 以外的操作方式，一律按大屏走侧边栏。
   bool get short =>
       !kMisaTv && _isAndroid && size.height < 560 && size.width > size.height;
+
+  /// TV 版在窄而矮的横屏窗口（如 851×393，宽度不足 900 无法使用侧栏）时，
+  /// 仍保持顶栏导航，但 Hero 需要按实际可用高度收紧，否则主操作会落到首屏外。
+  /// 960×540 等可用侧栏的 TV 布局不受影响；普通 Windows 窄窗口也不受影响。
+  bool get _tvNarrowShort =>
+      kMisaTv && !useRail && size.height < 560 && size.width > size.height;
+
+  /// Hero 是否使用矮屏尺寸。
+  bool get _shortHero => short || _tvNarrowShort;
 
   /// 顶栏使用紧凑样式（图标 + 小字）：竖屏手机、横屏手机以及 1080p
   /// 以下的窄大屏窗口都用这一套，避免品牌区与六个 Tab 挤在一起。
@@ -98,17 +107,17 @@ class ImmersiveMetrics {
       : (compact || short ? topBarHeight + 8.0 : 98.0);
 
   /// Hero 文字区左右 / 底部留白。
-  double get heroInset => compact ? 14.0 : (short ? 32.0 : 64.0);
-  double get heroBottom => compact ? 20.0 : (short ? 26.0 : 48.0);
+  double get heroInset => compact ? 14.0 : (_shortHero ? 32.0 : 64.0);
+  double get heroBottom => compact ? 20.0 : (_shortHero ? 26.0 : 48.0);
 
   /// Hero 不再独占整屏：宽屏首屏同时露出下面第一排推荐，
   /// 用户按「下」即可从主推进入内容，符合电视 / 大屏影院的内容货架习惯。
   /// 竖屏手机仍保持半屏，避免把搜索和分类入口压出首屏。
   double get heroHeight {
     if (compact && !short) return size.height * 0.48;
-    // 矮屏（手机横屏）：Hero 不能超过可视区。原来统一 clamp 到 420，手机横屏
-    // 只有三四百像素高，Hero 底部的主按钮直接被裁到屏幕外。
-    if (short) return (size.height - contentTop).clamp(180.0, 420.0);
+    // 矮屏（手机横屏 / TV 窄横屏）：Hero 不能超过可视区。原来统一 clamp 到 420，
+    // 只有三四百像素高时，Hero 底部的主按钮会被裁到屏幕外。
+    if (_shortHero) return (size.height - contentTop).clamp(180.0, 420.0);
     return (size.height * 0.76).clamp(420.0, 820.0);
   }
 
@@ -117,7 +126,7 @@ class ImmersiveMetrics {
   /// 字号是按大屏海报定的（60–104），两三字的片名在手机横屏上就能占掉半屏，
   /// 把下面的简介和按钮挤出可视区。`DesignedTitle` 的字号、字距、装饰线都跟着
   /// 这个比例走；大屏保持 1（完全不变）。
-  double get heroTitleScale => compact ? 0.46 : (short ? 0.52 : 1.0);
+  double get heroTitleScale => compact ? 0.46 : (_shortHero ? 0.52 : 1.0);
 
   /// 竖版海报货架：宽屏略放大，聚焦时仍有完整轮廓和呼吸空间。
   /// 高度含焦点放大与货架上下留白。
@@ -139,8 +148,8 @@ class ImmersiveMetrics {
       compact ? size.width - gutter * 2 : (short ? 200.0 : 232.0);
 
   /// Hero 标题字号。
-  double get heroTitleSize => compact ? 30.0 : (short ? 40.0 : 58.0);
+  double get heroTitleSize => compact ? 30.0 : (_shortHero ? 40.0 : 58.0);
 
   /// 详情页标题字号（null 表示沿用主题默认）。
-  double? get detailTitleSize => compact ? 28.0 : (short ? 32.0 : null);
+  double? get detailTitleSize => compact ? 28.0 : (_shortHero ? 32.0 : null);
 }

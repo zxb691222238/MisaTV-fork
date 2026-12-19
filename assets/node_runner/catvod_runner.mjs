@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
@@ -56,6 +57,18 @@ process.env.NODE_PATH = dataDir;
 // 新式 bundle 的监听端口 / 地址（它不读 PORT）。
 process.env.DEV_HTTP_PORT = String(port);
 process.env.DEV_HTTP_HOST = '127.0.0.1';
+
+// 部分新式猫源 bundle 是「Dart 宿主定制版 CatPaw」：start() 里直接引用宿主
+// 预先注入的两个全局，Node 单独加载时并不存在：
+//   catServerFactory —— Fastify 的 serverFactory，默认用 node:http 创建服务器；
+//   catDartServerPort() —— Dart 侧消息桥端口，桌面端没有该桥，返回 0 表示不启用。
+// 不补齐时 start() 会抛 `catServerFactory is not defined`，导入直接失败。
+if (typeof globalThis.catServerFactory !== 'function') {
+  globalThis.catServerFactory = (handler) => http.createServer(handler);
+}
+if (typeof globalThis.catDartServerPort !== 'function') {
+  globalThis.catDartServerPort = () => 0;
+}
 
 let catpaw = null;
 try {
@@ -118,7 +131,11 @@ if (!catpaw) {
   // 设成 development 关掉日志；其余行为不受影响。
   process.env.NODE_ENV = 'development';
   try {
-    await catpaw.start();
+    // 新式 bundle 的 start(config) 会把宿主传入的配置挂到 fastify 实例上；
+    // Dart 定制版 CatPaw 会读 config.color（未传时 /config 在运行期抛
+    // `Cannot read properties of undefined (reading 'color')`）。
+    // 桌面端没有宿主配置，传空对象即可让 bundle 走默认值。
+    await catpaw.start({});
   } catch (error) {
     process.stderr.write(
       'CatVod start() failed: ' +

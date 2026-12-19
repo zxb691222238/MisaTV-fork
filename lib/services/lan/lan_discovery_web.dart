@@ -38,11 +38,15 @@ class LanDiscovery {
   String platform = 'web';
 
   bool get running => false;
+  bool get active => false;
   List<LanDevice> get devices => const [];
   Stream<List<LanDevice>> get changes => const Stream.empty();
 
   Future<void> start() async {}
+  Future<bool> listenOnly() async => false;
   Future<void> stop() async {}
+  Future<void> close() async {}
+  void probeNow() {}
   void dispose() {}
   void forget(String id) {}
 }

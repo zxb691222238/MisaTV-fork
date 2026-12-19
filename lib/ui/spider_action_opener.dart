@@ -1,6 +1,7 @@
+import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
 import '../core/logging/app_log.dart';
@@ -10,6 +11,7 @@ import '../models/vod.dart';
 import '../services/jar_spider_service.dart';
 import '../services/movie_parser.dart';
 import '../state/app_state.dart';
+import 'widgets/drive_config_sheet.dart';
 import 'widgets/spider_action_web_page.dart';
 import 'widgets/spider_dialog_view.dart';
 
@@ -50,11 +52,12 @@ Future<bool> tryHandleSpiderAction(BuildContext context, VodItem item) async {
     }
   }
 
-  // 桌面（Windows / mac）不显示 TVBox 源的原生配置中心：aowu / wex 的原生 Android
-  // 对话框在桌面起不来（原生桥 / 绘制 stub 缺口）。桌面统一回落到宿主自绘的网盘面板
-  // （凭据经 SpiderEnv 同步给蜘蛛）。安卓与 TV 走原生（真机 ARM 原生桥 + 原生对话框可用）。
-  // 注意：猫源（nodecat）的 `/website` 网页在桌面仍要保留，只拦 TVBox 源这一段。
-  if (Platform.isWindows || Platform.isMacOS) return false;
+  // Windows can present JAR configuration dialogs through its JVM bridge.
+  if (Platform.isMacOS ||
+      (Platform.isWindows &&
+          !(site.isJarSpider && isDriveConfigSource(site)))) {
+    return false;
+  }
 
   final action = item.action.trim();
   if (action.isEmpty) {
@@ -124,10 +127,6 @@ Future<bool> tryHandleSpiderAction(BuildContext context, VodItem item) async {
     }
     return false;
   }
-  // jar 源（aowu / wex 等）配置中心是原生 Android 对话框：
-  //   · 安卓 / TV：蜘蛛自己弹（TVBox / FongMi 语义），宿主只调一次 action；
-  //   · 桌面：原生对话框起不来，走常驻对话框会话，由 stub 捕获视图树 → Flutter 渲染
-  //     → 用户操作回传宿主。返回 web 的仍走内置浏览器。
   if (site.isJarSpider) {
     if (Platform.isAndroid) {
       return _handleAndroidNativeAction(context, app, site, action, item);
@@ -212,7 +211,6 @@ Future<bool> _handleJarDialogAction(
 ) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
   final title = item.name.trim();
-  // 1) 先试常驻对话框会话（aowu / wex 的原生弹窗）。
   try {
     final session = await app.sourceService.jar.actionDialogSession(
       site,
@@ -220,6 +218,10 @@ Future<bool> _handleJarDialogAction(
     );
     try {
       final parsed = MovieParser.parseSpiderAction(session.resultText);
+      final msg = parsed.msg.trim();
+      if (msg.isNotEmpty && context.mounted) {
+        messenger?.showSnackBar(SnackBar(content: Text(msg)));
+      }
       final web = parsed.web;
       if (web != null) {
         if (!context.mounted) return true;
@@ -230,14 +232,26 @@ Future<bool> _handleJarDialogAction(
         );
         return true;
       }
-      var shown = false;
+      final presentations = <Future<bool>>[];
       await for (final dialog in session.dialogs) {
-        if (!context.mounted) break;
-        await showSpiderDialog(context, dialog, session);
-        shown = true;
+        if (!context.mounted) return true;
+        // A spider can open a child dialog while its settings dialog stays open.
+        presentations.add(
+          showSpiderDialog(
+            context,
+            dialog.event,
+            dialog.host,
+            dialog.dismissed,
+            nodeTexts: session.nodeTexts,
+          ).catchError((Object error) {
+            AppLog.w('spider-action', '显示配置对话框失败：$error');
+            unawaited(dialog.host.dismiss(dialog.event.id));
+            return false;
+          }),
+        );
       }
-      if (shown) return true;
-      // 没弹框：对话框在后台线程构建，缺方法 / 抛异常会落到宿主 stderr。
+      final shown = await Future.wait(presentations);
+      if (shown.contains(true) || msg.isNotEmpty) return true;
       AppLog.w(
         'spider-action',
         'jar 对话框未弹出 key=${site.key} action=$action '
@@ -249,21 +263,7 @@ Future<bool> _handleJarDialogAction(
   } catch (error) {
     AppLog.w('spider-action', 'jar 对话框会话失败 key=${site.key}：$error');
   }
-  // 2) 回退一次性 action：原生 web 链路 / msg；都没有才回落自建面板。
-  final result = await app.sourceService.action(site, action);
-  final msg = result.msg.trim();
-  if (msg.isNotEmpty) {
-    messenger?.showSnackBar(SnackBar(content: Text(msg)));
-  }
-  final web = result.web;
-  if (web == null) return msg.isNotEmpty;
-  if (!context.mounted) return true;
-  await openSpiderActionWeb(
-    context,
-    web,
-    title: title.isEmpty ? '配置中心' : title,
-  );
-  return true;
+  return false;
 }
 
 /// 猫源配置中心入口对应的网页地址；不是配置中心入口时返回 null。

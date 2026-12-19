@@ -160,7 +160,12 @@ class VodDetail {
   final List<VodItem> folders;
   final String sourceKey;
 
-  VodDetail copyWith({String? id, String? detailRequestId}) => VodDetail(
+  VodDetail copyWith({
+    String? id,
+    String? detailRequestId,
+    List<String>? flags,
+    Map<String, List<Episode>>? episodes,
+  }) => VodDetail(
     id: id ?? this.id,
     detailRequestId: detailRequestId ?? this.detailRequestId,
     name: name,
@@ -172,8 +177,8 @@ class VodDetail {
     actor: actor,
     des: des,
     remarks: remarks,
-    flags: flags,
-    episodes: episodes,
+    flags: flags ?? this.flags,
+    episodes: episodes ?? this.episodes,
     folders: folders,
     sourceKey: sourceKey,
   );
@@ -413,6 +418,8 @@ class SearchProgress {
     this.allItems,
     this.filterSummary = '',
     this.timedOut = false,
+    this.autoExclusions = const {},
+    this.generation = 0,
   });
 
   /// 跨源同名去重后的合并结果，保留每个片名的一条代表资源。
@@ -438,4 +445,12 @@ class SearchProgress {
 
   /// 结构化搜索语法的生效摘要（如 `2024 · 电影`）；空串表示没有过滤条件。
   final String filterSummary;
+
+  /// 搜索中途即判定的硬冲突项（key = `sourceKey|id` → 原因），仍保留在
+  /// 普通结果中展示，但明确不参与自动换源。
+  final Map<String, String> autoExclusions;
+
+  /// 产生本轮结果的搜索代际号：调用方只能取消自己这一轮，不能误取消
+  /// 用户随后新开的搜索。
+  final int generation;
 }

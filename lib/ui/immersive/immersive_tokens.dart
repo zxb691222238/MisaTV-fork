@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// 沉浸观影 / TV 版的设计令牌（未缩放基准值）。
 ///

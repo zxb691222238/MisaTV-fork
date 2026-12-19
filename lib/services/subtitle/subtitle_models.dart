@@ -177,6 +177,12 @@ class SubtitleChoice {
   SubtitleHealth get health => inspectSubtitleHealth(text);
 
   SubtitleFile toFile() => SubtitleFile(name: name, format: format, text: text);
+
+  /// 同一字幕包可能覆盖整季。不能在记忆项失效时挂载其他集的字幕。
+  static SubtitleFile? restoreFile(List<SubtitleChoice>? cached, String name) {
+    if (cached == null || name.isEmpty) return null;
+    return cached.where((entry) => entry.name == name).firstOrNull?.toFile();
+  }
 }
 
 /// 包内有多条字幕，需要用户先选一条。

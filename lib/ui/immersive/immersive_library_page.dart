@@ -1,9 +1,10 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
 import '../../state/app_state.dart';
+import '../pages/follow_center_page.dart';
 import '../widgets/library_tabs.dart';
 import 'immersive_favorites_page.dart';
 import 'immersive_history_page.dart';
@@ -55,23 +56,29 @@ class _ImmersiveLibraryPageState extends State<ImmersiveLibraryPage> {
     }
   }
 
-  /// 两个分页胶囊；横屏与窄屏共用同一份构建，避免布局分叉后行为不一致。
-  List<Widget> _pills(AppState app) => [
-    for (final tab in LibraryTab.values)
-      Padding(
-        padding: const EdgeInsets.only(right: 10),
-        child: _LibraryTabPill(
-          tab: tab,
-          selected: tab == _tab,
-          count: switch (tab) {
-            LibraryTab.history => app.history.length,
-            LibraryTab.favorites => app.favorites.length,
-          },
-          focusNode: _tabNodes[tab.index],
-          onTap: () => _select(tab),
+  /// 分页计数必须与分页内实际可见条目一致，不能泄露受限内容数量。
+  List<Widget> _pills(AppState app) {
+    final visibleHistory = app.history.where(app.familyAllowsHistory).length;
+    final visibleFavorites = app.favorites
+        .where(app.familyAllowsFavorite)
+        .length;
+    return [
+      for (final tab in LibraryTab.values)
+        Padding(
+          padding: const EdgeInsets.only(right: 10),
+          child: _LibraryTabPill(
+            tab: tab,
+            selected: tab == _tab,
+            count: switch (tab) {
+              LibraryTab.history => visibleHistory,
+              LibraryTab.favorites => visibleFavorites,
+            },
+            focusNode: _tabNodes[tab.index],
+            onTap: () => _select(tab),
+          ),
         ),
-      ),
-  ];
+    ];
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -101,7 +108,17 @@ class _ImmersiveLibraryPageState extends State<ImmersiveLibraryPage> {
                 // 用单行横向滚动兜底，而不是靠压缩字号。
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
-                  child: Row(children: _pills(app)),
+                  child: Row(
+                    children: [
+                      ..._pills(app),
+                      TextButton.icon(
+                        key: const Key('immersive-open-follow'),
+                        onPressed: () => openFollowCenterPage(context),
+                        icon: const Icon(Icons.playlist_play_rounded, size: 18),
+                        label: const Text('追剧中心'),
+                      ),
+                    ],
+                  ),
                 ),
               ],
             )
@@ -122,7 +139,20 @@ class _ImmersiveLibraryPageState extends State<ImmersiveLibraryPage> {
                 Expanded(
                   child: SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
-                    child: Row(children: _pills(app)),
+                    child: Row(
+                      children: [
+                        ..._pills(app),
+                        TextButton.icon(
+                          key: const Key('immersive-open-follow'),
+                          onPressed: () => openFollowCenterPage(context),
+                          icon: const Icon(
+                            Icons.playlist_play_rounded,
+                            size: 18,
+                          ),
+                          label: const Text('追剧中心'),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ],
@@ -204,6 +234,7 @@ class _LibraryTabPill extends StatelessWidget {
                   const SizedBox(width: 7),
                   Text(
                     '$count',
+                    key: Key('immersive-library-count-${tab.name}'),
                     style: theme.textTheme.labelSmall?.copyWith(
                       color: color.withValues(alpha: 0.72),
                       fontWeight: FontWeight.w700,

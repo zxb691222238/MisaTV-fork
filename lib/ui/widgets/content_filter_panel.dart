@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
 import '../../services/content_filter.dart';
@@ -145,6 +145,29 @@ Future<void> toggleContentFilter(
   );
   if (confirmed != true) return;
   await app.setContentFilter(app.contentFilter.copyWith(enabled: false));
+}
+
+/// 家长验证：复用现有内容过滤关闭密码；未设置密码时直接失败。
+///
+/// 返回 true 仅表示本次验证通过，不保存验证结果，也不代表已经完成任何写入。
+Future<bool> verifyGuardianPassword(
+  BuildContext context,
+  AppState app, {
+  String title = '家长验证',
+  String message = '此操作需要输入内容过滤关闭密码。',
+  String confirmLabel = '验证',
+}) async {
+  if (!app.contentFilter.hasPassword) return false;
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (_) => _VerifyFilterPasswordDialog(
+      settings: app.contentFilter,
+      title: title,
+      message: message,
+      confirmLabel: confirmLabel,
+    ),
+  );
+  return ok == true;
 }
 
 /// 编辑屏蔽关键词。过滤开启时改关键词等于改变过滤效果，同样需要密码。

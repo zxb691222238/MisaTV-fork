@@ -19,6 +19,24 @@ import 'js_spider_worker.dart';
 import 'js_asset_key.dart';
 import 'node_cat_vod.dart';
 
+/// 部分豆瓣源把个人收藏置顶。首页推荐为空时优先加载公开分类，
+/// 不改变菜单顺序，也不向未声明这些分类的站点发送额外请求。
+Iterable<String> jsHomeFallbackIds(
+  SourceBean site,
+  List<SortClass> classes,
+) sync* {
+  if (classes.isEmpty) return;
+  if (site.isDouban && classes.first.id == 'interests') {
+    for (final id in ['hot_gaia', 'tv_hot']) {
+      if (classes.any((category) => category.id == id)) {
+        yield id;
+        break;
+      }
+    }
+  }
+  yield classes.first.id;
+}
+
 /// TVBox JS 蜘蛛（type=3，api 以 .js 结尾）的宿主。
 ///
 /// QuickJS 在独立 isolate 中执行；`req()` 由 curl 子进程提供同步语义，
@@ -81,35 +99,35 @@ class JsSpiderService {
     if (items.isEmpty) {
       // homeVod 只是兜底动作：真实猫源 bundle 大量不注册这个子路由（404），
       // 抛错会把整个首页加载拖垮，这里按「没有推荐内容」处理。
-      String vodText = '';
       try {
-        vodText = await _invoke(site, 'homeVod', const []);
-      } catch (_) {
-        vodText = '';
-      }
-      if (vodText.trim().isNotEmpty) {
-        final vodBody = MovieParser.parseJson(vodText);
-        final vodItems = MovieParser.toItems(vodBody.movie, site.key);
-        if (vodItems.isNotEmpty) {
-          items = vodItems;
+        final vodText = await _invoke(site, 'homeVod', const []);
+        if (vodText.trim().isNotEmpty) {
+          final vodBody = MovieParser.parseJson(vodText);
+          items = MovieParser.toItems(vodBody.movie, site.key);
         }
+      } catch (_) {
+        // 可选接口返回非 JSON 时也应继续尝试分类。
       }
     }
-    if (items.isEmpty && classes.isNotEmpty) {
-      try {
-        final fallback = await category(site, classes.first.id, '1', const {});
-        if (fallback.items.isNotEmpty) {
-          return CmsResult(
-            classes: classes,
-            items: fallback.items,
-            page: fallback.page,
-            pagecount: fallback.pagecount == 0 ? 1 : fallback.pagecount,
-            total: fallback.total == 0 ? fallback.items.length : fallback.total,
-            homeFallback: true,
-          );
+    if (items.isEmpty) {
+      for (final id in jsHomeFallbackIds(site, classes)) {
+        try {
+          final fallback = await category(site, id, '1', const {});
+          if (fallback.items.isNotEmpty) {
+            return CmsResult(
+              classes: classes,
+              items: fallback.items,
+              page: fallback.page,
+              pagecount: fallback.pagecount == 0 ? 1 : fallback.pagecount,
+              total: fallback.total == 0
+                  ? fallback.items.length
+                  : fallback.total,
+              homeFallback: true,
+            );
+          }
+        } catch (_) {
+          // 回退失败不影响分类浏览
         }
-      } catch (_) {
-        // 回退失败不影响分类浏览
       }
     }
     return CmsResult(

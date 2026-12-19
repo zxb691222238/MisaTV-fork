@@ -5,6 +5,7 @@ import '../models/site_config.dart';
 import '../models/vod.dart';
 import 'jar_spider/spider_failure.dart';
 import 'matching/search_query.dart';
+import 'matching/source_ranking.dart';
 import 'matching/title_matching.dart';
 import 'search_round.dart';
 import 'source_circuit_breaker.dart';
@@ -75,7 +76,12 @@ class SearchService {
   /// 让搜索立刻收口并释放正被搜索占用的 JAR host，避免详情取链排在搜索后面。
   void Function()? _cancelActiveRound;
 
-  void cancelActiveRound() => _cancelActiveRound?.call();
+  /// [generation] 非空时仅在当前活动轮次仍是该代际时才取消；
+  /// 自动换源持有自己的代际号，用户新开的搜索轮次不会被误取消。
+  void cancelActiveRound({int? generation}) {
+    if (generation != null && generation != _generation) return;
+    _cancelActiveRound?.call();
+  }
 
   void clearCache() {
     _cache.clear();
@@ -87,13 +93,20 @@ class SearchService {
   /// 这里不能再按 `SourceBean.supported` 过滤：JAR 蜘蛛的 `supported` 恒为 false，
   /// 只能由 `AppState.isSiteUsable` 结合 `jarReady` 判定；旧写法会把全部 JAR 源
   /// 排除在搜索之外，表现为「搜什么都是 0 条」。
-  Stream<SearchProgress> search(String keyword, List<SourceBean> sites) {
+  Stream<SearchProgress> search(
+    String keyword,
+    List<SourceBean> sites, {
+    Set<String> blockedSources = const {},
+    AutoSwitchSearchFilter? autoFilter,
+  }) {
     // 结构化语法：`year:2024 type:电影 -广告` 等在这里拆开。
     // 关键词之外的条件只能就地过滤（CMS 接口不接受附加字段），见 search_query.dart。
     // 单源收窄不在这里做 —— 搜索页的 `@源名` 已经收窄了 scope。
     final parsed = parseSearchQuery(keyword);
     final query = parsed.keyword;
-    final usable = sites.where((s) => s.searchable == 1).toList();
+    final usable = sites
+        .where((s) => s.searchable == 1 && !blockedSources.contains(s.key))
+        .toList();
     final siteByKey = <String, SourceBean>{
       for (final site in usable) site.key: site,
     };
@@ -134,7 +147,44 @@ class SearchService {
     final cachedRound = _queryCache[queryKey];
     if (cachedRound != null) {
       if (DateTime.now().difference(cachedRound.at) < _queryCacheTtl) {
-        controller.add(cachedRound.progress);
+        final cached = cachedRound.progress;
+        // 缓存命中也要按本轮 autoFilter 重算排除项：普通查询与自动查询
+        // 交替命中同一关键词缓存时不能复用上一轮的结论。
+        final exclusions = <String, String>{};
+        if (autoFilter != null) {
+          final seen = <String>{};
+          void evaluate(VodItem item) {
+            final key = '${item.sourceKey}|${item.id}';
+            if (!seen.add(key)) return;
+            final verdict = autoFilter.evaluate(item);
+            if (!verdict.autoEligible) {
+              exclusions[key] = verdict.reason ?? 'autoExcluded';
+            }
+          }
+
+          if (cached.sourceItems.isNotEmpty) {
+            for (final items in cached.sourceItems.values) {
+              items.forEach(evaluate);
+            }
+          } else {
+            cached.aggregatedItems.forEach(evaluate);
+          }
+        }
+        controller.add(
+          SearchProgress(
+            items: cached.items,
+            allItems: cached.allItems,
+            perSource: cached.perSource,
+            sourceItems: cached.sourceItems,
+            done: cached.done,
+            total: cached.total,
+            finished: cached.finished,
+            timedOut: cached.timedOut,
+            filterSummary: cached.filterSummary,
+            autoExclusions: exclusions,
+            generation: generation,
+          ),
+        );
         controller.close();
         return controller.stream;
       }
@@ -159,6 +209,7 @@ class SearchService {
     final counts = <String, int>{};
     final perSource = <SearchPerSource>[];
     final sourceItems = <String, List<VodItem>>{};
+    final autoExclusions = <String, String>{};
     var done = 0;
     // 尾部收口用：快源（CMS 等）与慢源（type=3）各自的总数 / 已完成数。
     var fastTotal = 0;
@@ -262,6 +313,8 @@ class SearchService {
         finished: finished,
         timedOut: timedOut,
         filterSummary: parsed.filterSummary,
+        autoExclusions: Map<String, String>.from(autoExclusions),
+        generation: generation,
       );
       controller.add(progress);
       if (finished) {
@@ -383,6 +436,13 @@ class SearchService {
               ),
         ];
         for (final item in items) {
+          if (autoFilter != null) {
+            final verdict = autoFilter.evaluate(item);
+            if (!verdict.autoEligible) {
+              autoExclusions['${item.sourceKey}|${item.id}'] =
+                  verdict.reason ?? 'autoExcluded';
+            }
+          }
           absorb(item);
         }
         sourceItems[site.key] = items;

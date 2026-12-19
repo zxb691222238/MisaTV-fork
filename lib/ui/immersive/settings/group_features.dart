@@ -1,8 +1,10 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../core/app_variant.dart';
 import '../../../models/user_data.dart';
 import '../../../state/app_state.dart';
+import '../../pages/family_profiles_page.dart';
 import '../../widgets/boss_key_dialog.dart';
 import '../../widgets/content_filter_panel.dart';
 import '../../widgets/drive_share_push.dart';
@@ -32,14 +34,30 @@ List<TvGroup> featuresGroups(AppState app) => [
     items: [
       TvActionItem(
         icon: Icons.send_rounded,
-        title: '推送网盘分享链接',
+        title: '推送播放',
         hint:
-            '粘贴夸克 / UC / 百度网盘的分享链接，用本机已绑定的账号解链后直接播放；'
+            '支持 HTTP(S) 视频直链、夸克 / UC / 百度网盘分享；'
             '只读分享，不转存、不写入网盘（${driveSharePushStatus(app)}）',
         run: (context) => showDriveSharePushDialog(context, app),
       ),
     ],
   ),
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows)
+    TvGroup(
+      title: '预加载下一集',
+      icon: Icons.skip_next_rounded,
+      items: [
+        TvSwitchItem(
+          icon: Icons.skip_next_rounded,
+          title: '提前缓存下一集首个分片',
+          hint: '需开启自动连播和边播边缓存。播放到 80% 后开始预取，仅支持 CMS 单码率 HLS 点播直链。',
+          read: () => app.playerSettings.preloadNext,
+          write: (v) => app.setPlayerSettings(
+            app.playerSettings.copyWith(preloadNext: v),
+          ),
+        ),
+      ],
+    ),
   TvGroup(
     title: '接收设备流转',
     icon: Icons.cast_connected_rounded,
@@ -86,6 +104,18 @@ List<TvGroup> featuresGroups(AppState app) => [
         title: '屏蔽关键词',
         hint: '开启过滤时修改关键词需要验证关闭密码',
         run: (context) => editContentFilterKeywords(context),
+      ),
+    ],
+  ),
+  TvGroup(
+    title: '家庭档案',
+    icon: Icons.family_restroom_rounded,
+    items: [
+      TvActionItem(
+        icon: Icons.family_restroom_rounded,
+        title: '成员与儿童限制',
+        hint: '创建、改名、切换成员；儿童档案按分级/搜索/下载限制内容',
+        run: (context) => openFamilyProfilesPage(context),
       ),
     ],
   ),

@@ -9,4 +9,6 @@ class LocalLiveService {
 
   static Future<LocalLiveImport> importFile(String path) async =>
       throw UnsupportedError('Web 版不支持导入本地直播源');
+
+  static String fileUrlOfPath(String path) => path;
 }

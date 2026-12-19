@@ -1,9 +1,10 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../../app.dart';
 import '../../core/errors/app_error.dart';
 import '../../services/webdav/dav_service.dart';
+import '../../services/sync/subscription_links.dart';
 import '../../state/app_state.dart';
 import '../widgets/app_title_bar.dart';
 
@@ -82,6 +83,110 @@ class _SyncPageState extends State<SyncPage> {
       app.syncSettings.copyWith(deviceName: _device.text.trim()),
     );
     _toast('设备名已保存');
+  }
+
+  Future<void> _transferLinks(
+    AppState app,
+    String serverId, {
+    required bool upload,
+  }) async {
+    final sync = SubscriptionLinks(app.davService, serverId, _path.text);
+    setState(() {
+      _busy = true;
+      _error = '';
+    });
+    try {
+      final local = SubscriptionLinks.local(app.profiles);
+      final choices = upload ? local : await sync.read();
+      if (!upload) choices.removeWhere((url, _) => local.containsKey(url));
+      if (!mounted) return;
+      if (choices.isEmpty) {
+        _toast(upload ? '没有可上传的 HTTP(S) 订阅，已排除含账号密码的地址' : '远端没有本机缺少的订阅');
+        return;
+      }
+      final entries = choices.entries.toList();
+      final picked = <String>{};
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, update) => AlertDialog(
+            title: Text(upload ? '上传订阅链接' : '导入远端订阅'),
+            content: SizedBox(
+              width: 480,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    upload
+                        ? '仅上传所选名称和完整地址，保留远端其他条目。链接可能含访问令牌，请只使用可信的私人 WebDAV。'
+                        : '仅列出本机没有的链接。导入会访问所选地址，请只选择可信来源。',
+                  ),
+                  Flexible(
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: entries.length,
+                      itemBuilder: (_, index) {
+                        final entry = entries[index];
+                        return CheckboxListTile(
+                          value: picked.contains(entry.key),
+                          title: Text(entry.value),
+                          subtitle: Text(entry.key),
+                          onChanged: (value) => update(() {
+                            if (value == true) {
+                              picked.add(entry.key);
+                            } else {
+                              picked.remove(entry.key);
+                            }
+                          }),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: picked.isEmpty
+                    ? null
+                    : () => Navigator.pop(ctx, true),
+                child: Text(upload ? '上传' : '导入'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (!mounted || ok != true) return;
+      if (upload) {
+        await sync.upload({for (final url in picked) url: choices[url]!});
+        _toast('已上传 ${picked.length} 条订阅链接');
+      } else {
+        var imported = 0;
+        final failed = <String>[];
+        for (final url in picked) {
+          if (!mounted) return;
+          try {
+            await app.importFromUrl(url, name: choices[url]);
+            imported++;
+          } catch (_) {
+            failed.add(choices[url]!);
+          }
+        }
+        if (!mounted) return;
+        _toast('已导入 $imported 条订阅');
+        if (failed.isNotEmpty) {
+          setState(() => _error = '导入失败：${failed.join('、')}');
+        }
+      }
+    } catch (error) {
+      if (mounted) setState(() => _error = _describe(error));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Future<void> _syncWebDav(AppState app) async {
@@ -329,6 +434,33 @@ class _SyncPageState extends State<SyncPage> {
                 ),
               ),
               const SizedBox(height: 8),
+              if (selectedServer != null)
+                Wrap(
+                  children: [
+                    TextButton.icon(
+                      onPressed: _busy
+                          ? null
+                          : () => _transferLinks(
+                              app,
+                              selectedServer,
+                              upload: true,
+                            ),
+                      icon: const Icon(Icons.cloud_upload_outlined),
+                      label: const Text('上传订阅链接'),
+                    ),
+                    TextButton.icon(
+                      onPressed: _busy
+                          ? null
+                          : () => _transferLinks(
+                              app,
+                              selectedServer,
+                              upload: false,
+                            ),
+                      icon: const Icon(Icons.cloud_download_outlined),
+                      label: const Text('导入远端订阅'),
+                    ),
+                  ],
+                ),
               Align(
                 alignment: Alignment.centerRight,
                 child: FilledButton.icon(

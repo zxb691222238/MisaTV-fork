@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kniephos/app.dart';
 import 'package:kniephos/core/net/app_http.dart';
@@ -13,6 +13,7 @@ import 'package:kniephos/services/jar_spider_service.dart';
 import 'package:kniephos/services/js_spider_service.dart';
 import 'package:kniephos/services/live_service.dart';
 import 'package:kniephos/services/local_store.dart';
+import 'package:kniephos/services/sync/subscription_links.dart';
 import 'package:kniephos/services/py_spider_service.dart';
 import 'package:kniephos/services/search_service.dart';
 import 'package:kniephos/services/source_service.dart';
@@ -96,6 +97,42 @@ void main() {
 
   tearDown(() async {
     await server.close(force: true);
+  });
+
+  test('手动订阅同步隔离历史文件，保留其他地址并排除本地文件和内嵌账号', () async {
+    final app = await _newApp();
+    final dav = await app.saveDavServer(
+      DavServer(
+        id: '',
+        name: 'local',
+        url: 'http://127.0.0.1:${server.port}/dav',
+        username: 'u',
+        password: 'p',
+      ),
+    );
+    final links = SubscriptionLinks(app.davService, dav.id, '');
+    expect(await links.read(), isEmpty);
+    ConfigProfile profile(String url) => ConfigProfile(
+      id: url,
+      name: '测试',
+      url: url,
+      rawJson: 'private-config',
+      importedAt: DateTime(2026),
+    );
+    final local = SubscriptionLinks.local([
+      profile('https://EXAMPLE.org:443/a.json'),
+      profile('file:///local.json'),
+      profile('https://user:pass@example.org/resource'),
+    ]);
+    expect(local, {'https://example.org/a.json': '测试'});
+    await links.upload(local);
+    await links.upload({'https://example.org/b.json': '第二条'});
+    expect(await links.read(), {...local, 'https://example.org/b.json': '第二条'});
+    expect(files.containsKey('/dav/MisaTV/sync.json'), isFalse);
+    expect(files.values.single, isNot(contains('private-config')));
+    files['/dav${links.path}'] = 'invalid';
+    await expectLater(links.upload(local), throwsFormatException);
+    expect(files['/dav${links.path}'], 'invalid');
   });
 
   test('两台设备通过 WebDAV 互相同步历史', () async {
@@ -216,5 +253,37 @@ void main() {
     // 旧实现会让这里保持空白，点「立即同步」只会提示请先选择服务器）。
     expect(find.text('local'), findsOneWidget);
     expect(find.text('立即同步'), findsOneWidget);
+    app.profiles = [
+      ConfigProfile(
+        id: 'one',
+        name: '测试订阅',
+        url: 'https://example.org/one',
+        rawJson: '{}',
+        importedAt: DateTime(2026),
+      ),
+    ];
+    await tester.ensureVisible(find.text('上传订阅链接'));
+    await tester.tap(find.text('上传订阅链接'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('测试订阅'), findsOneWidget);
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '上传'))
+          .onPressed,
+      isNull,
+    );
+    await tester.tap(find.text('测试订阅'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '上传'))
+          .onPressed,
+      isNotNull,
+    );
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(files, isEmpty);
   });
 }

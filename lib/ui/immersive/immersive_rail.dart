@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'immersive_metrics.dart';
 import 'immersive_tokens.dart';

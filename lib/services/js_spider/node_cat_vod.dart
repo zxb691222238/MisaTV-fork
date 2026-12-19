@@ -16,6 +16,21 @@ import '../../models/vod.dart';
 import '../bundled_runtime.dart';
 import 'js_spider_script.dart';
 
+/// 仅移除 URL 路径末尾的校验扩展名，签名参数和片段保持原样。
+String? catVodScriptUrl(String input) {
+  final text = input.trim();
+  final uri = Uri.tryParse(text);
+  if (uri == null ||
+      !{'http', 'https'}.contains(uri.scheme) ||
+      uri.host.isEmpty ||
+      !uri.path.toLowerCase().endsWith('.js.md5')) {
+    return null;
+  }
+  final end = text.indexOf(RegExp(r'[?#]'));
+  final cut = end < 0 ? text.length : end;
+  return text.replaceRange(cut - 4, cut, '');
+}
+
 typedef _NodeRuntime = ({String executable, Map<String, String> environment});
 
 /// 从猫源错误响应里只取可读结论，不把完整 JSON / 堆栈 / 带凭据地址抛给上层。
@@ -271,8 +286,8 @@ class NodeCatVodService {
 
   /// 下载并校验猫源脚本，启动 Node 后读取其完整 `/config`。
   Future<String> loadConfig(String md5Url) async {
-    final uri = Uri.tryParse(md5Url.trim());
-    if (uri == null || !RegExp(r'^https?://').hasMatch(md5Url.trim())) {
+    final scriptUrl = catVodScriptUrl(md5Url);
+    if (scriptUrl == null) {
       throw SourceException('猫源地址必须是 http(s) 的 .js.md5 地址');
     }
     final expected = await _download(md5Url.trim());
@@ -280,7 +295,6 @@ class NodeCatVodService {
     if (checksum == null) {
       throw SourceException('猫源 .md5 返回的不是 32 位校验摘要');
     }
-    final scriptUrl = _scriptUrlOf(md5Url.trim());
     final source = await _download(scriptUrl);
     final actual = crypto.md5.convert(utf8.encode(source)).toString();
     if (actual.toLowerCase() != checksum.toLowerCase()) {
@@ -654,12 +668,6 @@ class NodeCatVodService {
     } finally {
       client.close(force: true);
     }
-  }
-
-  String _scriptUrlOf(String md5Url) {
-    final cut = md5Url.toLowerCase().lastIndexOf('.md5');
-    if (cut < 0) throw SourceException('猫源地址不是 .js.md5');
-    return md5Url.substring(0, cut) + md5Url.substring(cut + 4);
   }
 }
 

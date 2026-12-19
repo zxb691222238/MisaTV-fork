@@ -7,6 +7,8 @@
 #include <flutter/method_channel.h>
 
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "win32_window.h"
 
@@ -40,6 +42,16 @@ class FlutterWindow : public Win32Window {
   // lifetime of this engine.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       process_job_channel_;
+
+  // MISA-04-02: Windows local notification bridge (Shell_NotifyIcon balloon).
+  // Dart only reports success after a real balloon is shown; clicks return id.
+  // MISA-04-02/06-01: Windows tray balloons. Keep every successfully shown id
+  // so a click never silently reuses the previous episode when two updates
+  // arrive back-to-back (Windows only renders one balloon at a time).
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      notification_channel_;
+  bool tray_icon_ready_ = false;
+  std::vector<std::string> notification_ids_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

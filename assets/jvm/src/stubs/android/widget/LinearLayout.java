@@ -5,21 +5,13 @@ import android.util.AttributeSet;
 import android.view.View;
 import android.view.ViewGroup;
 
-/**
- * 桌面端 LinearLayout stub。
- *
- * <p>原 stub 的嵌套 {@code LayoutParams} 继承的是 {@code View.LayoutParams}（真实 Android
- * 应继承 {@code ViewGroup.LayoutParams}），且**缺 {@code (int,int,float)} 构造器** ——
- * aowu {@code AiBot} 搭对话框时正是 {@code new LinearLayout.LayoutParams(w,h,weight)}，
- * 一调就 {@code NoSuchMethodError}。这里改正继承关系并补齐构造器，同时保存
- * orientation / gravity 供渲染层读取。
- */
+/** Desktop stub for the Android linear container and its margin-aware parameters. */
 public class LinearLayout extends ViewGroup {
 
     public static final int HORIZONTAL = 0;
     public static final int VERTICAL = 1;
 
-    public static class LayoutParams extends ViewGroup.LayoutParams {
+    public static class LayoutParams extends ViewGroup.MarginLayoutParams {
         public static final int WRAP_CONTENT = -2;
         public static final int MATCH_PARENT = -1;
 
@@ -36,21 +28,11 @@ public class LinearLayout extends ViewGroup {
         }
 
         public LayoutParams(Context c, AttributeSet attrs) {
-            super(0, 0);
+            super(c, attrs);
         }
 
         public LayoutParams(View.LayoutParams source) {
-            super(source == null ? 0 : source.width, source == null ? 0 : source.height);
-        }
-
-        public void setMargins(int left, int top, int right, int bottom) {}
-
-        public int getMarginStart() {
-            return 0;
-        }
-
-        public int getMarginEnd() {
-            return 0;
+            super(source);
         }
     }
 

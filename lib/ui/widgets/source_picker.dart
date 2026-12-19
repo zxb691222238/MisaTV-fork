@@ -1,10 +1,11 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
 import '../../models/site_config.dart';
 import 'empty_state.dart';
 import 'glass.dart';
 import 'repo_picker.dart';
+import 'site_favorites.dart';
 
 Future<void> showSourcePicker(BuildContext context) async {
   await showModalBottomSheet(
@@ -71,6 +72,16 @@ class _SourcePickerSheetState extends State<_SourcePickerSheet> {
             Row(
               children: [
                 Text('选择站点', style: theme.textTheme.titleLarge),
+                IconButton(
+                  tooltip: '站点收藏夹',
+                  icon: const Icon(Icons.favorite_rounded),
+                  onPressed: () async {
+                    final selected = await showSiteFavorites(context);
+                    if (selected && context.mounted) {
+                      Navigator.of(context).pop();
+                    }
+                  },
+                ),
                 const Spacer(),
                 Text(
                   '${app.usableSites.length} 个可用 / ${sites.length} 个已导入',
@@ -300,6 +311,7 @@ class _SiteTile extends StatelessWidget {
                 ],
               ),
             ),
+            SiteFavoriteButton(site: site),
             if (active)
               Icon(
                 Icons.check_circle_rounded,

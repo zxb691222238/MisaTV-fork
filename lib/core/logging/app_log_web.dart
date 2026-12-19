@@ -44,4 +44,6 @@ class AppLog {
   static Future<void> openDirectory() async {}
 
   static Future<String?> exportLatestLog() async => null;
+
+  static Future<bool?> shareLatestLog() async => null;
 }

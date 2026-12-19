@@ -3,28 +3,46 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:file_selector/file_selector.dart' show XTypeGroup;
 import 'package:fvp/fvp.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:kniephos/ui/widgets/timeline_preview/timeline_preview.dart';
 import 'package:video_player/video_player.dart';
 
 import '../../app.dart';
 import '../../core/app_variant.dart';
+import '../../services/player/local_media_open_path.dart';
+import '../../services/player/media_server_item_identity.dart';
+import '../../services/player/audio_loudness_processor.dart';
+import '../../services/player/episode_target.dart';
+import '../../services/playback/playback_in_use.dart';
+import '../../services/playback/tv_assist_action_router.dart';
+import '../../models/tv_assist_contract.dart';
+import '../../services/player/next_episode_preload.dart';
+import '../../services/player/trusted_local_media.dart';
+import '../../services/viewing_stats/viewing_stats.dart';
 import '../parse_play.dart';
 import 'player/chrome_auto_hide.dart';
 import 'player/player_key_map.dart';
+import 'player/chrome_visibility.dart';
+import 'player/seek_gesture.dart';
 import 'player/player_sheet.dart';
+import 'player/subtitle_menu.dart';
 import '../immersive/immersive_tokens.dart';
 import '../immersive/tv_keys.dart';
 import '../../core/logging/app_log.dart';
 import '../../core/logging/log_redact.dart';
 import '../../core/platform/sleep_inhibitor.dart';
 import '../../core/platform/window_service.dart';
+import '../../models/media_server.dart';
 import '../../models/player_fit.dart';
 import '../../models/site_config.dart';
 import '../../models/user_data.dart';
+import '../../models/viewer_identity.dart';
 import '../../models/vod.dart';
 import '../../models/video_download.dart';
 import '../widgets/app_title_bar.dart';
@@ -39,21 +57,43 @@ import '../widgets/sleep_timer_sheet.dart';
 import '../widgets/volume_hud.dart';
 import '../widgets/volume_sheet.dart';
 import '../../services/drive/drive_line_hint.dart';
+import '../../services/download/download_adapters.dart';
+import '../../services/download/download_identity.dart';
+import '../../services/download/download_settings.dart';
+import '../../services/download/video_download_manager.dart';
 import '../../services/download/video_download_service.dart';
 import '../../services/torrent/magnet.dart';
 import '../../services/boss_key/boss_key_service.dart';
 import '../../services/artwork/artwork_service.dart';
 import '../../services/player/auto_line_switch.dart';
+import '../../services/matching/episode_continuation.dart';
+import '../../services/matching/association_store.dart';
+import '../../services/matching/episode_matcher.dart'
+    show AssociationBook, MatchDecision, parseExternalIds;
+import '../../services/matching/source_ranking.dart';
+import '../../services/search_service.dart';
 import '../../services/player/drive_slow_switch.dart';
-import '../../services/player/history_playlist.dart';
+import '../../services/player/media_info_compat.dart';
+import '../../services/follow_center/follow_catalog.dart';
+import '../../services/player/player_assistant_prefs.dart';
+import '../../services/player/subtitle_offset_files.dart';
+import '../../services/media/media_server_service.dart';
+import '../../services/timeline_preview/media_server_timeline.dart';
+import 'player/timeline_preview_bridge.dart';
+import '../../services/player/frame_capture.dart';
+import '../../services/player/player_kernel_hooks.dart';
+import '../../services/local_store.dart';
 import '../../services/player/network_speed_smoother.dart';
 import '../../services/player/external_players.dart';
 import '../../services/player/skip_segments.dart';
 import '../../services/player/sleep_timer.dart';
+import '../../services/player/track_language.dart';
 import '../../services/party/party_media.dart';
 import '../../services/relay/local_relay.dart';
 import '../../services/relay/play_seek_probe.dart';
 import '../../services/relay/play_speed_meter.dart';
+import '../../services/diagnostics/play_diagnosis.dart';
+import '../widgets/play_diagnosis_panel.dart';
 import '../../services/jar_spider/hyms_native.dart';
 import '../../services/jar_spider_service.dart';
 import '../../services/mpv_extension.dart';
@@ -64,6 +104,9 @@ import '../../services/danmaku/danmaku_query.dart';
 import '../../services/danmaku/danmaku_service.dart';
 import '../../services/danmaku/danmaku_settings.dart';
 import '../../services/subtitle/subtitle_models.dart';
+import '../../services/subtitle/embedded_subtitle.dart';
+import '../../services/subtitle/pick_entry.dart' show epOf;
+import '../../services/file_dialog_service.dart';
 import '../../services/lan/flow_client.dart';
 import '../../services/lan/flow_payload.dart';
 import '../../services/lan/lan_discovery.dart';
@@ -78,6 +121,8 @@ part 'player/download_part.dart';
 part 'player/flow_part.dart';
 part 'player/party_part.dart';
 part 'player/playback_part.dart';
+part 'player/assistant_part.dart';
+part 'player/subtitle_part.dart';
 
 /// 该播放地址是否是 DASH(MPD) 清单。
 ///
@@ -92,6 +137,15 @@ bool _looksLikeDashUrl(String url) {
       lower.contains('dash%2bxml');
 }
 
+/// 播放器对“手机推送”等外部会话的可观察状态；只表达真实播放器结果，
+/// 不能用路由返回“已打开页面”代替起播成功。
+enum PlayerPlaybackSignal { received, started, failed, cancelled }
+
+typedef PlayerPlaybackSignalCallback = void Function(
+  PlayerPlaybackSignal signal,
+  String message,
+);
+
 class PlayerSession {
   const PlayerSession({
     required this.detail,
@@ -104,7 +158,14 @@ class PlayerSession {
     this.ephemeral = false,
     this.loadFullDetail,
     this.onClosedProgress,
+    this.onPlaybackState,
     this.historyEpisodeIndex,
+    this.viewerId,
+    this.viewerSessionId,
+    this.versionId,
+    this.progressWorkKey,
+    this.progressEpisodeToken,
+    this.progressVersionId,
   });
 
   final VodDetail detail;
@@ -112,6 +173,11 @@ class PlayerSession {
   final String flag;
   final int episodeIndex;
   final List<Episode> episodes;
+
+  /// 生产入口明确传入的可信剪辑版本身份（如 'standard' / 'director'）。
+  /// null 表示来源未提供可信版本：剧集状态/书签/偏移使用独立未知键，
+  /// 绝不默认按 standard 合并，也不把线路名称当作剪辑版本。
+  final String? versionId;
 
   /// 已取到的播放地址；为 null 时播放器页自己取链（详情页因此可以秒开播放器）。
   final PlayResult? initialPlay;
@@ -132,8 +198,28 @@ class PlayerSession {
   /// 流转接收端用它把进度回传给推送方：接收端是 [ephemeral]，不写本机历史。
   final void Function(int positionMs, int durationMs)? onClosedProgress;
 
+  /// 手机推送等外部入口：真实起播/失败/取消回调；null = 不观察。
+  final PlayerPlaybackSignalCallback? onPlaybackState;
+
   /// 原线路下标，独立于快速起播单集列表中的下标。
   final int? historyEpisodeIndex;
+
+  /// 独立窗口：主窗口在打开时绑定的成员与会话（后续主窗口切成员不影响归属）。
+  final ViewerId? viewerId;
+  final String? viewerSessionId;
+
+  /// 稳定续播身份：媒体库/服务器使用库内 workId，订阅使用
+  /// `profile|source|vod`；为空时播放器沿用旧的作品键推导。
+  final String? progressWorkKey;
+  final String? progressEpisodeToken;
+  final String? progressVersionId;
+
+  bool isHistoryPlaceholder(List<Episode> playlist) =>
+      loadFullDetail != null && identical(playlist, episodes);
+
+  /// 历史和字幕记忆共享完整选集下标，补齐选集或切换线路后直接用当前下标。
+  int persistentEpisodeIndex(List<Episode> playlist, int index) =>
+      isHistoryPlaceholder(playlist) ? historyEpisodeIndex ?? index : index;
 }
 
 class PlayerPage extends StatefulWidget {
@@ -162,7 +248,8 @@ class PlayerPage extends StatefulWidget {
 }
 
 class _PlayerPageState extends State<PlayerPage>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver
+    implements TvAssistActionTarget, TvAssistMediaTarget {
   VideoPlayerController? _controller;
   late final AnimationController _fsAnim;
   late int _index = widget.session.episodeIndex;
@@ -205,6 +292,7 @@ class _PlayerPageState extends State<PlayerPage>
   /// 定时器到点：暂停播放并提示。
   void _onSleepTimerExpired() {
     if (!mounted) return;
+    _cancelNextCountdown(suppress: true);
     _controller?.pause();
     setState(() => _playing = false);
     _toast('睡眠定时器已到点，播放已暂停');
@@ -222,6 +310,75 @@ class _PlayerPageState extends State<PlayerPage>
   List<DanmakuLine> _allDanmaku = const [];
   int _danmakuSeq = 0;
   String _subtitleStatus = '';
+  List<EmbeddedSubtitle> _subtitleTracks = const [];
+  int? _activeSubtitle;
+  String _subtitleMode = 'auto';
+  int _subtitleSeq = 0;
+  int _subtitleOffsetMs = 0;
+  int _subtitlePreviewSeq = 0;
+  int _subtitleShiftSeq = 0;
+  String? _subtitleSourceText;
+  String? _subtitleSourcePath;
+  String _subtitleSourceName = '';
+  bool _subtitleOffsetAvailable = false;
+
+  /// 无痕会话写出的临时字幕副本：切轨/切集/退出时删除，不留在应用支持目录。
+  final Set<String> _incognitoSubtitleFiles = <String>{};
+
+  /// 手机协助提交的临时字幕副本：只服务当前视频，切轨/切集/退出即删除。
+  final Set<String> _assistSubtitleFiles = <String>{};
+
+  /// 上一次下发给内核的“音量标准化”开关值。
+  bool _lastAudioNormalize = false;
+  bool _assistSettingsBound = false;
+
+  /// 媒体服务器当前集无法确定条目身份：不写进度/已看，避免串到别的条目。
+  bool _mediaItemIdentityAmbiguous = false;
+
+  void _trackIncognitoSubtitle(String path) {
+    if (!_ephemeral) return;
+    _incognitoSubtitleFiles.add(path);
+    _pruneIncognitoSubtitleFiles(keep: path);
+  }
+
+  void _pruneIncognitoSubtitleFiles({String? keep}) {
+    final stale = _incognitoSubtitleFiles
+        .where((path) => path != keep)
+        .toList(growable: false);
+    for (final path in stale) {
+      _incognitoSubtitleFiles.remove(path);
+      try {
+        final file = File(path);
+        if (file.existsSync()) file.deleteSync();
+      } catch (_) {}
+    }
+  }
+
+  void _clearIncognitoSubtitleFiles() {
+    _pruneIncognitoSubtitleFiles();
+    _incognitoSubtitleFiles.clear();
+  }
+
+  /// 手机字幕临时文件只保留最新一份；切轨、切集、退出都回收。
+  void _pruneAssistSubtitleFiles({String? keep}) {
+    final stale = _assistSubtitleFiles
+        .where((path) => path != keep)
+        .toList(growable: false);
+    for (final path in stale) {
+      _assistSubtitleFiles.remove(path);
+      try {
+        final file = File(path);
+        if (file.existsSync()) file.deleteSync();
+      } catch (_) {}
+    }
+  }
+
+  void _clearAssistSubtitleFiles() {
+    _pruneAssistSubtitleFiles();
+    _assistSubtitleFiles.clear();
+  }
+
+  bool _capturingFrame = false;
   PlayerFit _fit = PlayerFit.contain;
   int _skipIntro = 0;
   int _skipOutro = 0;
@@ -233,6 +390,10 @@ class _PlayerPageState extends State<PlayerPage>
   double? _lastAppliedBufferMax;
   bool _holdingRate = false;
   double? _rateBeforeHold;
+  double? _holdAppliedRate;
+  bool _holdRateChipVisible = false;
+  Timer? _holdRateChipTimer;
+  int _holdGeneration = 0;
   bool _mini = false;
 
   /// 运行时识别出的直播流：隐藏进度条 / 弹幕 / 片头片尾，底部显示「直播」。
@@ -241,6 +402,306 @@ class _PlayerPageState extends State<PlayerPage>
   /// 手机全屏横向滑动进度：拖动起点与拖动中的目标位置（null = 未在拖动）。
   Duration? _seekDragTarget;
   Duration _seekDragBase = Duration.zero;
+  double _seekScreens = 0;
+
+  /// 进度条按住拖动的预览目标：与已生效的 [_position] 分离。
+  /// 拖动/悬停预览期间不写历史、不发送一起看跳转、不向内核 seek；
+  /// 控制器推送真实进度时也不会把滑块拉回；松手才一次性提交定位。
+  Duration? _progressDragPreview;
+
+  /// 指针取消拖动时 Slider 内核仍会回调 onChangeEnd；用该标记在帧末跳过提交。
+  bool _progressDragCancelled = false;
+
+  /// 拖动代次与打开序号：松手后的帧末提交必须仍属于同一次拖动、同一集/源，
+  /// 否则切集或换源后的旧定位会落到新打开的视频上。
+  int _progressDragGen = 0;
+  int _progressDragOpenSeq = 0;
+  Object? _progressDragController;
+
+  /// 03C 时间轴预览宿主状态：A 持有并释放 source，B 的层只做纯显示。
+  TimelineSource? _timelineSource;
+  String _timelineSourceSession = '';
+  String? _timelineSourceLocalPath = '';
+  bool _timelineSourceLowMemory = false;
+
+  /// 媒体服务器时间轴（章节/Trickplay/片头片尾）；随集切换释放。
+  MediaServerTimelinePlan? _mediaTimelinePlan;
+  String _mediaTimelineKey = '';
+  int _mediaTimelineSeq = 0;
+  TimelineCancelToken? _mediaTimelineCancel;
+
+  bool get _timelineLowMemory =>
+      _tvSemantics || TimelinePreviewHooks.forceLowMemory;
+
+  String get _timelineSessionKeyNow {
+    final viewer = _sessionViewerId;
+    final version = _episodeVersionId ?? 'unknown';
+    return '${widget.session.viewerSessionId ?? ''}|${viewer.value}|'
+        '${_detail.sourceKey}|${_detail.id}|$_flag|$_index|'
+        '${_episodeName.trim()}|$version|$_openSeq';
+  }
+
+  String? _localVideoPathForTimelinePreview() {
+    final raw =
+        (_currentPlay?.url ??
+                (_index >= 0 && _index < _episodes.length
+                    ? _episodes[_index].url
+                    : ''))
+            .trim();
+    // 只信任真实本地视频与应用当前本地中继；普通网络地址不推断本地路径。
+    return trustedLocalVideoPath(raw, relayPort: LocalRelay.instance.port);
+  }
+
+  List<TimelineMark> _timelineMarksFor(Duration duration) {
+    if (duration <= Duration.zero) return const <TimelineMark>[];
+    final maxMs = duration.inMilliseconds;
+    final marks = <TimelineMark>[];
+    void add(int ms, TimelineMarkKind kind) {
+      if (ms < 0 || ms > maxMs) return;
+      marks.add(
+        TimelineMark(
+          at: Duration(milliseconds: ms),
+          kind: kind,
+        ),
+      );
+    }
+
+    // 可信书签：仅当前成员、当前集且当前可信版本的记录（跨版本书签不冒充当前时间轴）。
+    try {
+      final viewer = _sessionViewerId;
+      final identity = _currentEpisodeWatchIdentity();
+      final bookmarks = VideoBookmarkStore(
+        _app.store,
+        viewerId: viewer,
+      ).forEpisode(_workKeyOf(_detail), identity.key);
+      for (final b in bookmarks) {
+        if (b.episodeKey == identity.key) {
+          add(b.positionMs, TimelineMarkKind.bookmark);
+        }
+      }
+    } catch (_) {
+      // 预览标记失败不影响播放。
+    }
+    if (_skipIntro > 0) add(_skipIntro * 1000, TimelineMarkKind.introEnd);
+    if (_skipOutro > 0 && maxMs > _skipOutro * 1000) {
+      add(maxMs - _skipOutro * 1000, TimelineMarkKind.outroStart);
+    }
+    for (final m in TimelinePreviewHooks.chapterMarks()) {
+      if (m.kind == TimelineMarkKind.chapter) {
+        add(m.at.inMilliseconds, TimelineMarkKind.chapter);
+      }
+    }
+    // 媒体服务器章节：服务端数据优先于测试替身，只在当前条目内展示。
+    for (final m in _mediaTimelinePlan?.marks ?? const <TimelineMark>[]) {
+      if (m.kind == TimelineMarkKind.chapter) {
+        add(m.at.inMilliseconds, TimelineMarkKind.chapter);
+      }
+    }
+    return marks;
+  }
+
+  void _disposeTimelinePreviewSource() {
+    _timelineSource?.dispose();
+    _timelineSource = null;
+    _timelineSourceSession = '';
+    _timelineSourceLocalPath = '';
+  }
+
+  void _syncTimelinePreviewSource({
+    required String sessionKey,
+    required Duration duration,
+    required String? localVideoPath,
+    required bool enabled,
+    required bool lowMemory,
+  }) {
+    final keep = enabled && duration > Duration.zero;
+    final same =
+        _timelineSource != null &&
+        _timelineSourceSession == sessionKey &&
+        _timelineSourceLocalPath == localVideoPath &&
+        _timelineSourceLowMemory == lowMemory;
+    if (keep && same) return;
+    _disposeTimelinePreviewSource();
+    if (!keep) return;
+    final plan = _mediaTimelinePlan;
+    final serverSource =
+        plan != null && plan.source != null && _mediaTimelineKey == sessionKey
+        ? plan.source
+        : null;
+    _timelineSource =
+        serverSource ??
+        TimelinePreviewHooks.createSourceFor(
+          sessionKey: sessionKey,
+          duration: duration,
+          localVideoPath: localVideoPath,
+        );
+    _timelineSourceSession = sessionKey;
+    _timelineSourceLocalPath = localVideoPath;
+    _timelineSourceLowMemory = lowMemory;
+  }
+
+  /// 释放服务器时间轴；旧异步结果由 [_mediaTimelineSeq] 作废。
+  void _disposeMediaTimeline() {
+    _mediaTimelineSeq++;
+    _mediaTimelineCancel?.cancel();
+    _mediaTimelineCancel = null;
+    final plan = _mediaTimelinePlan;
+    _mediaTimelinePlan = null;
+    _mediaTimelineKey = '';
+    if (plan != null) {
+      if (identical(_timelineSource, plan.source)) {
+        _timelineSource = null;
+        _timelineSourceSession = '';
+        _timelineSourceLocalPath = '';
+      }
+      plan.dispose();
+    }
+  }
+
+  /// 媒体服务器播放：取章节/Trickplay/片头片尾，构建可降级的时间轴计划。
+  void _loadMediaServerTimeline(int index) {
+    final sourceKey = _detail.sourceKey;
+    if (!sourceKey.startsWith('media:')) {
+      _disposeMediaTimeline();
+      return;
+    }
+    final serverId = sourceKey.substring('media:'.length);
+    MediaServer? server;
+    for (final entry in _app.mediaServers.servers) {
+      if (entry.id == serverId) {
+        server = entry;
+        break;
+      }
+    }
+    if (server == null || index < 0 || index >= _episodes.length) {
+      _disposeMediaTimeline();
+      return;
+    }
+    final itemId = mediaServerItemIdFromUrl(_episodes[index].url);
+    if (itemId.isEmpty) {
+      _disposeMediaTimeline();
+      return;
+    }
+    final seq = ++_mediaTimelineSeq;
+    final openSeq = _openSeq;
+    final cancel = TimelineCancelToken();
+    _mediaTimelineCancel?.cancel();
+    _mediaTimelineCancel = cancel;
+    // 目标集的名称/条目身份必须在发起请求前确定：_index 此时仍是旧集，
+    // 不能用 _episodeName，否则旧集迟到的计划会挂到新集键上。
+    final targetName = _episodeKey(index);
+    final key =
+        '${widget.session.viewerSessionId ?? ''}|${_sessionViewerId.value}|'
+        '${_detail.sourceKey}|${_detail.id}|$_flag|$index|'
+        '$targetName|${_episodeVersionId ?? 'unknown'}|$openSeq|$itemId';
+    _mediaTimelineKey = '';
+    _mediaTimelinePlan = null;
+    unawaited(() async {
+      final data = await _app.mediaServers.fetchTimeline(
+        server!,
+        itemId,
+        cancel: cancel,
+      );
+      if (!mounted ||
+          cancel.cancelled ||
+          seq != _mediaTimelineSeq ||
+          openSeq != _openSeq) {
+        return;
+      }
+      final trickplay = data.trickplay;
+      final serverRef = server!;
+      final mediaApi = _app.mediaServers;
+      final imageHeaders = mediaApi.imageHeaders(serverRef);
+      final plan = buildMediaServerTimelinePlan(
+        data: data,
+        localVideoPath: _localVideoPathForTimelinePreview(),
+        maxWidth: 1280,
+        maxHeight: 720,
+        loadSheet: trickplay == null
+            ? null
+            : (sheetIndex, sheetCancel) async {
+                if (sheetCancel.cancelled || cancel.cancelled) return null;
+                final url = mediaApi.trickplaySheetUrl(
+                  serverRef,
+                  itemId,
+                  width: trickplay.tileWidth,
+                  index: sheetIndex,
+                );
+                if (url.isEmpty) return null;
+                final client = HttpClient();
+                try {
+                  final request = await client
+                      .getUrl(Uri.parse(url))
+                      .timeout(MediaServerService.timelineImageTimeout);
+                  imageHeaders.forEach(request.headers.set);
+                  final response = await request.close().timeout(
+                    MediaServerService.timelineImageTimeout,
+                  );
+                  if (response.statusCode != 200) return null;
+                  if (response.contentLength >
+                      MediaServerService.maxTimelineImageBytes) {
+                    return null;
+                  }
+                  final bytes = <int>[];
+                  await for (final chunk in response.timeout(
+                    MediaServerService.timelineImageTimeout,
+                  )) {
+                    bytes.addAll(chunk);
+                    if (bytes.length >
+                        MediaServerService.maxTimelineImageBytes) {
+                      return null;
+                    }
+                    if (sheetCancel.cancelled || cancel.cancelled) return null;
+                  }
+                  return Uint8List.fromList(bytes);
+                } catch (_) {
+                  return null;
+                } finally {
+                  client.close(force: true);
+                }
+              },
+      );
+      if (!mounted ||
+          cancel.cancelled ||
+          seq != _mediaTimelineSeq ||
+          openSeq != _openSeq ||
+          !plan.matchesItem(itemId)) {
+        plan.dispose();
+        return;
+      }
+      _mediaTimelinePlan = plan;
+      _mediaTimelineKey = key;
+      // 本集先前可能已用本地/占位来源显示时间轴；服务端计划到达后允许
+      // 用本集缩略图来源替换占位来源，但旧来源只释放一次。
+      if (_timelineSourceSession == key &&
+          plan.source != null &&
+          !identical(_timelineSource, plan.source)) {
+        final old = _timelineSource;
+        _timelineSource = plan.source;
+        _timelineSourceSession = key;
+        old?.dispose();
+      }
+      // 服务端可靠片头/片尾只补充本地未设置的情况；不自动 seek。
+      MediaServerSkipSegment? intro;
+      MediaServerSkipSegment? outro;
+      for (final segment in plan.skips) {
+        if (!segment.reliable) continue;
+        if (segment.kind == MediaServerSkipKind.intro) {
+          intro ??= segment;
+        } else {
+          outro ??= segment;
+        }
+      }
+      setState(() {
+        if (_skipIntro <= 0 && intro != null) {
+          _skipIntro = (intro.endMs / 1000).round();
+        }
+        if (_skipOutro <= 0 && outro != null && plan.durationMs > 0) {
+          _skipOutro = ((plan.durationMs - outro.startMs) / 1000).round();
+        }
+      });
+    }());
+  }
 
   /// 进度条右键单击 / 双击判定：双击清除记录，单击取点。
   /// 单击要等过双击窗口才执行，否则第二次按下时第一次的设置已经落盘，撤不回来。
@@ -381,6 +842,10 @@ class _PlayerPageState extends State<PlayerPage>
   StreamSubscription<SearchProgress>? _autoSearchSub;
   Timer? _autoSearchTimer;
 
+  /// 跨源人工确认弹窗状态：拒绝关联后不继续自动建议。
+  bool _crossSourceChoiceRejected = false;
+  _ContinuationOrigin? _activeContinuationOrigin;
+
   /// 自动换线正在异步释放旧 controller；手动切换前也要等它完成。
   Future<void>? _controllerDisposePending;
 
@@ -435,6 +900,53 @@ class _PlayerPageState extends State<PlayerPage>
   double _lastVolume = 1.0;
   bool _avfilterActive = false;
   int _openSeq = 0;
+  final _prefetch = PrefetchController();
+  String _prefetchEpisodeKey = '';
+  bool _prefetchTriggered = false;
+  int? _prefetchFreeBytes;
+  final DownloadSettingsStore _downloadSettingsStore = DownloadSettingsStore();
+  DownloadSettings _downloadSettings = const DownloadSettings();
+
+  // 02A 播放诊断：请求/尝试句柄只用于记录相对耗时与固定枚举。
+  int? _diagRequestId;
+  _DiagHandle? _diag;
+  bool _diagInitialized = false;
+  bool _diagBufferingActive = false;
+  int _diagLastPositionMs = 0;
+  DiagnoseFailure _lastDiagFailure = DiagnoseFailure.unknown;
+  bool _diagHadRequest = false;
+
+  // 02C 智能选源：设备级画质偏好、来源/线路屏蔽与质量评分。
+  SourceQualityPrefs _qualityPrefs = const SourceQualityPrefs();
+
+  // 03A 可配置操作与手机播放锁。
+  bool _gestureLocked = false;
+  Orientation? _lastOrientation;
+  PlayerShortcuts _shortcuts = PlayerShortcuts.defaults();
+  PlayerChromePrefs _chromePrefs = const PlayerChromePrefs();
+  bool _assistantPrefsLoaded = false;
+  final Map<ChromeActionId, FocusNode> _chromeActionFocus = {};
+
+  /// 宽桌面（非 TV 语义）选集/线路使用右侧抽屉；窄屏/全屏手机/TV 保留原底部面板。
+  bool get _wideDesktopDrawer =>
+      _isDesktop && !_tvSemantics && MediaQuery.sizeOf(context).width >= 960;
+
+  // 03B 第一批日常工具。
+  PlaybackAssistantPrefs _assistantPrefs = const PlaybackAssistantPrefs();
+  final NextEpisodeCountdown _nextCountdown = NextEpisodeCountdown();
+  bool _sleepEndedEpisode = false;
+  bool _switchingFromCountdown = false;
+  int _countdownTotalSeconds = 5;
+  String _countdownSessionKey = '';
+  String _autoAdvanceSuppressedKey = '';
+  bool _pauseIntroDismissed = false;
+  bool _wasPlaying = false;
+  int _bookmarkSeq = 0;
+
+  /// 最近一次有效播放位置/时长：内核报错时错误值会把二者清零，续播链
+  /// 必须固定错误发生前的原始目标位置与时长。
+  int _lastGoodPositionMs = 0;
+  int _lastGoodDurationMs = 0;
 
   /// 光标自动隐藏的计时器（只负责光标）。
   ///
@@ -506,6 +1018,63 @@ class _PlayerPageState extends State<PlayerPage>
   final NetworkSpeedSmoother _netSmoother = NetworkSpeedSmoother();
   late AppState _app;
 
+  /// 打开播放器时绑定的成员：本页面生命周期内所有个人数据写入都归这一成员，
+  /// 即使主窗口中途切换成员，旧播放页面也不会把记录写进新成员。
+  late ViewerId _sessionViewerId = ViewerId.defaultMember;
+  bool _viewerBlocked = false;
+  Timer? _permissionWatchTimer;
+  bool _permissionPolling = false;
+  String? _lastAllowanceRaw;
+  String _inUsePath = '';
+  // 04C 年度统计：只累计真实播放经过时间，暂停/缓冲/seek/无痕不加时。
+  ViewingSessionTracker? _viewingTracker;
+  String? _viewingWorkKey;
+  final Stopwatch _viewingMono = Stopwatch();
+  bool _viewingBuffering = false;
+
+  /// 已落盘的事件数：长播时滚动更新同一条事件快照，进程被关闭也不丢整段。
+  int _viewingPersisted = 0;
+  int _viewingSegmentStartMonoMs = 0;
+  int _viewingSegmentStartWallMs = 0;
+  int _viewingProvisionalMonoMs = 0;
+  static const int _viewingCheckpointIntervalMs = 5000;
+  int _requestedStartMs = 0;
+  bool _firstStablePositionLogged = false;
+  bool _captureSmokeDone = false;
+  bool _playbackSignalStarted = false;
+  bool _playbackSignalFailed = false;
+
+  void _emitPlaybackSignal(PlayerPlaybackSignal signal, [String message = '']) {
+    if (signal == PlayerPlaybackSignal.started) {
+      _playbackSignalStarted = true;
+      // 手机推送：真实首帧后把 accepted/opening 推进到 applied/started。
+      TvAssistActionRouter.reportPushStarted();
+    } else if (signal == PlayerPlaybackSignal.failed) {
+      if (_playbackSignalStarted) return;
+      _playbackSignalFailed = true;
+      TvAssistActionRouter.reportPushFailed(
+        code: 'playerFailed',
+        message: message,
+      );
+    } else if (signal == PlayerPlaybackSignal.cancelled) {
+      if (_playbackSignalStarted || _playbackSignalFailed) return;
+      TvAssistActionRouter.reportPushFailed(
+        code: 'cancelled',
+        message: message,
+      );
+    }
+    final callback = widget.session.onPlaybackState;
+    if (callback == null) return;
+    callback(signal, message);
+  }
+
+  /// 打开播放器时绑定的订阅：本页面内作品键、进度与书签都跟这一订阅归属，
+  /// 主窗口中途切换订阅也不会把记录写到另一套作品键下。
+  late String _sessionProfileId = '';
+
+  String get _sessionMemberKey =>
+      _sessionViewerId.isDefaultMember ? 'default' : _sessionViewerId.value;
+
   /// 正在刷新取流（防止连点重复起播放器）。
   bool _refreshing = false;
 
@@ -547,6 +1116,16 @@ class _PlayerPageState extends State<PlayerPage>
   String get _episodeName =>
       _index >= 0 && _index < _episodes.length ? _episodes[_index].name : '';
 
+  /// 当前条目的可信剪辑版本：仅当仍播放打开会话的同一详情时沿用；
+  /// 自动换到其他来源/作品后版本未知（null），不能套用原版本。
+  String? get _episodeVersionId {
+    final s = widget.session;
+    if (s.detail.sourceKey == _detail.sourceKey && s.detail.id == _detail.id) {
+      return s.versionId;
+    }
+    return null;
+  }
+
   String _episodeKey(int index) {
     final name = index >= 0 && index < _episodes.length
         ? _episodes[index].name.trim()
@@ -580,7 +1159,7 @@ class _PlayerPageState extends State<PlayerPage>
   void _syncAudioTracks(VideoPlayerController controller) {
     if (!_mdkEnabled || controller != _controller) return;
     try {
-      final info = controller.getMediaInfo();
+      final info = compatMediaInfo(controller.getMediaInfo());
       final list = <_AudioOption>[];
       final audio = info?.audio;
       if (audio != null) {
@@ -589,8 +1168,8 @@ class _PlayerPageState extends State<PlayerPage>
           list.add(
             _AudioOption(
               index: item.index,
-              codec: item.codec.codec,
-              channels: item.codec.channels,
+              codec: item.codec,
+              channels: item.channels,
               language: (meta['language'] ?? meta['lang'] ?? '').toString(),
               title: (meta['title'] ?? meta['handler_name'] ?? '').toString(),
             ),
@@ -613,6 +1192,13 @@ class _PlayerPageState extends State<PlayerPage>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    TvAssistActionRouter.register(this);
+    TvAssistActionRouter.registerMedia(this);
+    _nextCountdown.onElapsed = _onNextCountdownElapsed;
+    _nextCountdown.onTick = () {
+      if (mounted) setState(() {});
+    };
     _chromeFocus.addListener(_syncChromeFocusHolding);
     _progressFocus.addListener(_onProgressFocusChanged);
     // 全屏过渡动画：Windows 走瞬切（见 [_fsInstant]），这里只为其他平台准备。
@@ -643,14 +1229,180 @@ class _PlayerPageState extends State<PlayerPage>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _app.isPlayingSomething = true;
     });
-    MpvExtension.instance.isInstalled.then((value) {
-      if (mounted) setState(() => _mpvReady = value);
-    });
+    MpvExtension.instance.isInstalled
+        .then((value) {
+          if (mounted) setState(() => _mpvReady = value);
+        })
+        // 平台通道不可用（如组件测试/受限环境）时只是没有 MPV 扩展入口，
+        // 不能让未处理的异步异常打断播放会话。
+        .catchError((Object _) {});
+  }
+
+  Future<void> _loadQualityPrefs() async {
+    if (!_opened) return;
+    final prefs = await SourceQualityStore.load(
+      memberKey: _app.activeMemberKey,
+    );
+    if (mounted) setState(() => _qualityPrefs = prefs);
+  }
+
+  /// 读取本成员的下载/预取设置（B 的存储，A 在播放器生命周期里使用）。
+  Future<void> _loadDownloadSettings() async {
+    try {
+      final member = _sessionViewerId.value;
+      var loaded = await _downloadSettingsStore.load(member);
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(DownloadSettingsStore.keyFor(member));
+      final configured = raw != null && raw.isNotEmpty;
+      if (!configured && _app.playerSettings.preloadNext) {
+        // 旧设备级开关迁移为成员级“下一集”，旧行为不限网络。
+        loaded = loaded.copyWith(
+          prefetch: const PrefetchSettings(
+            mode: PrefetchMode.next,
+            wifiOnly: false,
+          ),
+        );
+      }
+      int? freeBytes;
+      try {
+        freeBytes = await _app.videoDownloads.remainingDiskBytes();
+      } catch (_) {}
+      if (!mounted) return;
+      setState(() {
+        _downloadSettings = loaded;
+        _prefetch.updateSettings(loaded.prefetch);
+        _prefetchFreeBytes = freeBytes;
+      });
+    } catch (_) {}
+  }
+
+  String get _prefetchWorkId {
+    final siteKey = _detail.sourceKey.isNotEmpty
+        ? _detail.sourceKey
+        : _site.key;
+    return '$siteKey|${_detail.id}';
+  }
+
+  /// 本地文件正在播放时登记，下载删除守卫按此拒绝删除。
+  void _syncInUsePath(String? url) {
+    final value = (url ?? '').trim();
+    final local = value.isNotEmpty && !value.startsWith('http') ? value : '';
+    if (local == _inUsePath) return;
+    PlaybackInUseRegistry.remove(_inUsePath);
+    _inUsePath = local;
+    PlaybackInUseRegistry.add(_inUsePath);
+  }
+
+  String _prefetchTokenAt(int index) {
+    if (index < 0 || index >= _episodes.length) return '';
+    final name = _episodes[index].name.trim();
+    return canonicalEpisodeTokenForName(
+      name.isEmpty ? '正片' : name,
+      index,
+      singleVideo: _episodes.length == 1,
+    );
+  }
+
+  PrefetchEnvironment _prefetchEnv(String token) => PrefetchEnvironment(
+    isPlaying: _playing,
+    isStalled: _buffering,
+    memberAllowed:
+        !_viewerBlocked &&
+        _app.familyAllowsVod(
+          VodItem(
+            id: _detail.id,
+            name: _detail.name,
+            remarks: _detail.remarks,
+            type: _detail.type,
+            sourceKey: _detail.sourceKey,
+          ),
+          surface: 'history',
+        ),
+    platformSupportsPrefetch:
+        !kIsWeb && defaultTargetPlatform == TargetPlatform.windows,
+    // 本机没有网络类型探测：未知时“仅 Wi-Fi”保守不启动。
+    networkType: 'unknown',
+    freeBytes: _prefetchFreeBytes,
+    trafficUsedBytes: _prefetch.stats.prefetchTrafficBytes,
+    activeWorkId: _prefetchWorkId,
+    activeEpisodeToken: token,
+  );
+
+  /// 唯一预取入口：旧开关已迁移到成员设置，禁止绕过 PrefetchGate 预算。
+  Future<void> _requestPrefetch() async {
+    if (_index + 1 >= _episodes.length) return;
+    final token = _prefetchTokenAt(_index);
+    if (token.isEmpty) return;
+    final workId = _prefetchWorkId;
+    final key = '$workId|$token';
+    // 先建立本集的可工作状态：startEpisode 会清掉上一集/暂停留下的取消标记。
+    if (_prefetchEpisodeKey != key) {
+      _prefetch.startEpisode(workId: workId, episodeToken: token);
+      _prefetchEpisodeKey = key;
+      _prefetchTriggered = false;
+    }
+    if (_prefetchTriggered || _prefetch.isCanceled) return;
+    final settings = _downloadSettings.prefetch;
+    if (!settings.enabled) return;
+    final upcoming = <PrefetchEpisodeTarget>[];
+    for (var i = 1; i <= settings.maxEpisodes; i++) {
+      final index = _index + i;
+      if (index >= _episodes.length) break;
+      final targetToken = _prefetchTokenAt(index);
+      final url = _episodes[index].url.trim();
+      if (targetToken.isEmpty || url.isEmpty) continue;
+      upcoming.add(
+        PrefetchEpisodeTarget(
+          workId: workId,
+          episodeToken: targetToken,
+          url: url,
+        ),
+      );
+    }
+    if (upcoming.isEmpty) return;
+    _prefetchTriggered = true;
+    try {
+      await _prefetch.prefetchAhead(
+        upcoming: upcoming,
+        env: _prefetchEnv(token),
+        currentIndex: _index,
+        episodeCount: _episodes.length,
+      );
+    } catch (error) {
+      AppLog.w('prefetch', '连播预取失败：$error');
+    }
+  }
+
+  Future<void> _toggleBlockedLine(String lineKey) async {
+    final next = Set<String>.from(_qualityPrefs.blockedLines);
+    if (!next.remove(lineKey)) next.add(lineKey);
+    final prefs = _qualityPrefs.copyWith(blockedLines: next);
+    await SourceQualityStore.save(prefs, memberKey: _app.activeMemberKey);
+    if (mounted) setState(() => _qualityPrefs = prefs);
+  }
+
+  Future<void> _blockSource(String siteKey) async {
+    final scoped = SourceQualityScorer.sourceKeyFor(_matchProfileId, siteKey);
+    final blocked = _qualityPrefs.copyWith(
+      blockedSourceKeys: {..._qualityPrefs.blockedSourceKeys, scoped},
+    );
+    await SourceQualityStore.save(blocked, memberKey: _app.activeMemberKey);
+    if (mounted) setState(() => _qualityPrefs = blocked);
+    if (mounted) _toast('已屏蔽来源，不再参与搜索与自动选源');
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    // 横竖屏/窗口方向变化时解除手机手势锁，避免把用户困在锁定状态。
+    final orientation = MediaQuery.orientationOf(context);
+    if (_lastOrientation != null &&
+        _lastOrientation != orientation &&
+        _gestureLocked) {
+      _gestureLocked = false;
+      _controls = true;
+    }
+    _lastOrientation = orientation;
     if (_opened) {
       // 设置页改了缓冲参数：当前播放器立刻跟随，不必等下一集起播。
       final settings = _app.playerSettings;
@@ -665,6 +1417,25 @@ class _PlayerPageState extends State<PlayerPage>
     }
     _opened = true;
     _app = AppScope.of(context);
+    if (!_assistSettingsBound) {
+      _assistSettingsBound = true;
+      _lastAudioNormalize = _app.playerSettings.audioNormalize;
+      _app.addListener(_onAssistSettingsChanged);
+    }
+    _sessionViewerId = widget.session.viewerId ?? _app.activeViewerId;
+    _sessionProfileId = _app.activeProfileId ?? '';
+    unawaited(_loadDownloadSettings());
+    // 切到受限档案时立即停播并退出，避免儿童看到上一档案的画面与标题。
+    _app.addListener(_onAppPermissionChanged);
+    _startPermissionWatch();
+    if (!_assistantPrefsLoaded) {
+      _assistantPrefsLoaded = true;
+      _shortcuts = PlayerShortcuts.load(_app.store);
+      _chromePrefs = PlayerChromePrefs.load(_app.store);
+      _assistantPrefs = PlaybackAssistantPrefs.load(_app.store);
+      _countdownTotalSeconds = _assistantPrefs.countdownSeconds;
+    }
+    unawaited(_loadQualityPrefs());
     // 观众从「一起看」面板自动打开房主地址时，首播已经是共享媒体：
     // 标记为已消费，避免 _onPartyUpdate 再弹一次取链。
     final shared = _app.watchParty.sharedMedia;
@@ -678,6 +1449,7 @@ class _PlayerPageState extends State<PlayerPage>
     // 设置里的全局无痕模式：本次播放默认就不写历史 / 进度。
     // 播放器里的「无痕播放」开关仍可对本次播放单独关掉，不改全局设置。
     _ephemeral = _ephemeral || _app.playerSettings.incognito;
+    _ensureViewingTracker();
     if (!_partyBound) {
       _partyBound = true;
       // 进播放器之前发生过的房间动作不再回放，只消费绑定之后的新状态。
@@ -716,7 +1488,7 @@ class _PlayerPageState extends State<PlayerPage>
       pause: _pauseForBossKey,
       resume: _resumeFromBossKey,
     );
-    _rate = _app.playerSettings.speed;
+    _rate = _initialSeriesRate();
     _fit = normalizePlayerFit(_app.playerSettings.fit);
     _volume = _app.playerSettings.volume.clamp(0.0, 2.0).toDouble();
     if (_volume > 0.001) _lastVolume = _volume;
@@ -768,29 +1540,125 @@ class _PlayerPageState extends State<PlayerPage>
       if (detail == null) return;
     }
     if (detail == null || !isCurrent()) return;
-    final match = locateHistoryEpisode(
-      detail,
-      flag: session.flag,
-      name: episode.name,
-      rawUrl: session.initialPlay == null ? episode.url : '',
-      historyIndex: session.historyEpisodeIndex,
-    );
-    if (match == null) return;
-    final episodes = detail.episodeList(match.flag);
-    final updatedDetail = detail.copyWith(id: session.detail.id);
-    setState(() {
-      if (_currentPlayIndex == _index) _currentPlayIndex = match.index;
-      if (_driveSlowEpisode == _index) _driveSlowEpisode = match.index;
-      if (_driveSlowSwitchedEpisode == _index) {
-        _driveSlowSwitchedEpisode = match.index;
+    // 旧线路可能已下线/改名：只在完整详情中按唯一精确 URL 或唯一精确集名
+    // 换到新线路，不按旧签名或数组下标猜测。
+    var targetFlag = detail.episodes[session.flag]?.isNotEmpty == true
+        ? session.flag
+        : null;
+    if (targetFlag == null) {
+      if (session.initialPlay == null) {
+        final urlHits = <({String flag, int index})>[];
+        for (final line in detail.flags) {
+          final list = detail.episodeList(line);
+          for (var i = 0; i < list.length; i++) {
+            if (list[i].url == episode.url) {
+              urlHits.add((flag: line, index: i));
+            }
+          }
+        }
+        if (urlHits.length == 1) targetFlag = urlHits.single.flag;
       }
-      if (_directRetriedEpisode == _index) _directRetriedEpisode = match.index;
-      if (_serveRetriedEpisode == _index) _serveRetriedEpisode = match.index;
-      if (_mediaRetriedEpisode == _index) _mediaRetriedEpisode = match.index;
+      if (targetFlag == null) {
+        final flagsByName = <String>[];
+        for (final line in detail.flags) {
+          final list = detail.episodeList(line);
+          final hits = [
+            for (var i = 0; i < list.length; i++)
+              if (list[i].name == episode.name) i,
+          ];
+          if (hits.length == 1) flagsByName.add(line);
+        }
+        if (flagsByName.length == 1) targetFlag = flagsByName.single;
+      }
+      if (targetFlag == null) {
+        AppLog.w('player', '历史记录未能确认同一集，保留原定位并提示确认');
+        _toast('历史记录未能确认同一集，已保留原定位，请确认选集');
+        return;
+      }
+    }
+    final reloadedEpisodes = detail.episodeList(targetFlag);
+    int? matchedIndex;
+    if (reloadedEpisodes.isNotEmpty &&
+        session.episodeIndex >= 0 &&
+        session.episodeIndex < session.episodes.length) {
+      final bindOrigin = _ContinuationOrigin(
+        detail: detail,
+        site: session.site,
+        flag: targetFlag,
+        index: session.episodeIndex,
+        positionMs: 0,
+        durationMs: 0,
+        episodeName: episode.name,
+        memberKey: _sessionMemberKey,
+        profileId: _matchProfileId,
+        subscriptionKey: _sessionProfileId,
+        incognito: _ephemeral || _app.playerSettings.incognito,
+      );
+      final smart = resolveSameSiteContinuation(
+        detail: detail,
+        sourceFlag: targetFlag,
+        sourceIndex: session.episodeIndex,
+        sourceEpisodeName: episode.name,
+        targetFlag: targetFlag,
+        targetEpisodes: reloadedEpisodes,
+        positionMs: 0,
+        profileId: _matchProfileId.isEmpty ? null : _matchProfileId,
+        siteKey: session.site.key,
+        associations: _associationBookNow(bindOrigin),
+        memberKey: bindOrigin.memberKey,
+        incognito: bindOrigin.incognito,
+      );
+      if (smart.status == ContinuationStatus.autoPlay && smart.chosen != null) {
+        matchedIndex = smart.chosen!.episodeIndex;
+      }
+    }
+    if (matchedIndex == null) {
+      // 旧记录可能缺少显式季/集身份：只接受唯一精确 URL 或唯一精确集名，
+      // 不使用旧签名/数组下标猜测；都无法确认时保留原定位并提示确认。
+      if (session.initialPlay == null) {
+        final exactUrl = <int>[];
+        for (var i = 0; i < reloadedEpisodes.length; i++) {
+          if (reloadedEpisodes[i].url == episode.url) exactUrl.add(i);
+        }
+        if (exactUrl.length == 1) matchedIndex = exactUrl.first;
+      }
+      if (matchedIndex == null) {
+        final exactName = <int>[];
+        for (var i = 0; i < reloadedEpisodes.length; i++) {
+          if (reloadedEpisodes[i].name == episode.name) exactName.add(i);
+        }
+        if (exactName.length == 1) matchedIndex = exactName.first;
+      }
+    }
+    if (matchedIndex == null) {
+      AppLog.w('player', '历史记录未能确认同一集，保留原定位并提示确认');
+      _toast('历史记录未能确认同一集，已保留原定位，请确认选集');
+      return;
+    }
+    final targetIndex = matchedIndex;
+    final episodes = reloadedEpisodes;
+    // 补全后的线路/选集也要写回详情，否则底栏选集面板仍只看到旧线路。
+    final filledFlag = targetFlag;
+    final flags = <String>[...detail.flags];
+    if (!flags.contains(filledFlag)) flags.add(filledFlag);
+    final updatedDetail = detail.copyWith(
+      id: session.detail.id,
+      flags: flags,
+      episodes: {...detail.episodes, filledFlag: episodes},
+    );
+    setState(() {
+      if (_currentPlayIndex == _index) _currentPlayIndex = targetIndex;
+      if (_driveSlowEpisode == _index) _driveSlowEpisode = targetIndex;
+      if (_driveSlowSwitchedEpisode == _index) {
+        _driveSlowSwitchedEpisode = targetIndex;
+      }
+      if (_directRetriedEpisode == _index) _directRetriedEpisode = targetIndex;
+      if (_serveRetriedEpisode == _index) _serveRetriedEpisode = targetIndex;
+      if (_mediaRetriedEpisode == _index) _mediaRetriedEpisode = targetIndex;
       _detail = updatedDetail;
-      _flag = match.flag;
+      _flag = targetFlag!;
       _episodes = episodes;
-      _index = match.index;
+      _index = targetIndex;
     });
     _episodeSheetRevision.value++;
     AppLog.i('player', '历史续播已补全选集 ${episodes.length} 集 flag=$_flag');
@@ -811,10 +1679,44 @@ class _PlayerPageState extends State<PlayerPage>
     final controller = _controller;
     if (controller == null || !mounted) return;
     final value = controller.value;
+    _syncViewingTracker(value);
+    if (!_firstStablePositionLogged &&
+        value.isInitialized &&
+        value.isPlaying &&
+        value.position.inMilliseconds > 0) {
+      _firstStablePositionLogged = true;
+      AppLog.i(
+        'player',
+        '首个稳定回报 position=${value.position.inMilliseconds}ms '
+            'requested=${_requestedStartMs}ms '
+            'delta=${value.position.inMilliseconds - _requestedStartMs}ms',
+      );
+      _emitPlaybackSignal(
+        PlayerPlaybackSignal.started,
+        'position=${value.position.inMilliseconds}ms',
+      );
+    }
+    if (const bool.fromEnvironment('MISA_CAPTURE_SMOKE') &&
+        !_captureSmokeDone &&
+        value.isPlaying) {
+      // 实播截图自检：显式 define 下播放稳定 2 秒后保存当前帧。
+      _captureSmokeDone = true;
+      Future<void>.delayed(const Duration(seconds: 2), () {
+        if (mounted) unawaited(_captureCurrentFrame());
+      });
+    }
     _syncResolutionLabel(value);
     // libmdk 对未知时长的直播会给一个接近 Duration 上限的时长；识别到以后
     // 不再显示进度、弹幕与片头片尾逻辑。
     final live = _live || value.duration > const Duration(hours: 24);
+    if (!value.hasError && !live && value.duration.inMilliseconds > 0) {
+      _lastGoodDurationMs = value.duration.inMilliseconds;
+      if (value.position.inMilliseconds > 0) {
+        _lastGoodPositionMs = value.position.inMilliseconds;
+      }
+    }
+    if (value.isPlaying && !_wasPlaying) _pauseIntroDismissed = false;
+    _wasPlaying = value.isPlaying;
     setState(() {
       _live = live;
       _position = value.position;
@@ -827,7 +1729,40 @@ class _PlayerPageState extends State<PlayerPage>
         _buffering = false;
       }
     });
+    final prefetch = _downloadSettings.prefetch;
+    _syncInUsePath(_currentPlay?.url);
+    // 唯一预取入口：B 的 PrefetchController 负责成员/网络/预算/取消门控；
+    // 旧设备级开关在 _loadDownloadSettings 中迁移为成员设置。
+    if ((!_playing || _buffering) && _prefetchTriggered) {
+      _prefetch.cancel();
+      // 暂停/缓冲只中止当前请求；恢复播放时同一集要能重新建立预取状态。
+      _prefetchTriggered = false;
+      _prefetchEpisodeKey = '';
+    }
+    if (!kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.windows &&
+        prefetch.enabled &&
+        !_prefetchTriggered &&
+        _app.playerSettings.streamCache &&
+        _app.playerSettings.autoPlayNext &&
+        !_ephemeral &&
+        !_live &&
+        !_resolving &&
+        _playing &&
+        !_buffering &&
+        !value.hasError &&
+        _site.isCms &&
+        _site.playUrl.isEmpty &&
+        _index + 1 < _episodes.length &&
+        NextEpisodePreload.due(_position, _duration) &&
+        !(_app.config?.flags.contains(_flag) ?? false)) {
+      unawaited(_requestPrefetch());
+    }
     _syncBufferingHint(_buffering);
+    _diagTrackBuffering(value);
+    if (value.hasError) {
+      _diagNotePlaybackFailure();
+    }
     if (value.hasError && !_errorLogged) {
       _errorLogged = true;
       AppLog.w(
@@ -874,10 +1809,7 @@ class _PlayerPageState extends State<PlayerPage>
   }
 
   void _onOutroReached() {
-    if (!_app.playerSettings.autoPlayNext) return;
-    if (_index + 1 >= _episodes.length) return;
-    _toast('已跳过片尾，播放下一集');
-    _switchTo(_index + 1);
+    _handleNextEpisodeTrigger(fromCompleted: false);
   }
 
   Future<bool> _openEpisode({
@@ -888,9 +1820,19 @@ class _PlayerPageState extends State<PlayerPage>
     bool bypassRelay = false,
     bool autoAttempt = false,
     int? retryOf,
+    int? validateSourceDurationMs,
+    bool ignoreQualityPreference = false,
   }) async {
     final app = _app;
     if (!mounted || index < 0 || index >= _episodes.length) return false;
+    _cancelHoldRate();
+    _cancelNextCountdown();
+    // 新的打开会话作废尚未提交的拖动定位与预览值。
+    _progressDragGen++;
+    _progressDragOpenSeq = 0;
+    _progressDragController = null;
+    _progressDragPreview = null;
+    _progressDragCancelled = false;
     // 同集重试沿用本次打开的序号，外部切集、换线或重试会作废旧请求。
     if (retryOf != null && retryOf != _openSeq) return false;
     if (!autoAttempt) {
@@ -920,7 +1862,37 @@ class _PlayerPageState extends State<PlayerPage>
     // 同一集正在取链时重复点击直接忽略：否则会并发拉多个常驻取流进程、
     // 同时初始化多个 controller，最后真的会同时播放好几份。
     if (play == null && _loadingIndex == index) return false;
+    _prefetch.cancel();
+    _prefetchEpisodeKey = '';
+    _prefetchTriggered = false;
+    PlaybackInUseRegistry.remove(_inUsePath);
+    _inUsePath = '';
     final seq = retryOf ?? ++_openSeq;
+    if (retryOf == null) {
+      // 新的一次打开：旧播放会话的取消抑制不再适用于新会话。
+      _autoAdvanceSuppressedKey = '';
+      _countdownSessionKey = '';
+    }
+    if (retryOf == null &&
+        (!autoAttempt ||
+            _diagRequestId == null ||
+            !PlayDiagnosisRecorder.instance.isRequestOpen(_diagRequestId!))) {
+      _diagBeginRequest();
+    }
+    final diagReq = _diagRequestId;
+    final diag = _diagBeginAttempt(
+      diagReq,
+      retry: retryOf != null,
+      switched: autoAttempt,
+    );
+    if (play == null) {
+      _diagStageStart(diag, PlayStage.link);
+    } else {
+      // 进入播放器前已完成且没有开始时间：标未知。
+      _diagStageUnknown(diag, PlayStage.detail);
+      _diagStageUnknown(diag, PlayStage.link);
+      _diagStageUnknown(diag, PlayStage.resolve);
+    }
     if (play == null) {
       _loadingIndex = index;
       setState(() {
@@ -931,9 +1903,24 @@ class _PlayerPageState extends State<PlayerPage>
     PlayResult? resolved;
     try {
       resolved = play ?? await _resolve(index);
+      if (play == null) _diagStageEnd(diag, PlayStage.link);
     } catch (e) {
-      if (seq != _openSeq || !mounted) return false;
+      if (seq != _openSeq || !mounted) {
+        _diagFailAttempt(
+          diag,
+          AttemptOutcome.cancelled,
+          DiagnoseFailure.cancelled,
+        );
+        return false;
+      }
       if (play == null) _loadingIndex = null;
+      if (play == null) _diagStageEnd(diag, PlayStage.link, failed: true);
+      final failure = PlayDiagnosisRecorder.classifyFailure(
+        kind: 'link',
+        message: '$e',
+        timedOut: e is TimeoutException,
+      );
+      _diagFailAttempt(diag, AttemptOutcome.failed, failure);
       setState(() {
         _resolving = false;
         _buffering = false;
@@ -942,9 +1929,21 @@ class _PlayerPageState extends State<PlayerPage>
       _afterFailure('取链失败：$e', autoAttempt: autoAttempt, startMs: startMs);
       return false;
     }
-    if (seq != _openSeq || !mounted) return false;
+    if (seq != _openSeq || !mounted) {
+      _diagFailAttempt(
+        diag,
+        AttemptOutcome.cancelled,
+        DiagnoseFailure.cancelled,
+      );
+      return false;
+    }
     if (resolved == null) {
       if (play == null) _loadingIndex = null;
+      final failure = PlayDiagnosisRecorder.classifyFailure(
+        kind: 'link',
+        message: 'no address',
+      );
+      _diagFailAttempt(diag, AttemptOutcome.failed, failure);
       setState(() {
         _resolving = false;
         _buffering = false;
@@ -954,6 +1953,11 @@ class _PlayerPageState extends State<PlayerPage>
       return false;
     }
     var target = resolved;
+    if (target.parse != 0 && target.externalLink.isEmpty) {
+      _diagStageStart(diag, PlayStage.resolve);
+    } else {
+      _diagStageUnknown(diag, PlayStage.resolve);
+    }
     try {
       if (target.parse != 0 && target.externalLink.isEmpty) {
         target = await resolveParsedPlay(
@@ -963,13 +1967,36 @@ class _PlayerPageState extends State<PlayerPage>
           target,
           rawUrl: _episodes[index].url,
         );
-        if (seq != _openSeq || !mounted) return false;
+        if (seq != _openSeq || !mounted) {
+          _diagFailAttempt(
+            diag,
+            AttemptOutcome.cancelled,
+            DiagnoseFailure.cancelled,
+          );
+          return false;
+        }
+        _diagStageEnd(diag, PlayStage.resolve);
       }
       // 详情页“立即播放”传来的地址也可能是云播 HTML 页面。
       target = await app.unwrapPlayPage(target);
     } catch (e) {
-      if (seq != _openSeq || !mounted) return false;
+      if (seq != _openSeq || !mounted) {
+        _diagFailAttempt(
+          diag,
+          AttemptOutcome.cancelled,
+          DiagnoseFailure.cancelled,
+        );
+        return false;
+      }
       if (play == null) _loadingIndex = null;
+      if (target.parse != 0 && target.externalLink.isEmpty) {
+        _diagStageEnd(diag, PlayStage.resolve, failed: true);
+      }
+      _diagFailAttempt(
+        diag,
+        AttemptOutcome.failed,
+        DiagnoseFailure.parseFailed,
+      );
       setState(() {
         _resolving = false;
         _buffering = false;
@@ -978,12 +2005,20 @@ class _PlayerPageState extends State<PlayerPage>
       _afterFailure('解析播放地址失败：$e', autoAttempt: autoAttempt, startMs: startMs);
       return false;
     }
-    if (seq != _openSeq || !mounted) return false;
+    if (seq != _openSeq || !mounted) {
+      _diagFailAttempt(
+        diag,
+        AttemptOutcome.cancelled,
+        DiagnoseFailure.cancelled,
+      );
+      return false;
+    }
     // 源站把海报 / 截图当播放地址返回：fvp/libmdk 在图像解码路径上可能整进程闪退，
     // 打开前直接拦下并提示换线路。
     if (target.playable && looksLikeImageMediaUrl(target.url)) {
       if (play == null) _loadingIndex = null;
       AppLog.w('player', '拒绝播放图片地址 ${redactUrl(target.url)}');
+      _diagFailAttempt(diag, AttemptOutcome.failed, DiagnoseFailure.linkFailed);
       setState(() {
         _error = '该线路返回的是图片地址（源站解析异常），请改用其他线路';
         _resolving = false;
@@ -1019,6 +2054,11 @@ class _PlayerPageState extends State<PlayerPage>
       }
       if (play == null) _loadingIndex = null;
       final message = target.message.isEmpty ? '无法播放这一集' : target.message;
+      _diagFailAttempt(
+        diag,
+        AttemptOutcome.failed,
+        PlayDiagnosisRecorder.classifyFailure(kind: 'link', message: message),
+      );
       setState(() {
         _error = message;
         _resolving = false;
@@ -1081,11 +2121,33 @@ class _PlayerPageState extends State<PlayerPage>
     // 0 次** —— 能取到头的文件（26 次）SeekHead 里都写了 Cues，取不到头的
     // （11 次 403）只能回 unknown。也就是说它一次都没能省下看门狗的时间，
     // 反而每次白花 0.2~0.6 秒。已删除，统一由下面的顺读看门狗负责。
+    if (bypassRelay) {
+      _diagStageUnknown(diag, PlayStage.relay);
+    } else {
+      _diagStageStart(diag, PlayStage.relay);
+    }
     final source = bypassRelay
         ? target
         : app.preparePlay(target, forceRelay: true);
+    if (!bypassRelay) _diagStageEnd(diag, PlayStage.relay);
+    if (diag != null) {
+      if (bypassRelay) {
+        diag.setRelayThroughput(ThroughputAvailability.directNoRelay);
+      } else {
+        // PlaySpeedMeter.instance 是全进程共享计数器，无法稳定归属当前线路。
+        diag.setRelayThroughput(
+          ThroughputAvailability.unattributedSharedCounter,
+        );
+      }
+    }
     _currentPlay = target;
     _currentPlayIndex = index;
+    // 媒体服务器切集：历史键必须跟着实际播放条目的 itemId 走，
+    // 否则本集进度会记到最初选中的那一集上。
+    _syncMediaServerItemId(index);
+    // 媒体服务器条目：换条目先释放旧时间轴，再异步取章节/Trickplay。
+    _disposeMediaTimeline();
+    _loadMediaServerTimeline(index);
     final resource = '${_detail.sourceKey}|${_detail.id}';
     final episodeKey = _episodeKey(index);
     final skip = _ephemeral ? null : app.skipFor(resource, episodeKey);
@@ -1098,7 +2160,7 @@ class _PlayerPageState extends State<PlayerPage>
       _completedHandled = false;
       _position = Duration.zero;
       _duration = Duration.zero;
-      _subtitleStatus = '';
+      _resetSubtitles();
       _danmaku = const [];
       _allDanmaku = const [];
       _danmakuSeq++;
@@ -1106,6 +2168,10 @@ class _PlayerPageState extends State<PlayerPage>
       _skipOutro = skip?.outro ?? 0;
       _skipInheritedFrom = skip?.inheritedFrom ?? '';
       _outroFired = false;
+      _sleepEndedEpisode = false;
+      _pauseIntroDismissed = false;
+      _lastGoodPositionMs = 0;
+      _lastGoodDurationMs = 0;
       _audioOptions = const [];
       _activeAudio = null;
       _errorLogged = false;
@@ -1230,15 +2296,26 @@ class _PlayerPageState extends State<PlayerPage>
       '开始打开 ${_detail.name} · ${_episodeName.isEmpty ? '正片' : _episodeName} '
           'url=${redactUrl(source.url)}',
     );
+    var attemptInitialized = false;
     try {
-      final controller = VideoPlayerController.networkUrl(
-        Uri.parse(source.url),
-        httpHeaders: source.headers,
-        // 安卓走 SurfaceView：独立显示层，帧率与屏幕刷新同步、不撕裂。
-        viewType: _useSurfaceView
-            ? VideoViewType.platformView
-            : VideoViewType.textureView,
-      );
+      // 本地文件必须走 DataSourceType.file：fvp 只在该类型下解码百分号编码，
+      // 否则中文目录/文件名的 file URI 会被当成不可播放的网络地址。
+      final localPath = localMediaFilePath(source.url);
+      final controller = localPath != null
+          ? VideoPlayerController.file(
+              File(localPath),
+              viewType: _useSurfaceView
+                  ? VideoViewType.platformView
+                  : VideoViewType.textureView,
+            )
+          : VideoPlayerController.networkUrl(
+              Uri.parse(source.url),
+              httpHeaders: source.headers,
+              // 安卓走 SurfaceView：独立显示层，帧率与屏幕刷新同步、不撕裂。
+              viewType: _useSurfaceView
+                  ? VideoViewType.platformView
+                  : VideoViewType.textureView,
+            );
       _controller = controller;
       controller.addListener(_onPlayerValue);
       // 4K / HDR 线路经过本机中继时，个别清单会让 fvp 一直没首帧；
@@ -1251,6 +2328,7 @@ class _PlayerPageState extends State<PlayerPage>
       //   所以并行挂一个看门狗：中继的 PlaySeekProbe 一旦确认「只顺读、
       //   从不摸尾部、5 秒还不到 20%」，就提前放弃这一次，立刻换壳内取流。
       final initSw = Stopwatch()..start();
+      _diagStageStart(diag, PlayStage.init);
       final deathWatch = _watchSequentialOnly(source.url);
       try {
         await Future.any<void>([
@@ -1279,6 +2357,10 @@ class _PlayerPageState extends State<PlayerPage>
       } finally {
         deathWatch.cancel();
       }
+      _diagStageEnd(diag, PlayStage.init);
+      attemptInitialized = true;
+      // 没有真实首帧事件：只记录初始化完成，不用播放标志冒充首帧。
+      diag?.firstFrameUnavailable();
       AppLog.i(
         'player',
         '打开就绪 ${_episodeName.isEmpty ? '正片' : _episodeName} '
@@ -1286,24 +2368,121 @@ class _PlayerPageState extends State<PlayerPage>
       );
       // 缓冲参数要在起播前设好：fvp 的 bufferRange 只影响后续拉流。
       _applyBufferRange(controller);
+      // 音量标准化只作用于 libmdk 真实输出链；关闭时写空图恢复原输出。
+      _applyAudioNormalize(controller);
       final live = _detectLive(controller);
       _live = live;
+      // 02C：自动选源的实际画质校验；低于用户画质偏好时不做静默降级，
+      // 结束本次尝试让自动流程继续尝试下一候选。
+      if (autoAttempt &&
+          !ignoreQualityPreference &&
+          _qualityPrefs.strictQualityFilter &&
+          !live &&
+          _qualityPrefs.preferQuality != QualityPreference.auto) {
+        final stats = _readMediaStats();
+        final height = stats != null && stats.height > 0
+            ? stats.height
+            : controller.value.size.height.round();
+        final minHeight = _qualityPrefs.preferQuality == QualityPreference.uhd4k
+            ? 1800
+            : 1000;
+        if (height > 0 && height < minHeight) {
+          AppLog.i(
+            'player',
+            '自动候选画质 ${height}p 低于硬筛选偏好 '
+                '${_qualityPrefs.preferQuality.name}，主动略过（不计入健康失败）',
+          );
+          _toast('当前候选画质（${height}p）低于画质筛选条件，正在尝试下一候选');
+          _diagFailAttempt(
+            diag,
+            AttemptOutcome.cancelled,
+            DiagnoseFailure.cancelled,
+          );
+          _controller = null;
+          controller.removeListener(_onPlayerValue);
+          try {
+            await controller.dispose().timeout(const Duration(seconds: 5));
+          } catch (_) {}
+          return false;
+        }
+      }
       await controller.setPlaybackSpeed(_rate);
       await _applyVolumeToController(controller, _volume);
       final durationMs = controller.value.duration.inMilliseconds;
-      // 片头记录可能超过片长（换集后沿用旧设置）：越界就不跳。
-      // 直播没有时间轴，不做起播跳转。
-      final canSeek =
-          !live &&
-          (startMs > 0 ||
-              durationMs <= 0 ||
-              effectiveStart < durationMs - 1000);
-      final appliedStart = canSeek ? effectiveStart : 0;
+      // 片头记录/续播位置可能超过片长：越界就不跳；匹配续播还必须在
+      // 选中控制器初始化后校验真实时长（版本/时长证据不足时绝不盲目 seek）。
+      var appliedStart = live ? 0 : effectiveStart;
+      if (!live && appliedStart > 0 && autoAttempt) {
+        // 自动续播路径：目标过短、片长不相容或无法判断时跳过本候选，
+        // 不静默改成从头播放、不落历史，交给后续候选或用户确认。
+        String? skipReason;
+        if (durationMs <= 0) {
+          skipReason = '目标时长未知，无法确认时间轴';
+        } else if (appliedStart >= durationMs - 1000) {
+          skipReason = '目标时长短于续播位置';
+        } else if (validateSourceDurationMs != null &&
+            validateSourceDurationMs > 0) {
+          final diff = (durationMs - validateSourceDurationMs).abs();
+          final threshold = validateSourceDurationMs * 0.1 > 120000
+              ? validateSourceDurationMs * 0.1
+              : 120000.0;
+          if (diff > threshold) {
+            skipReason = '目标片长与原版本差异明显';
+          }
+        }
+        if (skipReason != null) {
+          AppLog.i('player', '自动续播候选不兼容（$skipReason），跳过并继续下一候选');
+          _diagFailAttempt(
+            diag,
+            AttemptOutcome.cancelled,
+            DiagnoseFailure.cancelled,
+          );
+          _controller = null;
+          controller.removeListener(_onPlayerValue);
+          try {
+            await controller.dispose().timeout(const Duration(seconds: 5));
+          } catch (_) {}
+          if (mounted && seq == _openSeq) {
+            setState(() {
+              _resolving = false;
+              _buffering = false;
+              _playing = false;
+            });
+          }
+          return false;
+        }
+      } else if (!live && appliedStart > 0) {
+        if (durationMs > 0) {
+          if (appliedStart >= durationMs - 1000) {
+            appliedStart = 0;
+            if (validateSourceDurationMs != null) {
+              _toast('目标线路时长短于当前进度，已改为从头播放');
+            }
+          }
+          if (validateSourceDurationMs != null &&
+              validateSourceDurationMs > 0) {
+            final diff = (durationMs - validateSourceDurationMs).abs();
+            final threshold = validateSourceDurationMs * 0.1 > 120000
+                ? validateSourceDurationMs * 0.1
+                : 120000.0;
+            if (diff > threshold) {
+              appliedStart = 0;
+              _toast('目标线路片长与当前版本差异明显，已改为从头播放');
+            }
+          }
+        } else if (validateSourceDurationMs != null) {
+          // 目标时长未知时无法验证时间轴，不冒险带入进度。
+          appliedStart = 0;
+        }
+      }
       if (appliedStart > 0) {
         await controller.seekTo(Duration(milliseconds: appliedStart));
       }
+      _requestedStartMs = appliedStart;
+      _firstStablePositionLogged = false;
       await controller.play();
       if (seq != _openSeq || !mounted) return false;
+      _diagFreezeStartup(diag);
       AppLog.i(
         'player',
         '打开成功 ${_detail.name} · ${_episodeName.isEmpty ? '正片' : _episodeName} '
@@ -1322,6 +2501,7 @@ class _PlayerPageState extends State<PlayerPage>
       });
       _syncSleepInhibitor();
       _syncAudioTracks(controller);
+      if (!live) unawaited(_autoRestoreSubtitle(controller));
       if (!bypassRelay && PlayPageUnwrap.isRangeThrottledDriveCdn(target.url)) {
         _watchDriveThroughput(
           index: index,
@@ -1332,32 +2512,28 @@ class _PlayerPageState extends State<PlayerPage>
       _applyVideoAspect(controller);
       if (!_ephemeral) {
         final session = widget.session;
-        final temporaryHistoryPlaylist =
-            session.loadFullDetail != null &&
-            identical(_episodes, session.episodes);
+        final temporaryHistoryPlaylist = session.isHistoryPlaceholder(
+          _episodes,
+        );
         await app.recordHistory(
           detail: _detail,
           site: _site,
           flag: _flag,
           episodeName: _episodeName,
-          episodeIndex: temporaryHistoryPlaylist
-              ? session.historyEpisodeIndex ?? _index
-              : _index,
+          episodeIndex: session.persistentEpisodeIndex(_episodes, _index),
           url: target.url,
           rawUrl: temporaryHistoryPlaylist && session.initialPlay != null
               ? ''
               : _episodes[_index].url,
           headers: target.headers,
           positionMs: appliedStart,
+          totalEpisodes: _episodes.length,
+          viewerId: session.viewerId,
+          viewerSessionId: session.viewerSessionId,
         );
       }
       _startSaveTimer();
       _showControls();
-      // ★ 上次这集用过哪条在线字幕，就自动挂上（"记忆"）。
-      //
-      //   只在本地缓存命中时生效 —— 不联网、不阻塞起播。用户想换一条
-      //   仍可点字幕按钮手动选（面板里会显示「已缓存 N 条」）。
-      if (!live) unawaited(_autoRestoreSubtitle());
       if (_danmakuEnabled && !live) unawaited(_loadDanmaku());
       return true;
     } catch (e) {
@@ -1378,8 +2554,34 @@ class _PlayerPageState extends State<PlayerPage>
             '${stale ? '(已切走) ' : ''}url=${redactUrl(target.url)}',
         e,
       );
-      if (stale || !mounted) return false;
+      if (stale || !mounted) {
+        _diagFailAttempt(
+          diag,
+          AttemptOutcome.cancelled,
+          DiagnoseFailure.cancelled,
+        );
+        return false;
+      }
       final timedOut = e is TimeoutException;
+      final diagFailure = timedOut
+          ? DiagnoseFailure.initTimeout
+          : PlayDiagnosisRecorder.classifyFailure(
+              kind:
+                  _looksLikeDashUrl(target.url) ||
+                      PlayPageUnwrap.isDriveCdnUrl(target.url)
+                  ? 'format'
+                  : 'init',
+              message: '$e',
+            );
+      if (diag != null && diag.startupSucceeded) {
+        // 已起播后的异常单独记录为播放中断，不抹掉起播成功结果。
+        _diagNotePlaybackFailure();
+      } else {
+        if (!attemptInitialized) {
+          _diagStageEnd(diag, PlayStage.init, failed: true);
+        }
+        _diagFailAttempt(diag, AttemptOutcome.failed, diagFailure);
+      }
       // ★ 网盘直链读不出索引 → 立刻改用壳内 serve host 的 `/chunk` 重取。
       //
       //   必须放在 dispose **之前**：`VideoPlayerController.dispose()` 第一件事是
@@ -1512,7 +2714,12 @@ class _PlayerPageState extends State<PlayerPage>
         });
         _toast('取流进程未就绪，正在重新取链');
         await Future<void>.delayed(const Duration(milliseconds: 800));
-        return _openEpisode(index: index, startMs: startMs, retryOf: seq);
+        return _openEpisode(
+          index: index,
+          startMs: startMs,
+          retryOf: seq,
+          validateSourceDurationMs: validateSourceDurationMs,
+        );
       }
       // 远程直链被防盗链拒绝（403 / 过期签名）时，fvp 同样只报
       // `invalid or unsupported media`。历史续播复用的是上一次解析出的地址，
@@ -1542,7 +2749,12 @@ class _PlayerPageState extends State<PlayerPage>
         });
         _toast('播放地址可能已过期，正在重新获取');
         await Future<void>.delayed(const Duration(milliseconds: 500));
-        return _openEpisode(index: index, startMs: startMs, retryOf: seq);
+        return _openEpisode(
+          index: index,
+          startMs: startMs,
+          retryOf: seq,
+          validateSourceDurationMs: validateSourceDurationMs,
+        );
       }
       _mediaRetriedEpisode = -1;
       // DASH(MPD) 线路：内置内核（libmdk + 随包 ffmpeg 只有 muxer、没有 dashdec）
@@ -1557,6 +2769,10 @@ class _PlayerPageState extends State<PlayerPage>
           : '播放器打开失败：$e';
       // 走到这里可能已经过若干 async 分支，同样要防止在已销毁的 State 上 setState。
       if (seq != _openSeq || !mounted) return false;
+      // 自动重试/换线期间不回报失败，只在最终一次失败时通知外部。
+      if (!autoAttempt) {
+        _emitPlaybackSignal(PlayerPlaybackSignal.failed, message);
+      }
       setState(() {
         _resolving = false;
         _buffering = false;
@@ -1780,11 +2996,95 @@ class _PlayerPageState extends State<PlayerPage>
     int startMs = 0,
   }) {
     if (autoAttempt) return;
-    if (!_app.playerSettings.autoSwitchLine) return;
-    if (_ephemeral) return;
+    if (!_app.playerSettings.autoSwitchLine || _ephemeral) {
+      _diagEndRequest(RequestOutcome.failed, _lastDiagFailure);
+      return;
+    }
     // startMs 是这一次打开想要的起播位置；不能拿全局 _position 代替，
     // 否则「上一集播到 30 分钟、这一集取链失败」会把这一集也跳到 30 分钟。
     unawaited(_scheduleAutoSwitch(reason, startMs: startMs));
+  }
+
+  /// 当前成员 + 当前订阅的关联账本（持久化决定）。
+  AssociationBook _associationBookNow(_ContinuationOrigin origin) {
+    try {
+      return AssociationStore(_app.store).bookFor(
+        memberKey: origin.memberKey,
+        subscriptionKey: origin.subscriptionKey,
+      );
+    } catch (_) {
+      return AssociationBook();
+    }
+  }
+
+  Future<void> _recordAssociationDecision({
+    required _ContinuationOrigin origin,
+    required SourceBean candidateSite,
+    required VodDetail candidateDetail,
+    required String flag,
+    required String episodeName,
+    required AssociationState state,
+    required bool automatic,
+    VodItem? candidateItem,
+  }) async {
+    if (origin.incognito) return;
+    try {
+      final store = AssociationStore(_app.store);
+      final pairKey = crossSourceAssociationPairKey(
+        sourceDetail: origin.detail,
+        sourceSiteKey: origin.site.key,
+        sourceProfileId: origin.profileId,
+        candidateDetail: candidateDetail,
+        candidateSiteKey: candidateSite.key,
+        candidateItem: candidateItem,
+      );
+      final canonical = canonicalWorkKey(
+        subscriptionKey: origin.subscriptionKey,
+        name: origin.detail.name,
+        year: origin.detail.year,
+        type: origin.detail.type,
+      );
+      // 决定 ID 必须包含候选条目身份：同站同线路的两个不同条目不能共用一条决定。
+      final itemId = candidateItem?.id.trim().isNotEmpty == true
+          ? candidateItem!.id.trim()
+          : candidateDetail.id;
+      final decision = AssociationDecision(
+        id:
+            '$canonical|${origin.memberKey}|${candidateSite.key}|'
+            '${candidateDetail.id}|$itemId|$flag',
+        memberKey: origin.memberKey,
+        subscriptionKey: origin.subscriptionKey,
+        canonicalKey: canonical,
+        pairKey: pairKey,
+        siteKey: candidateSite.key,
+        flag: flag,
+        episodeName: episodeName,
+        sourceTitle: origin.detail.name,
+        sourceSiteKey: origin.site.key,
+        sourceFlag: origin.flag,
+        sourceEpisodeName: origin.episodeName,
+        state: state,
+        decidedBy: automatic
+            ? AssociationEvidence.trustedMetadata
+            : AssociationEvidence.human,
+        updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      if (automatic) {
+        // 自动路径只记录可信候选，不写人工事实、不占人工撤销栈。
+        if (decision.state != AssociationState.candidate ||
+            decision.decidedBy != AssociationEvidence.trustedMetadata) {
+          return;
+        }
+        await store.applyAutomaticSuggestion(
+          decision,
+          incognito: origin.incognito,
+        );
+      } else {
+        await store.humanDecision(decision, incognito: origin.incognito);
+      }
+    } catch (e) {
+      AppLog.w('player', '保存关联决定失败：$e');
+    }
   }
 
   /// 当前源线路全部失败后，换到其他源的同名资源继续尝试。
@@ -1793,189 +3093,610 @@ class _PlayerPageState extends State<PlayerPage>
     if (!_app.playerSettings.autoSwitchLine || _ephemeral) return;
     final done = _autoSwitchDone = Completer<void>();
     final manual = _manualSeq;
+    // 固定原始播放目标：同站尝试失败/状态被改写后，跨源仍按最初详情、
+    // 线路、集下标、位置、时长、成员与订阅判断。
+    final origin = _captureContinuationOrigin(startMs: startMs);
     try {
       // 旧 controller 必须在下一只初始化前彻底释放；否则 fvp/libmdk 的
       // 销毁与初始化并发会把播放内核拖崩。失败时旧画面也可能还在放。
       await _disposeControllerForSwitch();
       if (!mounted || manual != _manualSeq) return;
-      // 当前这条线路已经失败，先记入已尝试集合，避免下一步又切回来。
       _autoTriedAttempts.add(
-        _attemptKey(_site.key, _detail.id, _flag, _episodeName),
+        _attemptKey(
+          origin.site.key,
+          origin.detail.id,
+          origin.flag,
+          origin.episodeName,
+        ),
       );
-      for (final flag in nextLineCandidates(_detail.flags, _flag)) {
+      final associations = _associationBookNow(origin);
+      for (final flag in nextLineCandidates(origin.detail.flags, origin.flag)) {
         if (!mounted || manual != _manualSeq) return;
-        final episodes = _detail.episodeList(flag);
-        final index = matchEpisodeIndex(episodes, _episodeName, _index);
-        if (index < 0) continue;
+        final episodes = origin.detail.episodeList(flag);
+        if (episodes.isEmpty) continue;
+        // 同站自动换线与手动/跨源共用同一屏蔽判断。
+        final lineKey = SourceQualityScorer.lineKeyFor(
+          origin.profileId,
+          origin.site.key,
+          flag,
+        );
+        if (_qualityPrefs.blockedLines.contains(lineKey)) continue;
+        final match = resolveSameSiteContinuation(
+          detail: origin.detail,
+          sourceFlag: origin.flag,
+          sourceIndex: origin.index,
+          targetFlag: flag,
+          targetEpisodes: episodes,
+          positionMs: origin.positionMs,
+          profileId: origin.profileId,
+          siteKey: origin.site.key,
+          sourceDurationMs: origin.durationMs > 0 ? origin.durationMs : null,
+          associations: associations,
+          memberKey: origin.memberKey,
+          incognito: origin.incognito,
+          sourceEpisodeName: origin.episodeName,
+        );
+        // 同站自动换线也只接受强阳性唯一同集；歧义/版本冲突等不自动猜。
+        if (match.status != ContinuationStatus.autoPlay ||
+            match.chosen == null ||
+            match.chosen!.requiresConfirmation) {
+          continue;
+        }
+        final chosen = match.chosen!;
+        final index = chosen.episodeIndex;
+        if (index < 0 || index >= episodes.length) continue;
         final key = _attemptKey(
-          _site.key,
-          _detail.id,
+          origin.site.key,
+          origin.detail.id,
           flag,
           episodes[index].name,
         );
         if (!_autoTriedAttempts.add(key)) continue;
-        final oldFlag = _flag;
-        AppLog.i('player', '自动换线路 $oldFlag → $flag index=$index');
-        _applyAutoAttempt(_site, _detail, flag, episodes, index);
-        _toast('线路「$oldFlag」播放失败，正在自动切换…');
+        AppLog.i('player', '自动换线路 ${origin.flag} → $flag index=$index');
+        final snapshot = _capturePlayerSnapshot();
+        _applyAutoAttempt(origin.site, origin.detail, flag, episodes, index);
         final ok = await _openEpisode(
           index: index,
-          startMs: startMs,
+          startMs: chosen.suggestedStartMs ?? origin.positionMs,
           allowLogin: false,
           autoAttempt: true,
+          validateSourceDurationMs: origin.durationMs > 0
+              ? origin.durationMs
+              : null,
         );
-        if (ok) return;
+        if (ok) {
+          _toast('线路「${origin.flag}」播放失败，已自动切换到「$flag」');
+          return;
+        }
+        _restorePlayerSnapshot(snapshot);
+        if (!mounted || manual != _manualSeq) return;
       }
-      await _tryOtherSources(reason: reason, startMs: startMs, manual: manual);
+      await _tryOtherSources(reason: reason, origin: origin, manual: manual);
     } finally {
       if (identical(_autoSwitchDone, done)) _autoSwitchDone = null;
-      done.complete();
+      if (!done.isCompleted) done.complete();
     }
   }
 
-  /// 当前源没有可用线路时，搜索其他源里同名（优先同年）的资源。
+  /// 当前源没有可用线路时，流式消费搜索结果并提前验证可信候选。
   Future<void> _tryOtherSources({
     required String reason,
-    required int startMs,
+    required _ContinuationOrigin origin,
     required int manual,
   }) async {
     if (!mounted || manual != _manualSeq) return;
+    _activeContinuationOrigin = origin;
     setState(() {
       _resolving = true;
       _buffering = true;
       _error = '';
     });
-    _toast('本源线路不可用，正在搜索其他源的《${_detail.name}》…');
-    // 资源名常带「《…》动漫高清完整版在线观看」这类后缀，直接拿去搜索
-    // 和比对会找不到同名资源；先归一成剧名再搜索。
-    final searchTitle = ArtworkService.dramaTitle(_detail.name).trim();
-    final keyword = searchTitle.isEmpty ? _detail.name : searchTitle;
-    AppLog.i('player', '自动换源搜索 $keyword（资源名 ${_detail.name}）');
+    _toast('本源线路不可用，正在搜索其他源的《${origin.detail.name}》…');
     final app = _app;
+    final searchTitle = ArtworkService.dramaTitle(origin.detail.name).trim();
+    final keyword = searchTitle.isEmpty ? origin.detail.name : searchTitle;
+    final targetTitle = titleSignature(
+      ArtworkService.dramaTitle(origin.detail.name),
+    );
+    final targetYear = origin.detail.year.trim();
+    AppLog.i('player', '自动换源搜索 $keyword（资源名 ${origin.detail.name}）');
     final filter = app.contentFilter;
     final sites = filter.active
         ? app.usableSites.where((s) => !filter.blocksSource(s)).toList()
         : app.usableSites;
-    final stream = app.searchService.search(keyword, sites);
+    final autoFilter = AutoSwitchSearchFilter(
+      titleKeyOf: (name) => titleSignature(ArtworkService.dramaTitle(name)),
+      sourceTitleKey: targetTitle,
+      sourceYear: targetYear,
+      sourceType: origin.detail.type,
+      sourceExternalIds: parseExternalIds(origin.detail.remarks),
+    );
+    final blockedSiteKeys = <String>{
+      for (final s in sites)
+        if (_qualityPrefs.isSourceBlocked(origin.profileId, s.key)) s.key,
+      ..._qualityPrefs.blockedSources,
+    };
+    final stream = app.searchService.search(
+      keyword,
+      sites,
+      blockedSources: blockedSiteKeys,
+      autoFilter: autoFilter,
+    );
     final fetched = <String, List<VodItem>>{};
+    final autoExcluded = <String, String>{};
     final done = _autoSearchDone = Completer<void>();
+    Completer<void>? wake;
+    void signalWake() {
+      final w = wake;
+      if (w != null && !w.isCompleted) w.complete();
+    }
+
+    var searchGeneration = 0;
     final sub = _autoSearchSub = stream.listen(
       (progress) {
-        fetched.clear();
-        fetched.addAll(progress.sourceItems);
+        if (progress.generation > 0) searchGeneration = progress.generation;
+        fetched
+          ..clear()
+          ..addAll(progress.sourceItems);
+        autoExcluded
+          ..clear()
+          ..addAll(progress.autoExclusions);
         if (progress.finished && !done.isCompleted) done.complete();
+        signalWake();
       },
       onError: (_) {
         if (!done.isCompleted) done.complete();
+        signalWake();
       },
       onDone: () {
         if (!done.isCompleted) done.complete();
+        signalWake();
       },
     );
     _autoSearchTimer = Timer(const Duration(seconds: 60), () {
       if (!done.isCompleted) done.complete();
+      signalWake();
     });
-    await done.future;
-    _autoSearchTimer?.cancel();
-    _autoSearchTimer = null;
-    try {
-      await sub.cancel();
-    } catch (_) {}
-    if (identical(_autoSearchSub, sub)) _autoSearchSub = null;
-    if (identical(_autoSearchDone, done)) _autoSearchDone = null;
-    if (!mounted || manual != _manualSeq) return;
 
-    final targetTitle = titleSignature(ArtworkService.dramaTitle(_detail.name));
-    final targetYear = _detail.year.trim();
-    final candidates = <({SourceBean site, VodItem item})>[];
-    final seen = <String>{};
-    for (final entry in fetched.entries) {
-      if (entry.key == _site.key || _autoTriedSources.contains(entry.key)) {
-        continue;
+    Future<void> cleanupSearch() async {
+      _autoSearchTimer?.cancel();
+      _autoSearchTimer = null;
+      if (searchGeneration > 0) {
+        // 只取消自己这一轮：若用户已新开搜索（代际变化），不误伤新轮次。
+        app.searchService.cancelActiveRound(generation: searchGeneration);
       }
-      final site = _siteByKey(entry.key);
-      if (site == null || !app.isSiteUsable(site)) continue;
-      for (final item in entry.value) {
-        if (titleSignature(ArtworkService.dramaTitle(item.name)) !=
-            targetTitle) {
+      unawaited(sub.cancel().catchError((_) {}));
+      if (identical(_autoSearchSub, sub)) _autoSearchSub = null;
+      if (identical(_autoSearchDone, done)) _autoSearchDone = null;
+      if (!done.isCompleted) done.complete();
+    }
+
+    final attemptedCandidateKeys = <String>{};
+    final manualChoices = <_CrossSourceChoice>[];
+    void addManualChoice(_CrossSourceChoice choice) {
+      final key =
+          '${choice.site.key}|${choice.detail.id}|${choice.item?.id ?? ''}|'
+          '${choice.flag}|${choice.episodeIndex}|${choice.fromStartOnly}';
+      if (manualChoices.any(
+        (e) =>
+            '${e.site.key}|${e.detail.id}|${e.item?.id ?? ''}|${e.flag}|'
+                '${e.episodeIndex}|${e.fromStartOnly}' ==
+            key,
+      )) {
+        return;
+      }
+      manualChoices.add(choice);
+    }
+
+    try {
+      while (true) {
+        if (!mounted || manual != _manualSeq) return;
+        // 只消费已有结果；慢源未返回时仍可先验证已到达的可信候选。
+        final available =
+            <({SourceBean site, VodItem item, SourceScore score})>[];
+        for (final entry in fetched.entries) {
+          if (entry.key == origin.site.key) continue;
+          if (_autoTriedSources.contains(entry.key)) continue;
+          if (_qualityPrefs.isSourceBlocked(origin.profileId, entry.key)) {
+            continue;
+          }
+          final site = _siteByKey(entry.key);
+          if (site == null || !app.isSiteUsable(site)) continue;
+          for (final item in entry.value) {
+            if (titleSignature(ArtworkService.dramaTitle(item.name)) !=
+                targetTitle) {
+              continue;
+            }
+            if (item.id.trim().isEmpty) continue;
+            if (autoExcluded.containsKey('${item.sourceKey}|${item.id}') ||
+                autoExcluded.containsKey('${entry.key}|${item.id}')) {
+              continue;
+            }
+            final candKey = '${site.key}|${item.id}';
+            if (attemptedCandidateKeys.contains(candKey)) continue;
+            final score = SourceQualityScorer.score(
+              siteKey: site.key,
+              flag: '',
+              profileId: origin.profileId,
+              memberKey: origin.memberKey,
+              recorder: PlayDiagnosisRecorder.instance,
+              prefs: _qualityPrefs,
+              sourceHealthy: app.searchService.breaker.isAvailable(
+                SearchService.healthKeyOf(site),
+              ),
+              itemQualityText: '${item.name} ${item.remarks} ${item.tag}',
+            );
+            if (score.blocked) continue;
+            available.add((site: site, item: item, score: score));
+          }
+        }
+        available.sort((a, b) {
+          final byScore = SourceQualityScorer.compare(a.score, b.score);
+          if (byScore != 0) return byScore;
+          return '${a.site.key}|${a.item.id}'.compareTo(
+            '${b.site.key}|${b.item.id}',
+          );
+        });
+        if (available.isEmpty) {
+          if (done.isCompleted) break;
+          final w = wake = Completer<void>();
+          await Future.any<void>([w.future, done.future]);
+          wake = null;
           continue;
         }
-        if (item.id.trim().isEmpty) continue;
-        if (!seen.add('${site.key}|${item.id}')) continue;
-        candidates.add((site: site, item: item));
+        // 同一批已到达的候选一起评估：两个无法区分的候选必须提示，
+        // 不能把已经收齐的候选分别当成唯一项自动切换。
+        final batch = available;
+        for (final c in batch) {
+          attemptedCandidateKeys.add('${c.site.key}|${c.item.id}');
+          _autoTriedSources.add(c.site.key);
+        }
+        final evaluated =
+            <
+              ({
+                SourceBean site,
+                VodItem item,
+                VodDetail detail,
+                List<String> allowedFlags,
+                Map<String, SourceScore> flagScores,
+              })
+            >[];
+        for (final candidate in batch) {
+          if (!mounted || manual != _manualSeq) return;
+          VodDetail? detail;
+          try {
+            detail = await app.sourceService.detail(
+              candidate.site,
+              candidate.item.id,
+              name: candidate.item.name,
+            );
+          } catch (e) {
+            AppLog.w('player', '自动换源详情失败 ${candidate.site.key} $e');
+          }
+          if (!mounted || manual != _manualSeq) return;
+          if (detail == null || detail.episodes.isEmpty) continue;
+          if (titleSignature(ArtworkService.dramaTitle(detail.name)) !=
+              targetTitle) {
+            continue;
+          }
+          final sourceType = origin.detail.type.toLowerCase();
+          final sourceIsMovie =
+              sourceType.contains('电影') || sourceType.contains('movie');
+          if (sourceIsMovie &&
+              detail.episodes.values.any((list) => list.length > 1)) {
+            continue;
+          }
+          final detailFlags = detail.flags.isEmpty ? const [''] : detail.flags;
+          final flagScores = <String, SourceScore>{};
+          final allowedFlags = <String>[];
+          for (final flag in detailFlags) {
+            final score = SourceQualityScorer.score(
+              siteKey: candidate.site.key,
+              flag: flag,
+              profileId: origin.profileId,
+              memberKey: origin.memberKey,
+              recorder: PlayDiagnosisRecorder.instance,
+              prefs: _qualityPrefs,
+              sourceHealthy: app.searchService.breaker.isAvailable(
+                SearchService.healthKeyOf(candidate.site),
+              ),
+              itemQualityText:
+                  '${candidate.item.name} ${candidate.item.remarks} ${detail.name} $flag',
+            );
+            flagScores[flag] = score;
+            if (!score.blocked) allowedFlags.add(flag);
+          }
+          if (allowedFlags.isEmpty) {
+            AppLog.i('player', '候选源线路均被屏蔽 ${candidate.site.key}');
+            continue;
+          }
+          allowedFlags.sort((a, b) {
+            final byScore = SourceQualityScorer.compare(
+              flagScores[a]!,
+              flagScores[b]!,
+            );
+            return byScore != 0 ? byScore : a.compareTo(b);
+          });
+          evaluated.add((
+            site: candidate.site,
+            item: candidate.item,
+            detail: detail,
+            allowedFlags: allowedFlags,
+            flagScores: flagScores,
+          ));
+        }
+        if (evaluated.isEmpty) continue;
+        evaluated.sort((a, b) {
+          final sa = a.flagScores[a.allowedFlags.first]!;
+          final sb = b.flagScores[b.allowedFlags.first]!;
+          final byScore = SourceQualityScorer.compare(sa, sb);
+          if (byScore != 0) return byScore;
+          return a.site.key.compareTo(b.site.key);
+        });
+        final rankedOrder = <String>[
+          for (final e in evaluated)
+            for (final flag in e.allowedFlags) '${e.site.key}|$flag',
+        ];
+        final continuation = resolveCrossSourceContinuation(
+          sourceDetail: origin.detail,
+          sourceFlag: origin.flag,
+          sourceIndex: origin.index,
+          sourceSiteKey: origin.site.key,
+          sourceProfileId: origin.profileId,
+          positionMs: origin.positionMs,
+          candidates: [
+            for (final e in evaluated)
+              CrossSourceCandidate(
+                siteKey: e.site.key,
+                siteName: e.site.displayName,
+                detail: e.detail,
+                item: e.item,
+                flags: e.allowedFlags,
+              ),
+          ],
+          sourceDurationMs: origin.durationMs > 0 ? origin.durationMs : null,
+          associations: _associationBookNow(origin),
+          memberKey: origin.memberKey,
+          incognito: origin.incognito,
+          rankedCandidateOrder: rankedOrder,
+        );
+        final ambiguousArrived =
+            evaluated.length > 1 &&
+            continuation.status == ContinuationStatus.autoPlay &&
+            continuation.options.length > 1;
+        if (continuation.status == ContinuationStatus.autoPlay &&
+            continuation.chosen != null &&
+            !continuation.chosen!.requiresConfirmation &&
+            !ambiguousArrived) {
+          final chosen = continuation.chosen!;
+          // 必须用 candidateIndex 定位实际选中的条目并交叉校验站点；
+          // 索引越界/身份不一致时绝不回退取第一条，转人工确认。
+          final ci = chosen.candidateIndex;
+          final matchEntry =
+              (ci >= 0 &&
+                  ci < evaluated.length &&
+                  evaluated[ci].site.key == chosen.siteKey)
+              ? evaluated[ci]
+              : null;
+          if (matchEntry == null) {
+            for (final option in continuation.options) {
+              final oi = option.candidateIndex;
+              if (oi < 0 || oi >= evaluated.length) continue;
+              final entry = evaluated[oi];
+              if (entry.site.key != option.siteKey) continue;
+              final quality = entry.flagScores[option.flag];
+              addManualChoice(
+                _CrossSourceChoice(
+                  site: entry.site,
+                  detail: entry.detail,
+                  flag: option.flag,
+                  episodeIndex: option.episodeIndex,
+                  episodeName: option.episodeName,
+                  workName: option.workName,
+                  year: option.year,
+                  type: option.type,
+                  message: '候选身份校验不一致，请人工确认来源。',
+                  suggestedStartMs: option.suggestedStartMs,
+                  fromStartOnly: option.fromStartOnly,
+                  requiresRuntimeCheck: option.requiresRuntimeTimelineCheck,
+                  qualityText: quality == null
+                      ? ''
+                      : SourceQualityScorer.qualitySummaryText(quality),
+                  item: entry.item,
+                ),
+              );
+            }
+            continue;
+          }
+          final detail = matchEntry.detail;
+          final episodes = detail.episodeList(chosen.flag);
+          if (chosen.episodeIndex < 0 ||
+              chosen.episodeIndex >= episodes.length) {
+            continue;
+          }
+          final key = _attemptKey(
+            matchEntry.site.key,
+            detail.id,
+            chosen.flag,
+            episodes[chosen.episodeIndex].name,
+          );
+          if (!_autoTriedAttempts.add(key)) continue;
+          AppLog.i(
+            'player',
+            '自动换源 ${matchEntry.site.key} · ${chosen.flag} index=${chosen.episodeIndex}',
+          );
+          final snapshot = _capturePlayerSnapshot();
+          _applyAutoAttempt(
+            matchEntry.site,
+            detail,
+            chosen.flag,
+            episodes,
+            chosen.episodeIndex,
+          );
+          final ok = await _openEpisode(
+            index: chosen.episodeIndex,
+            startMs: chosen.suggestedStartMs ?? origin.positionMs,
+            allowLogin: false,
+            autoAttempt: true,
+            validateSourceDurationMs: origin.durationMs > 0
+                ? origin.durationMs
+                : null,
+          );
+          if (ok) {
+            await cleanupSearch();
+            _toast('已切换到其他源「${matchEntry.site.displayName}」·「${chosen.flag}」');
+            final strongAuto =
+                continuation.raw?.decision == MatchDecision.autoSelect &&
+                chosen.match.decision == MatchDecision.autoSelect;
+            if (strongAuto) {
+              await _recordAssociationDecision(
+                origin: origin,
+                candidateSite: matchEntry.site,
+                candidateDetail: detail,
+                flag: chosen.flag,
+                episodeName: chosen.episodeName,
+                state: AssociationState.candidate,
+                automatic: true,
+                candidateItem: matchEntry.item,
+              );
+            }
+            return;
+          }
+          _restorePlayerSnapshot(snapshot);
+          if (!mounted || manual != _manualSeq) return;
+          // 自动路径跳过不兼容候选：把「从头播放」决定权交给用户。
+          final quality = matchEntry.flagScores[chosen.flag];
+          addManualChoice(
+            _CrossSourceChoice(
+              site: matchEntry.site,
+              detail: detail,
+              flag: chosen.flag,
+              episodeIndex: chosen.episodeIndex,
+              episodeName: chosen.episodeName,
+              workName: chosen.workName,
+              year: chosen.year,
+              type: chosen.type,
+              message: '自动续播候选（时长/版本/画质）不兼容，可改为从头播放或取消',
+              suggestedStartMs: null,
+              fromStartOnly: true,
+              requiresRuntimeCheck: false,
+              qualityText: quality == null
+                  ? ''
+                  : SourceQualityScorer.qualitySummaryText(quality),
+              item: matchEntry.item,
+            ),
+          );
+          continue;
+        }
+        if (continuation.status == ContinuationStatus.needsConfirmation ||
+            ambiguousArrived) {
+          final message = ambiguousArrived
+              ? '同时到达多个无法区分的候选，请选择确认或从头播放。'
+              : continuation.message;
+          for (final option in continuation.options) {
+            final oi = option.candidateIndex;
+            if (oi < 0 || oi >= evaluated.length) continue;
+            final matchEntry = evaluated[oi];
+            if (matchEntry.site.key != option.siteKey) continue;
+            final quality = matchEntry.flagScores[option.flag];
+            addManualChoice(
+              _CrossSourceChoice(
+                site: matchEntry.site,
+                detail: matchEntry.detail,
+                flag: option.flag,
+                episodeIndex: option.episodeIndex,
+                episodeName: option.episodeName,
+                workName: option.workName,
+                year: option.year,
+                type: option.type,
+                message: message,
+                suggestedStartMs: option.suggestedStartMs,
+                fromStartOnly: option.fromStartOnly,
+                requiresRuntimeCheck: option.requiresRuntimeTimelineCheck,
+                qualityText: quality == null
+                    ? ''
+                    : SourceQualityScorer.qualitySummaryText(quality),
+                item: matchEntry.item,
+              ),
+            );
+          }
+        }
+      }
+    } finally {
+      await cleanupSearch();
+    }
+    if (!mounted || manual != _manualSeq) return;
+    if (manualChoices.isNotEmpty) {
+      _crossSourceChoiceRejected = false;
+      final picked = await _showCrossSourceChoiceDialog(manualChoices);
+      if (_crossSourceChoiceRejected) {
+        _autoFail('已拒绝该来源的续播关联，不再自动建议');
+        return;
+      }
+      if (picked != null && mounted && manual == _manualSeq) {
+        final choice = picked.choice;
+        final episodes = choice.detail.episodeList(choice.flag);
+        if (choice.episodeIndex >= 0 && choice.episodeIndex < episodes.length) {
+          final key = _attemptKey(
+            choice.site.key,
+            choice.detail.id,
+            choice.flag,
+            episodes[choice.episodeIndex].name,
+          );
+          if (_autoTriedAttempts.add(key)) {
+            AppLog.i(
+              'player',
+              '人工确认换源 ${choice.site.key} · ${choice.flag} index=${choice.episodeIndex} fromStart=${picked.fromStart}',
+            );
+            final snapshot = _capturePlayerSnapshot();
+            _applyAutoAttempt(
+              choice.site,
+              choice.detail,
+              choice.flag,
+              episodes,
+              choice.episodeIndex,
+            );
+            final ok = await _openEpisode(
+              index: choice.episodeIndex,
+              startMs: picked.fromStart ? 0 : (choice.suggestedStartMs ?? 0),
+              allowLogin: false,
+              autoAttempt: true,
+              validateSourceDurationMs:
+                  !picked.fromStart && choice.requiresRuntimeCheck
+                  ? (origin.durationMs > 0 ? origin.durationMs : null)
+                  : null,
+            );
+            if (ok) {
+              await _recordAssociationDecision(
+                origin: origin,
+                candidateSite: choice.site,
+                candidateDetail: choice.detail,
+                flag: choice.flag,
+                episodeName: choice.episodeName,
+                state: AssociationState.confirmed,
+                automatic: false,
+                candidateItem: choice.item,
+              );
+              _toast(
+                picked.fromStart
+                    ? '已切换「${choice.site.displayName}」并从头播放'
+                    : '已确认切换到「${choice.site.displayName}」续播',
+              );
+              return;
+            }
+            _restorePlayerSnapshot(snapshot);
+          }
+        }
       }
     }
-    candidates.sort((a, b) {
-      final ay = targetYear.isNotEmpty && a.item.year.trim() == targetYear
-          ? 0
-          : 1;
-      final by = targetYear.isNotEmpty && b.item.year.trim() == targetYear
-          ? 0
-          : 1;
-      if (ay != by) return ay - by;
-      final an = a.item.name == _detail.name ? 0 : 1;
-      final bn = b.item.name == _detail.name ? 0 : 1;
-      return an - bn;
-    });
-    if (candidates.isEmpty) {
+    if (!mounted || manual != _manualSeq) return;
+    if (_error.isNotEmpty) {
+      _autoFail('所有线路和其他源都失败：$_error');
+    } else if (attemptedCandidateKeys.isEmpty) {
       _autoFail('没有找到其他源的相同片名：$reason');
-      return;
+    } else {
+      _autoFail('所有线路和其他源都失败');
     }
-
-    final episodeName = _episodeName;
-    final fallbackIndex = _index;
-    for (final candidate in candidates) {
-      if (!mounted || manual != _manualSeq) return;
-      _autoTriedSources.add(candidate.site.key);
-      VodDetail? detail;
-      try {
-        // 自动换源同样优先于后台搜索：先释放搜索占用的 JAR host。
-        app.searchService.cancelActiveRound();
-        detail = await app.sourceService.detail(
-          candidate.site,
-          candidate.item.id,
-          name: candidate.item.name,
-        );
-      } catch (e) {
-        AppLog.w('player', '自动换源详情失败 ${candidate.site.key} $e');
-      }
-      if (!mounted || manual != _manualSeq) return;
-      if (detail == null || detail.episodes.isEmpty) continue;
-      if (titleSignature(ArtworkService.dramaTitle(detail.name)) !=
-          targetTitle) {
-        continue;
-      }
-      // 同名但类型不同（单集电影 ↔ 多集剧集）：不要拿电影去配剧集第 1 集。
-      if (_episodes.length == 1 &&
-          detail.episodes.values.any((list) => list.length > 1)) {
-        continue;
-      }
-      final detailFlags = detail.flags.isEmpty ? const [''] : detail.flags;
-      for (final flag in detailFlags) {
-        if (!mounted || manual != _manualSeq) return;
-        final episodes = detail.episodeList(flag);
-        final index = matchEpisodeIndex(episodes, episodeName, fallbackIndex);
-        if (index < 0) continue;
-        final key = _attemptKey(
-          candidate.site.key,
-          detail.id,
-          flag,
-          episodes[index].name,
-        );
-        if (!_autoTriedAttempts.add(key)) continue;
-        AppLog.i('player', '自动换源 ${candidate.site.key} · $flag index=$index');
-        _applyAutoAttempt(candidate.site, detail, flag, episodes, index);
-        _toast('已切换到其他源「${candidate.site.displayName}」·「$flag」');
-        final ok = await _openEpisode(
-          index: index,
-          startMs: startMs,
-          allowLogin: false,
-          autoAttempt: true,
-        );
-        if (ok) return;
-      }
-    }
-    _autoFail(_error.isNotEmpty ? '所有线路和其他源都失败：$_error' : '所有线路和其他源都失败');
   }
 
   Future<void> _disposeControllerForSwitch() async {
@@ -2001,6 +3722,69 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
+  _ContinuationOrigin _captureContinuationOrigin({int startMs = 0}) {
+    final episodes = _detail.episodeList(_flag);
+    final name = _index >= 0 && _index < episodes.length
+        ? episodes[_index].name
+        : _episodeName;
+    final position = startMs > 0
+        ? startMs
+        : (_lastGoodPositionMs > 0
+              ? _lastGoodPositionMs
+              : _position.inMilliseconds);
+    final duration = _lastGoodDurationMs > 0
+        ? _lastGoodDurationMs
+        : _duration.inMilliseconds;
+    return _ContinuationOrigin(
+      detail: _detail,
+      site: _site,
+      flag: _flag,
+      index: _index,
+      positionMs: position,
+      durationMs: duration > 0 ? duration : 0,
+      episodeName: name,
+      memberKey: _sessionMemberKey,
+      profileId: _matchProfileId,
+      subscriptionKey: _sessionProfileId,
+      incognito: _ephemeral || _app.playerSettings.incognito,
+    );
+  }
+
+  _PlayerStateSnapshot _capturePlayerSnapshot() => _PlayerStateSnapshot(
+    detail: _detail,
+    site: _site,
+    flag: _flag,
+    episodes: _episodes,
+    index: _index,
+    position: _position,
+    duration: _duration,
+    error: _error,
+    resolving: _resolving,
+    buffering: _buffering,
+    playing: _playing,
+    currentPlay: _currentPlay,
+    currentPlayIndex: _currentPlayIndex,
+  );
+
+  void _restorePlayerSnapshot(_PlayerStateSnapshot snapshot) {
+    if (!mounted) return;
+    setState(() {
+      _detail = snapshot.detail;
+      _site = snapshot.site;
+      _flag = snapshot.flag;
+      _episodes = snapshot.episodes;
+      _index = snapshot.index;
+      _position = snapshot.position;
+      _duration = snapshot.duration;
+      _error = snapshot.error;
+      _resolving = snapshot.resolving;
+      _buffering = snapshot.buffering;
+      _playing = snapshot.playing;
+      _currentPlay = snapshot.currentPlay;
+      _currentPlayIndex = snapshot.currentPlayIndex;
+    });
+  }
+
   void _applyAutoAttempt(
     SourceBean site,
     VodDetail detail,
@@ -2024,7 +3808,8 @@ class _PlayerPageState extends State<PlayerPage>
       _autoErrorHandled = false;
       _position = Duration.zero;
       _duration = Duration.zero;
-      _subtitleStatus = '';
+      _rate = _preferredRateForDetail(detail);
+      _resetSubtitles();
       _danmaku = const [];
       _allDanmaku = const [];
       _danmakuSeq++;
@@ -2039,6 +3824,7 @@ class _PlayerPageState extends State<PlayerPage>
   }
 
   void _autoFail(String message) {
+    _diagEndRequest(RequestOutcome.failed, _lastDiagFailure);
     if (!mounted) return;
     setState(() {
       _resolving = false;
@@ -2089,21 +3875,58 @@ class _PlayerPageState extends State<PlayerPage>
 
   void _onCompleted() {
     if (_live) return;
-    // 睡眠定时器优先于自动连播：「播完当前视频后暂停」就是让这一集播完后停下，
-    // 不能被下面的自动连播逻辑抢先切到下一集。
-    if (_sleepTimer.handleVideoEnded()) {
-      _controller?.pause();
-      _toast('已播完，睡眠定时器已暂停播放');
+    // 可信完成证据：媒体内核真正到达完成事件才记「已看」。
+    unawaited(_recordEpisodeWatched());
+    _cleanWatchedDownloads();
+    _handleNextEpisodeTrigger(fromCompleted: true);
+  }
+
+  /// 完播清理走 B 的成员级设置（默认关闭）；只清理同成员、同作品、同集。
+  /// 从当前播放地址 `/Videos/<itemId>/stream` 取实际条目 id 并更新详情。
+  ///
+  /// 地址缺失标识、被代理改写或使用非标准路径时标记身份不明：保留当前
+  /// detail.id 但停止写回，绝不把本集进度记到上一集。
+  void _syncMediaServerItemId(int index) {
+    if (!_detail.sourceKey.startsWith('media:')) {
+      _mediaItemIdentityAmbiguous = false;
       return;
     }
-    if (_outroFired) return; // 片尾跳过已经接管了切集
-    final app = _app;
-    if (!app.playerSettings.autoPlayNext) return;
-    if (_index + 1 < _episodes.length) {
-      Future<void>.delayed(const Duration(milliseconds: 700), () {
-        if (mounted) _switchTo(_index + 1);
-      });
+    if (index < 0 || index >= _episodes.length) {
+      _mediaItemIdentityAmbiguous = true;
+      return;
     }
+    final itemId = mediaServerItemIdFromUrl(_episodes[index].url);
+    _mediaItemIdentityAmbiguous = itemId.isEmpty;
+    if (itemId.isEmpty || itemId == _detail.id) return;
+    _detail = _detail.copyWith(id: itemId);
+  }
+
+  void _cleanWatchedDownloads() {
+    if (_ephemeral) return;
+    final member = _sessionViewerId.value.trim();
+    if (member.isEmpty) return;
+    final workId = _prefetchWorkId;
+    final token = _prefetchTokenAt(_index);
+    if (!workId.contains('|') || token.isEmpty) return;
+    // 媒体服务器条目不属于订阅下载记录，交给 C 的服务器同步处理。
+    if (_detail.sourceKey.startsWith('media:')) return;
+    unawaited(() async {
+      try {
+        await _app.videoDownloads.cleanWatchedForMember(
+          memberId: member,
+          isChild: _app.activeViewerMember?.kind == ViewerKind.child,
+          workId: workId,
+          episodeToken: token,
+          scopeKind: 'subscription',
+          subscriptionId: _sessionProfileId.isEmpty
+              ? 'default'
+              : _sessionProfileId,
+          versionId: _episodeVersionId,
+        );
+      } catch (error) {
+        AppLog.w('download', '看完清理跳过：$error');
+      }
+    }());
   }
 
   Future<void> _switchTo(int index, {bool allowLogin = true}) {
@@ -2117,11 +3940,244 @@ class _PlayerPageState extends State<PlayerPage>
     return _openEpisode(index: index, allowLogin: allowLogin);
   }
 
+  /// 当前工作区的订阅上下文。
+  ///
+  /// [AppState.activeProfileId] 在尚未导入订阅或测试环境可能为空；此时当前
+  /// 来源与同站线路仍属于同一已知工作区，不应被匹配器判成“旧订阅未知”。
+  /// 历史记录里没有上下文的旧数据仍按未知处理，不在此处补造旧订阅。
+  String get _matchProfileId {
+    final id = _app.activeProfileId?.trim() ?? '';
+    return id.isEmpty ? 'local-workspace' : id;
+  }
+
+  int get _matchingPositionMs =>
+      _controller?.value.position.inMilliseconds ?? _position.inMilliseconds;
+
+  EpisodeContinuationResult _sameSiteContinuation(
+    String targetFlag, {
+    required int sourceIndex,
+    int? positionMs,
+    List<Episode>? targetEpisodes,
+    String? sourceFlag,
+  }) {
+    final target =
+        targetEpisodes ??
+        (targetFlag == _flag ? _episodes : _detail.episodeList(targetFlag));
+    final origin = _captureContinuationOrigin();
+    return resolveSameSiteContinuation(
+      detail: _detail,
+      sourceFlag: sourceFlag ?? _flag,
+      sourceIndex: sourceIndex,
+      targetFlag: targetFlag,
+      targetEpisodes: target,
+      positionMs: positionMs ?? _matchingPositionMs,
+      profileId: _matchProfileId.isEmpty ? null : _matchProfileId,
+      siteKey: _site.key,
+      sourceDurationMs: _duration.inMilliseconds > 0
+          ? _duration.inMilliseconds
+          : null,
+      associations: _associationBookNow(origin),
+      memberKey: origin.memberKey,
+      incognito: origin.incognito,
+    );
+  }
+
+  /// 手动换线：先按本剧集显式身份定位同一集；版本/时长未知则交给播放器
+  /// 初始化后校验再 seek；歧义/低证据弹确认，不静默猜集或从头播。
+  Future<void> _manualSwitchLine(String flag) async {
+    if (_resolving || flag == _flag) return;
+    final targetEpisodes = _detail.episodeList(flag);
+    if (targetEpisodes.isEmpty) {
+      _toast('该线路暂无选集');
+      return;
+    }
+    final sourceDuration = _duration.inMilliseconds > 0
+        ? _duration.inMilliseconds
+        : null;
+    final result = _sameSiteContinuation(
+      flag,
+      sourceIndex: _index,
+      positionMs: _matchingPositionMs,
+      targetEpisodes: targetEpisodes,
+    );
+    if (result.status == ContinuationStatus.autoPlay &&
+        result.chosen != null &&
+        !result.chosen!.requiresConfirmation) {
+      final chosen = result.chosen!;
+      await _switchLine(
+        flag,
+        chosen.episodeIndex,
+        startMs: chosen.suggestedStartMs ?? 0,
+        validateSourceDurationMs: chosen.requiresRuntimeTimelineCheck
+            ? sourceDuration
+            : null,
+      );
+      return;
+    }
+    if (!mounted) return;
+    final options = result.options;
+    final fallback = _index.clamp(0, targetEpisodes.length - 1);
+    final picked = await showDialog<({int index, bool fromStart})>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('确认续播线路'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(result.message),
+              const SizedBox(height: 8),
+              for (final o in options.take(6))
+                TextButton(
+                  key: ValueKey(
+                    'continuation-option-${o.flag}-${o.episodeIndex}',
+                  ),
+                  onPressed: () =>
+                      Navigator.of(ctx)
+                          .pop((index: o.episodeIndex, fromStart: true)),
+                  child: Text(
+                    '${o.flag.isEmpty ? '默认线路' : o.flag} · ${o.episodeName}（从头播放）',
+                  ),
+                ),
+              if (options.isEmpty)
+                TextButton(
+                  key: const ValueKey('continuation-fallback-start'),
+                  onPressed: () =>
+                      Navigator.of(ctx).pop((index: fallback, fromStart: true)),
+                  child: Text('从该线路第 ${fallback + 1} 集从头播放'),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const Key('continuation-cancel'),
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+        ],
+      ),
+    );
+    if (picked == null || !mounted) return;
+    await _switchLine(flag, picked.index, startMs: 0);
+  }
+
+  Future<({_CrossSourceChoice choice, bool fromStart})?>
+  _showCrossSourceChoiceDialog(List<_CrossSourceChoice> choices) async {
+    final visible = choices.take(6).toList();
+    return showDialog<({_CrossSourceChoice choice, bool fromStart})>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('确认续播来源'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (visible.isNotEmpty)
+                Text(
+                  visible.first.message,
+                  style: Theme.of(ctx).textTheme.bodySmall,
+                ),
+              const SizedBox(height: 8),
+              for (final c in visible) ...[
+                Text(
+                  '${c.site.displayName} · ${c.flag.isEmpty ? '默认线路' : c.flag} · '
+                  '${c.workName}${c.year.isEmpty ? '' : '（${c.year}）'} · ${c.episodeName}',
+                  style: Theme.of(ctx).textTheme.bodyMedium,
+                ),
+                if (c.qualityText.isNotEmpty)
+                  Text(c.qualityText, style: Theme.of(ctx).textTheme.bodySmall),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    TextButton(
+                      key: ValueKey(
+                        'cross-source-start-${c.site.key}-${c.detail.id}-${c.flag}-${c.episodeIndex}',
+                      ),
+                      onPressed: () =>
+                          Navigator.of(ctx).pop((choice: c, fromStart: true)),
+                      child: const Text('从头播放'),
+                    ),
+                    if (!c.fromStartOnly && c.suggestedStartMs != null)
+                      TextButton(
+                        key: ValueKey(
+                          'cross-source-carry-${c.site.key}-${c.detail.id}-${c.flag}-${c.episodeIndex}',
+                        ),
+                        onPressed: () =>
+                            Navigator.of(ctx)
+                                .pop((choice: c, fromStart: false)),
+                        child: const Text('确认续播'),
+                      ),
+                    TextButton(
+                      key: ValueKey(
+                        'cross-source-block-${c.site.key}-${c.detail.id}',
+                      ),
+                      onPressed: () {
+                        unawaited(_blockSource(c.site.key));
+                        Navigator.of(ctx).pop();
+                      },
+                      child: const Text('屏蔽该来源'),
+                    ),
+                    TextButton(
+                      key: ValueKey(
+                        'cross-source-reject-${c.site.key}-${c.detail.id}-${c.flag}-${c.episodeIndex}',
+                      ),
+                      onPressed: () {
+                        _crossSourceChoiceRejected = true;
+                        final origin = _activeContinuationOrigin;
+                        if (origin != null) {
+                          unawaited(
+                            _recordAssociationDecision(
+                              origin: origin,
+                              candidateSite: c.site,
+                              candidateDetail: c.detail,
+                              flag: c.flag,
+                              episodeName: c.episodeName,
+                              state: AssociationState.rejected,
+                              automatic: false,
+                              candidateItem: c.item,
+                            ),
+                          );
+                        }
+                        Navigator.of(ctx).pop();
+                      },
+                      child: const Text('拒绝此关联'),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const Key('cross-source-cancel'),
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// 选集面板里手动换线路：线路和选集一起切换，再打开对应线路的这一集。
-  Future<void> _switchLine(String flag, int index) async {
+  Future<void> _switchLine(
+    String flag,
+    int index, {
+    int? startMs,
+    int? validateSourceDurationMs,
+  }) async {
     if (_resolving) return;
     if (flag == _flag) {
-      if (index != _index) await _switchTo(index);
+      if (index != _index) {
+        await _openEpisode(
+          index: index,
+          startMs: startMs ?? 0,
+          validateSourceDurationMs: validateSourceDurationMs,
+        );
+      }
       return;
     }
     final episodes = _detail.episodeList(flag);
@@ -2138,7 +4194,11 @@ class _PlayerPageState extends State<PlayerPage>
       _driveSlowSwitchedEpisode = -1;
     });
     _toast('已切换到线路「${flag.isEmpty ? '默认线路' : flag}」');
-    await _openEpisode(index: index);
+    await _openEpisode(
+      index: index,
+      startMs: startMs ?? 0,
+      validateSourceDurationMs: validateSourceDurationMs,
+    );
   }
 
   void _startSaveTimer() {
@@ -2150,16 +4210,59 @@ class _PlayerPageState extends State<PlayerPage>
   }
 
   Future<void> _saveProgress() async {
-    if (_live) return;
+    if (_live || _ephemeral) return;
+    // 媒体服务器条目身份不明：宁可不写，也不能把本集进度记到上一集。
+    if (_mediaItemIdentityAmbiguous) return;
+    PlaybackInUseRegistry.touch();
     final app = _app;
-    if (_ephemeral) return;
     if (!app.playerSettings.rememberProgress) return;
-    if (_duration.inMilliseconds <= 0) return;
-    final key = '${_detail.sourceKey}|${_detail.id}';
+    // 定时/退出保存开始即绑定成员、订阅、作品、集、版本、会话与当时位置：
+    // 等待落盘期间切换成员/切集/退出，也只会写回最初那一条，不污染新状态。
+    final detail = _detail;
+    final flag = _flag;
+    final siteKey = detail.sourceKey.isNotEmpty ? detail.sourceKey : _site.key;
+    final episodeName = _episodeName.trim().isEmpty ? '正片' : _episodeName;
+    final episodeIndex = widget.session.persistentEpisodeIndex(
+      _episodes,
+      _index,
+    );
+    final episode = _index >= 0 && _index < _episodes.length
+        ? _episodes[_index]
+        : Episode(name: episodeName, url: '');
+    final versionId = _episodeVersionId;
+    final stableWorkKey = widget.session.progressWorkKey?.trim() ?? '';
+    final workKey = stableWorkKey.isNotEmpty
+        ? stableWorkKey
+        : playbackWorkKey(
+            subscriptionKey: _sessionProfileId,
+            sourceKey: siteKey,
+            vodId: detail.id,
+          );
+    final stableToken = widget.session.progressEpisodeToken?.trim() ?? '';
+    final identityKey = stableToken.isNotEmpty
+        ? '$workKey|$stableToken|v${normalizedEpisodeVersionId(widget.session.progressVersionId ?? versionId)}'
+        : episodeWatchKeyFor(
+            workKey: workKey,
+            episode: episode,
+            index: _index,
+            versionId: versionId,
+          ).key;
+    final viewerId = _sessionViewerId;
+    final positionMs = _position.inMilliseconds;
+    final durationMs = _duration.inMilliseconds;
+    if (durationMs <= 0) return;
     await app.updateHistoryProgress(
-      key,
-      _position.inMilliseconds,
-      _duration.inMilliseconds,
+      '$siteKey|${detail.id}',
+      positionMs,
+      durationMs,
+      viewerId: viewerId,
+      episodeToken: '$flag|$episodeName|$episodeIndex',
+    );
+    await EpisodeWatchStateStore(app.store, viewerId: viewerId).recordProgress(
+      key: identityKey,
+      positionMs: positionMs,
+      durationMs: durationMs,
+      incognito: false,
     );
   }
 
@@ -2239,9 +4342,7 @@ class _PlayerPageState extends State<PlayerPage>
 
   /// 单击画面：控制栏在「显示」与「收缩」之间切换。
   ///
-  /// 与双击全屏不冲突：两者挂在同一个 GestureDetector 上，Flutter 的手势
-  /// 仲裁会等双击判定窗口过去再决定是否派发 onTap —— 快速双击只会进入全屏，
-  /// 不会顺带把控制栏切一下。
+  /// 和双击共用手势识别器，避免双击顺带切换控制栏。
   void _toggleControls() {
     if (!mounted) return;
     if (_controls) {
@@ -2258,24 +4359,257 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
-  /// 长按画面：临时 1.5x（松开恢复原倍速）。
+  String _formatRate(double value) {
+    final text = value.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
+    return '$text×';
+  }
+
+  /// 长按画面：按设置临时加速（松开恢复原倍速）。
+  ///
+  /// 只升不降：普通倍速已经高于长按倍率时保持原速，不显示加速提示。
   Future<void> _startHoldRate() async {
-    if (_holdingRate || _controller == null) return;
+    if (_holdingRate || _controller == null || _live || _gestureLocked) return;
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    final target = _app.playerSettings.holdToSpeedRate;
+    if (target <= 0) return;
+    final boost = _rate < target ? target : _rate;
+    if (boost <= _rate + 0.001) return;
+    final generation = ++_holdGeneration;
     _holdingRate = true;
     _rateBeforeHold = _rate;
-    final boost = _rate < 1.5 ? 1.5 : _rate;
-    setState(() => _rate = boost);
-    await _controller?.setPlaybackSpeed(boost);
-    if (boost != _rateBeforeHold) _toast('长按 1.5x 快进中');
+    _holdAppliedRate = boost;
+    if (mounted) setState(() => _rate = boost);
+    try {
+      await controller.setPlaybackSpeed(boost);
+    } catch (_) {
+      // 内核拒绝/对象已释放：回滚临时状态，不影响普通倍速。
+      if (generation == _holdGeneration) {
+        _holdingRate = false;
+        _holdAppliedRate = null;
+        final back = _rateBeforeHold ?? _app.playerSettings.speed;
+        _rateBeforeHold = null;
+        if (mounted) setState(() => _rate = back);
+      }
+      return;
+    }
+    if (generation != _holdGeneration || !_holdingRate) return;
+    AppLog.i('player', '长按加速 ${_rateBeforeHold ?? _rate}× → $boost×');
+    _showHoldRateChip();
+  }
+
+  /// 轻提示：只在实际加速成功后短亮 0.8 秒；控制栏显示倍率时改为高亮数字。
+  void _showHoldRateChip() {
+    _holdRateChipTimer?.cancel();
+    if (_controls) {
+      if (mounted) setState(() => _holdRateChipVisible = false);
+      return;
+    }
+    if (mounted) setState(() => _holdRateChipVisible = true);
+    _holdRateChipTimer = Timer(const Duration(milliseconds: 800), () {
+      if (!mounted) return;
+      setState(() => _holdRateChipVisible = false);
+    });
   }
 
   Future<void> _endHoldRate() async {
     if (!_holdingRate) return;
+    _holdGeneration++;
     _holdingRate = false;
+    _holdRateChipTimer?.cancel();
+    _holdRateChipTimer = null;
+    _holdAppliedRate = null;
     final back = _rateBeforeHold ?? _app.playerSettings.speed;
     _rateBeforeHold = null;
-    if (mounted) setState(() => _rate = back);
+    if (mounted) {
+      setState(() {
+        _rate = back;
+        _holdRateChipVisible = false;
+      });
+    }
     await _controller?.setPlaybackSpeed(back);
+    AppLog.i('player', '长按松开恢复 $back×');
+  }
+
+  /// 切集/换线/退出前终止长按：旧回调不得改变新视频速度。
+  void _cancelHoldRate() {
+    if (!_holdingRate) return;
+    _holdGeneration++;
+    _holdingRate = false;
+    _holdRateChipTimer?.cancel();
+    _holdRateChipTimer = null;
+    _holdAppliedRate = null;
+    _rateBeforeHold = null;
+    if (mounted) setState(() => _holdRateChipVisible = false);
+    AppLog.i('player', '长按被取消，恢复普通倍速');
+  }
+
+  @override
+  bool canHandle(TvAssistAction action) => switch (action) {
+    TvAssistAction.pause ||
+    TvAssistAction.resume ||
+    TvAssistAction.volumeUp ||
+    TvAssistAction.volumeDown ||
+    TvAssistAction.previousEpisode ||
+    TvAssistAction.nextEpisode => true,
+    _ => false,
+  };
+
+  // ---------------------------------------------------------------------------
+  // TvAssistMediaTarget：手机字幕只进入接收时确认的当前视频/剧集
+  // ---------------------------------------------------------------------------
+
+  @override
+  String get assistMediaContextId =>
+      '$_openSeq|${_detail.sourceKey}|${_detail.id}|$_index';
+
+  @override
+  String get assistMediaLabel {
+    final episode = _episodeName.trim();
+    return episode.isEmpty ? _detail.name : '${_detail.name} · $episode';
+  }
+
+  @override
+  bool get assistCanAcceptSubtitle {
+    if (kIsWeb || _live || !_mdkEnabled) return false;
+    if (_isAndroid && !_app.playerSettings.useFfmpeg) return false;
+    final controller = _controller;
+    return mounted && controller != null && controller.value.isInitialized;
+  }
+
+  @override
+  Future<TvAssistActionOutcome> assistApplySubtitle({
+    required String name,
+    required String content,
+  }) async {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized || _live) {
+      return TvAssistActionOutcome.reject(
+        reason: TvAssistRejectReason.targetUnavailable,
+        message: '当前没有可接收字幕的视频',
+      );
+    }
+    if (!assistCanAcceptSubtitle) {
+      return TvAssistActionOutcome.reject(
+        reason: TvAssistRejectReason.unsupported,
+        message: '当前播放内核不支持外挂字幕',
+      );
+    }
+    try {
+      final path = await SubtitleOffsetFiles.writeEphemeral(
+        text: content,
+        offsetMs: 0,
+        originalName: name,
+        seq: ++_subtitleShiftSeq,
+      );
+      if (!mounted || !identical(controller, _controller)) {
+        try {
+          File(path).deleteSync();
+        } catch (_) {}
+        return TvAssistActionOutcome.reject(
+          reason: TvAssistRejectReason.targetUnavailable,
+          message: '播放已切换，字幕未应用',
+        );
+      }
+      _assistSubtitleFiles.add(path);
+      _pruneAssistSubtitleFiles(keep: path);
+      PlayerKernelHooks.setExternalSubtitle(controller, path);
+      PlayerKernelHooks.setSubtitleTracks(controller, const [0]);
+      _setState(() {
+        _subtitleSourceText = content;
+        _subtitleSourcePath = path;
+        _subtitleSourceName = name;
+        _subtitleOffsetAvailable = true;
+        _subtitleOffsetMs = 0;
+        _subtitleMode = 'local';
+        _activeSubtitle = null;
+        _subtitleStatus = name;
+      });
+      return TvAssistActionOutcome.done(message: '已在当前视频显示字幕：$name');
+    } catch (error) {
+      return TvAssistActionOutcome.reject(
+        reason: TvAssistRejectReason.internal,
+        message: '字幕应用失败：$error',
+      );
+    }
+  }
+
+  @override
+  Future<TvAssistActionOutcome> handle(TvAssistActionCommand command) async {
+    if (_live) {
+      return TvAssistActionOutcome.reject(
+        reason: TvAssistRejectReason.unsupported,
+        message: '直播播放器不支持该操作',
+      );
+    }
+    switch (command.action) {
+      case TvAssistAction.pause:
+        final controller = _controller;
+        if (controller == null || !controller.value.isInitialized) {
+          return TvAssistActionOutcome.reject(
+            reason: TvAssistRejectReason.busy,
+            retryable: true,
+            message: '播放器尚未就绪',
+          );
+        }
+        if (!controller.value.isPlaying) {
+          return TvAssistActionOutcome.done(message: '当前已是暂停状态');
+        }
+        controller.pause();
+        return TvAssistActionOutcome.done(message: '已暂停');
+      case TvAssistAction.resume:
+        final controller = _controller;
+        if (controller == null || !controller.value.isInitialized) {
+          return TvAssistActionOutcome.reject(
+            reason: TvAssistRejectReason.busy,
+            retryable: true,
+            message: '播放器尚未就绪',
+          );
+        }
+        if (controller.value.isPlaying) {
+          return TvAssistActionOutcome.done(message: '当前正在播放');
+        }
+        controller.play();
+        return TvAssistActionOutcome.done(message: '已继续播放');
+      case TvAssistAction.volumeUp:
+        await _setVolume((_volume + 0.05).clamp(0.0, 1.0), persist: true);
+        return TvAssistActionOutcome.done(
+          message: '音量 ${(_volume * 100).round()}%',
+        );
+      case TvAssistAction.volumeDown:
+        await _setVolume((_volume - 0.05).clamp(0.0, 1.0), persist: true);
+        return TvAssistActionOutcome.done(
+          message: '音量 ${(_volume * 100).round()}%',
+        );
+      case TvAssistAction.previousEpisode:
+        return _switchByRemote(-1);
+      case TvAssistAction.nextEpisode:
+        return _switchByRemote(1);
+      default:
+        return TvAssistActionOutcome.reject(
+          reason: TvAssistRejectReason.targetUnavailable,
+          message: '播放器不支持该动作',
+        );
+    }
+  }
+
+  Future<TvAssistActionOutcome> _switchByRemote(int delta) async {
+    if (_resolving) {
+      return TvAssistActionOutcome.reject(
+        reason: TvAssistRejectReason.busy,
+        retryable: true,
+        message: '正在切换播放资源',
+      );
+    }
+    final target = _index + delta;
+    if (target < 0 || target >= _episodes.length) {
+      return TvAssistActionOutcome.reject(
+        reason: TvAssistRejectReason.targetUnavailable,
+        message: delta < 0 ? '已经是第一集' : '已经是最后一集',
+      );
+    }
+    await _switchTo(target);
+    return TvAssistActionOutcome.done(message: delta < 0 ? '已切到上一集' : '已切到下一集');
   }
 
   void _togglePlay() {
@@ -2337,6 +4671,12 @@ class _PlayerPageState extends State<PlayerPage>
     var safe = target;
     if (safe < Duration.zero) safe = Duration.zero;
     if (total > Duration.zero && safe > total) safe = total;
+    final tracker = _viewingTracker;
+    tracker?.seek();
+    if (tracker != null) {
+      _persistViewingEventsFrom(tracker);
+      if (tracker.isRunning) _markViewingSegmentStart();
+    }
     controller.seekTo(safe);
     // 一起看：显式拖动必须带 doSeek 上报（房主与观众都要发），否则对方只能
     // 等 1.5 秒心跳被动对齐，还会被随后到达的旧位置广播拽回去。
@@ -2350,22 +4690,19 @@ class _PlayerPageState extends State<PlayerPage>
   void _onSeekDragStart(DragStartDetails details) {
     if (!_isMobile || _live) return;
     if (_duration <= Duration.zero) return;
+    _seekScreens = 0;
     _seekDragBase = _position;
     setState(() => _seekDragTarget = _position);
   }
 
   void _onSeekDragUpdate(DragUpdateDetails details) {
-    final target = _seekDragTarget;
-    if (target == null) return;
-    final totalMs = _duration.inMilliseconds;
-    if (totalMs <= 0) return;
+    if (_seekDragTarget == null || _duration <= Duration.zero) return;
     final width = MediaQuery.sizeOf(context).width;
     if (width <= 0) return;
-    final deltaMs = (details.primaryDelta ?? 0) / width * totalMs;
-    var next = target + Duration(milliseconds: deltaMs.round());
-    if (next < Duration.zero) next = Duration.zero;
-    if (next > _duration) next = _duration;
-    setState(() => _seekDragTarget = next);
+    _seekScreens += (details.primaryDelta ?? 0) / width;
+    setState(() {
+      _seekDragTarget = swipeSeekTarget(_seekDragBase, _duration, _seekScreens);
+    });
   }
 
   void _onSeekDragEnd(DragEndDetails details) {
@@ -2759,6 +5096,10 @@ class _PlayerPageState extends State<PlayerPage>
   /// 展开 / 收起小窗；[announce] 只在用户手动切换时提示。
   Future<void> _setMini(bool next, {bool announce = true}) async {
     if (!_isDesktop || next == _mini) return;
+    if (next) {
+      // 小窗不显示倒计时浮层：进入小窗即安全取消本次自动连播，不留后台切集。
+      _cancelNextCountdown(suppress: true);
+    }
     if (next && _fullscreen) await _toggleFullscreen();
     if (next) {
       _pinnedBeforeMini = _alwaysOnTop;
@@ -2783,6 +5124,7 @@ class _PlayerPageState extends State<PlayerPage>
   }
 
   Future<void> _exitPage() async {
+    _diagClosePlayback();
     // 独立窗口关闭后主窗口会重新读盘，先把最后进度落下来。
     try {
       await _saveProgress();
@@ -2812,10 +5154,241 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
-  void _requestExit() => unawaited(_exitPage());
+  void _requestExit() {
+    _cancelNextCountdown();
+    unawaited(_exitPage());
+  }
+
+  /// 活动档案变化：新档案看不到当前作品时立即停播并退出。
+  ///
+  /// 成人之间切换仍沿用会话绑定（独立窗口/书签不串档）；只有新档案受限且
+  /// 当前内容不在其允许范围时才强制结束，避免儿童看到上一档案的画面。
+  /// 档案/作品变化时重建统计会话；旧会话立即结清并持久化。
+  void _ensureViewingTracker() {
+    final workId = _workKeyOf(_detail);
+    if (_viewingTracker != null && _viewingWorkKey == workId) return;
+    _flushViewingTracker();
+    _viewingWorkKey = workId;
+    _viewingBuffering = false;
+    _viewingPersisted = 0;
+    _viewingSegmentStartMonoMs = 0;
+    _viewingSegmentStartWallMs = 0;
+    _viewingProvisionalMonoMs = 0;
+    _viewingMono
+      ..reset()
+      ..start();
+    final tracker = ViewingSessionTracker(
+      memberId: _sessionViewerId.value,
+      profileId: _sessionProfileId,
+      workId: workId,
+      sessionId: 'v${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}',
+      monotonicNowMs: () => _viewingMono.elapsedMilliseconds,
+      wallNowMs: () => DateTime.now().millisecondsSinceEpoch,
+      utcOffsetMinutes: DateTime.now().timeZoneOffset.inMinutes,
+      incognito: _ephemeral,
+    );
+    _viewingTracker = tracker;
+    if (_controller?.value.isPlaying == true) {
+      tracker.play();
+      _markViewingSegmentStart();
+    }
+  }
+
+  void _markViewingSegmentStart() {
+    _viewingSegmentStartMonoMs = _viewingMono.elapsedMilliseconds;
+    _viewingSegmentStartWallMs = DateTime.now().millisecondsSinceEpoch;
+    _viewingProvisionalMonoMs = _viewingSegmentStartMonoMs;
+  }
+
+  void _flushViewingTracker() {
+    final tracker = _viewingTracker;
+    _viewingTracker = null;
+    _viewingWorkKey = null;
+    _viewingBuffering = false;
+    _viewingSegmentStartMonoMs = 0;
+    _viewingSegmentStartWallMs = 0;
+    _viewingProvisionalMonoMs = 0;
+    if (tracker == null) return;
+    tracker.stop();
+    _persistViewingEventsFrom(tracker);
+  }
+
+  /// 只追加本会话尚未落盘的事件；写入成功后才推进已持久化下标。
+  ///
+  /// 失败时保留下标，下一次暂停/检查点会重试；重复 id 由存储层去重。
+  void _persistViewingEventsFrom(ViewingSessionTracker tracker) {
+    final events = tracker.events;
+    if (events.length <= _viewingPersisted) return;
+    final pending = events.sublist(_viewingPersisted);
+    if (pending.isEmpty) return;
+    final confirmedCount = events.length;
+    unawaited(
+      _app.recordViewingEvents(_sessionViewerId, pending).then((ok) {
+        if (ok && confirmedCount > _viewingPersisted) {
+          _viewingPersisted = confirmedCount;
+        }
+      }),
+    );
+  }
+
+  /// 播放中滚动写入同一条事件快照（id 与最终结清事件一致）。
+  ///
+  /// 这样长播只占一条事件，不会因频繁切段逼近事件上限；进程被关闭或崩溃时
+  /// 最多丢掉最后一个检查点间隔。最终 pause/stop 会用同 id 覆盖为精确值。
+  void _checkpointViewingProvisional(ViewingSessionTracker tracker) {
+    if (!tracker.isRunning || tracker.incognito) return;
+    if (_viewingSegmentStartMonoMs <= 0) return;
+    final mono = _viewingMono.elapsedMilliseconds;
+    final elapsed = mono - _viewingSegmentStartMonoMs;
+    if (elapsed < _viewingCheckpointIntervalMs) return;
+    if (mono - _viewingProvisionalMonoMs < _viewingCheckpointIntervalMs) return;
+    _viewingProvisionalMonoMs = mono;
+    final wall = DateTime.now().millisecondsSinceEpoch;
+    final event = (
+      id: 'view:${tracker.sessionId}:${tracker.events.length + 1}',
+      memberId: tracker.memberId,
+      profileId: tracker.profileId,
+      workId: tracker.workId,
+      episodeId: tracker.episodeId,
+      sessionId: tracker.sessionId,
+      startedAtMs: _viewingSegmentStartWallMs,
+      endedAtMs: wall < _viewingSegmentStartWallMs
+          ? _viewingSegmentStartWallMs
+          : wall,
+      activeMs: elapsed,
+      utcOffsetMinutes: tracker.utcOffsetMinutes,
+      source: tracker.source,
+      incognito: false,
+    );
+    unawaited(_app.recordViewingEvents(_sessionViewerId, [event]));
+  }
+
+  /// 把播放器状态映射为统计段：缓冲/暂停结清，seek 单独切断。
+  void _syncViewingTracker(VideoPlayerValue value) {
+    _ensureViewingTracker();
+    final tracker = _viewingTracker;
+    if (tracker == null) return;
+    final wasRunning = tracker.isRunning;
+    tracker.setIncognito(_ephemeral);
+    if (value.isBuffering) {
+      _viewingBuffering = true;
+      tracker.bufferStart();
+      _persistViewingEventsFrom(tracker);
+      return;
+    }
+    if (_viewingBuffering) {
+      _viewingBuffering = false;
+      if (value.isPlaying) tracker.play();
+    }
+    if (value.isPlaying) {
+      tracker.play();
+    } else {
+      tracker.pause();
+    }
+    if (!wasRunning && tracker.isRunning) _markViewingSegmentStart();
+    _persistViewingEventsFrom(tracker);
+    _checkpointViewingProvisional(tracker);
+  }
+
+  /// 同一档案的明确许可可能在播放中被家长撤回：轮询共享许可文档。
+  ///
+  /// 独立播放器窗口是另一个引擎，收不到主窗口的 AppState 通知；必须让本
+  /// isolate 的偏好缓存失效后重读共享文件，不能读旧缓存。
+  void _startPermissionWatch() {
+    _permissionWatchTimer?.cancel();
+    unawaited(_refreshPermissionWatch(force: true));
+    _permissionWatchTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      unawaited(_refreshPermissionWatch());
+    });
+  }
+
+  Future<void> _refreshPermissionWatch({bool force = false}) async {
+    if (!mounted || _permissionPolling) return;
+    _permissionPolling = true;
+    try {
+      final raw = await _app.store.readRawMetaFresh(
+        AppState.kFamilyAllowanceStoreKey,
+      );
+      if (!mounted) return;
+      if (!force && raw == _lastAllowanceRaw) return;
+      _lastAllowanceRaw = raw;
+      _app.refreshFamilyVisibility();
+      _onAppPermissionChanged();
+    } catch (_) {
+      // 读取失败保持当前许可，下一轮再试。
+    } finally {
+      _permissionPolling = false;
+    }
+  }
+
+  void _onAppPermissionChanged() {
+    if (!mounted || _viewerBlocked) return;
+    final item = VodItem(
+      id: _detail.id,
+      name: _detail.name,
+      remarks: _detail.remarks,
+      type: _detail.type,
+      sourceKey: _detail.sourceKey,
+    );
+    // 不论成员是否变化都重判实际作品：同档案撤回明确许可也要立即停播。
+    if (_app.familyAllowsVod(item, surface: 'history')) return;
+    _viewerBlocked = true;
+    _prefetch.cancel();
+    _prefetchEpisodeKey = '';
+    _prefetchTriggered = false;
+    PlaybackInUseRegistry.remove(_inUsePath);
+    _inUsePath = '';
+    _cancelPendingSkipPick();
+    _flushViewingTracker();
+    final controller = _controller;
+    if (controller != null) unawaited(controller.pause());
+    _app.isPlayingSomething = false;
+    AppLog.i('player', '当前档案已无权查看该作品，停止播放并退出');
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(_exitPage());
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 切后台、锁屏或窗口失焦：结束长按加速并恢复普通倍速，不留下临时状态。
+    if (state != AppLifecycleState.resumed && _holdingRate) {
+      unawaited(_endHoldRate());
+    }
+  }
 
   @override
   void dispose() {
+    _emitPlaybackSignal(PlayerPlaybackSignal.cancelled, '播放器在起播前关闭');
+    WidgetsBinding.instance.removeObserver(this);
+    TvAssistActionRouter.unregister(this);
+    _app.removeListener(_onAppPermissionChanged);
+    _permissionWatchTimer?.cancel();
+    _permissionWatchTimer = null;
+    _holdRateChipTimer?.cancel();
+    _holdRateChipTimer = null;
+    _flushViewingTracker();
+    _diagClosePlayback();
+    _prefetch.cancel();
+    _prefetchEpisodeKey = '';
+    _prefetchTriggered = false;
+    PlaybackInUseRegistry.remove(_inUsePath);
+    _inUsePath = '';
+    // MISA-06-02 B2：播放退出释放占用后，按当前成员复核重启前遗留的
+    // 完播清理登记；无法确认的文件保留。
+    unawaited(() async {
+      try {
+        await _app.videoDownloads.resumePendingWatchedCleanupsOnRestart(
+          memberId: _sessionViewerId.value,
+          isChild: _app.activeViewerMember?.kind == ViewerKind.child,
+          actingMemberId: _app.activeViewerId.value,
+        );
+      } catch (error) {
+        AppLog.w('download', '播放退出后复核完播清理失败：$error');
+      }
+    }());
+    _clearIncognitoSubtitleFiles();
     _episodeSheetRevision.dispose();
     // 离开播放器：清掉「正在播放」标志，流转进来时就不会再弹打断确认。
     _app.isPlayingSomething = false;
@@ -2829,6 +5402,10 @@ class _PlayerPageState extends State<PlayerPage>
       );
     }
     BossKeyService.instance.unbindPlayer(this);
+    TvAssistActionRouter.unregister(this);
+    TvAssistActionRouter.unregisterMedia(this);
+    _app.removeListener(_onAssistSettingsChanged);
+    _clearAssistSubtitleFiles();
     // 一起看：只解绑监听，**不散场**。
     //
     // 房间的生命周期归「功能 → 一起看」管：房主关掉播放器只是暂时没在播，
@@ -2846,6 +5423,7 @@ class _PlayerPageState extends State<PlayerPage>
     if (_opened && !_handedToExternalPlayer) {
       unawaited(_app.sourceService.jar.stopPlayback());
     }
+    _nextCountdown.dispose();
     _hideTimer?.cancel();
     _chromeAutoHide.dispose();
     _chromeFocus.removeListener(_syncChromeFocusHolding);
@@ -2855,6 +5433,12 @@ class _PlayerPageState extends State<PlayerPage>
     _chromeEntry.dispose();
     _progressFocus.dispose();
     _sliderFocus.dispose();
+    _disposeTimelinePreviewSource();
+    _disposeMediaTimeline();
+    for (final node in _chromeActionFocus.values) {
+      node.dispose();
+    }
+    _chromeActionFocus.clear();
     _saveTimer?.cancel();
     _detailsTimer?.cancel();
     _driveSlowTimer?.cancel();
@@ -2942,16 +5526,24 @@ class _PlayerPageState extends State<PlayerPage>
   /// 映射本身抽在 `player/player_key_map.dart`，便于单测。
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    // 文本输入 / 搜索 / 书签改名时不响应播放器快捷键（优先级：弹层 >
+    // 控制栏 > 画面，输入框获得焦点时直接放行）。
+    if (_textInputHasFocus()) return KeyEventResult.ignored;
     final layer = _panelOpen > 0
         ? PlayerKeyLayer.panel
         : (_controls && _chromeFocus.hasFocus
               ? PlayerKeyLayer.chrome
               : PlayerKeyLayer.root);
-    final action = playerKeyActionOf(
-      event.logicalKey,
-      tvSemantics: _tvSemantics,
-      layer: layer,
-    );
+    final mapped = layer == PlayerKeyLayer.root
+        ? _shortcutActionFor(event.logicalKey)
+        : null;
+    final action = mapped != null
+        ? _playerKeyActionForShortcut(mapped)
+        : playerKeyActionOf(
+            event.logicalKey,
+            tvSemantics: _tvSemantics,
+            layer: layer,
+          );
     switch (action) {
       case PlayerKeyAction.none:
         return KeyEventResult.ignored;
@@ -3197,6 +5789,168 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
+  PlayPlatform _diagPlatform() {
+    switch (defaultTargetPlatform) {
+      case TargetPlatform.windows:
+        return PlayPlatform.windows;
+      case TargetPlatform.android:
+        return PlayPlatform.android;
+      case TargetPlatform.iOS:
+        return PlayPlatform.ios;
+      case TargetPlatform.macOS:
+        return PlayPlatform.macos;
+      case TargetPlatform.linux:
+        return PlayPlatform.linux;
+      case TargetPlatform.fuchsia:
+        return kIsWeb ? PlayPlatform.web : PlayPlatform.unknown;
+    }
+  }
+
+  PlayKernel _diagKernel() {
+    if (_mdkEnabled && (!_isAndroid || _app.playerSettings.useFfmpeg)) {
+      return PlayKernel.fvpLibmdk;
+    }
+    if (_useSurfaceView) return PlayKernel.exoPlayer;
+    return PlayKernel.unknown;
+  }
+
+  void _diagBeginRequest() {
+    final recorder = PlayDiagnosisRecorder.instance;
+    final startKind = _diagHadRequest ? PlayStartKind.warm : PlayStartKind.cold;
+    _diagHadRequest = true;
+    _diagRequestId = recorder.beginRequest(
+      kind: PlayKind.vod,
+      platform: _diagPlatform(),
+      kernel: _diagKernel(),
+      startKind: startKind,
+      ephemeral: _ephemeral,
+      memberKey: _app.activeMemberKey,
+    );
+    _diag = null;
+    _diagInitialized = false;
+    _diagBufferingActive = false;
+    _diagLastPositionMs = 0;
+    _lastDiagFailure = DiagnoseFailure.unknown;
+  }
+
+  _DiagHandle? _diagBeginAttempt(
+    int? requestId, {
+    required bool retry,
+    required bool switched,
+  }) {
+    if (requestId == null) return null;
+    final profile = _app.activeProfileId ?? '';
+    // 稳定线路标识：订阅 + 来源 + 线路名，不含当前集下标/临时签名地址。
+    final lineIdentity = 'vod|$profile|${_site.key}|$_flag';
+    final sourceIdentity = '$profile|${_site.key}';
+    final token = PlayDiagnosisRecorder.instance.beginAttempt(
+      requestId,
+      isRetry: retry,
+      isSwitched: switched,
+      lineIdentity: lineIdentity,
+      sourceIdentity: sourceIdentity,
+    );
+    final handle = token == null ? null : _DiagHandle(requestId, token);
+    _diag = handle;
+    _diagInitialized = false;
+    _diagBufferingActive = false;
+    _diagLastPositionMs = 0;
+    return handle;
+  }
+
+  /// 以下方法都绑定到调用时捕获的不可变 [diag]，旧异步回调不会读写当前新尝试。
+  void _diagStageStart(_DiagHandle? diag, PlayStage stage) {
+    diag?.stageStart(stage);
+  }
+
+  void _diagStageEnd(
+    _DiagHandle? diag,
+    PlayStage stage, {
+    bool failed = false,
+  }) {
+    diag?.stageEnd(stage, failed: failed);
+  }
+
+  void _diagStageUnknown(_DiagHandle? diag, PlayStage stage) {
+    diag?.stageUnknown(stage);
+  }
+
+  void _diagTrackBuffering(VideoPlayerValue value) {
+    final diag = _diag;
+    if (diag == null || !_diagInitialized) return;
+    final recorder = PlayDiagnosisRecorder.instance;
+    final pos = value.position.inMilliseconds;
+    final jumped = (pos - _diagLastPositionMs).abs() > 1500;
+    _diagLastPositionMs = pos;
+    final active =
+        value.isBuffering && _playing && !_resolving && _error.isEmpty;
+    if (active && !_diagBufferingActive) {
+      _diagBufferingActive = true;
+      recorder.markBufferingStart(
+        diag.requestId,
+        userPaused: !value.isPlaying,
+        seeking: jumped || _seekDragTarget != null,
+        exiting: false,
+        started: true,
+      );
+    } else if (!active && _diagBufferingActive) {
+      _diagBufferingActive = false;
+      recorder.markBufferingEnd(diag.requestId);
+    }
+  }
+
+  void _diagFailAttempt(
+    _DiagHandle? diag,
+    AttemptOutcome outcome,
+    DiagnoseFailure failure,
+  ) {
+    if (diag == null) return;
+    if (identical(diag, _diag)) _lastDiagFailure = failure;
+    diag.endAttempt(outcome, failure);
+  }
+
+  void _diagFreezeStartup(_DiagHandle? diag) {
+    if (diag == null) return;
+    diag.freezeStartup();
+    if (identical(diag, _diag)) _diagInitialized = true;
+  }
+
+  void _diagNotePlaybackFailure() {
+    final diag = _diag;
+    if (diag == null || !_diagInitialized) return;
+    PlayDiagnosisRecorder.instance.notePlaybackFailure(diag.requestId);
+    _diagInitialized = false;
+    _diagBufferingActive = false;
+  }
+
+  void _diagClosePlayback() {
+    final diag = _diag;
+    if (diag == null) return;
+    PlayDiagnosisRecorder.instance.closePlayback(diag.requestId);
+    _diagInitialized = false;
+    _diagBufferingActive = false;
+  }
+
+  void _diagEndRequest(RequestOutcome outcome, DiagnoseFailure failure) {
+    final diag = _diag;
+    if (diag == null) return;
+    PlayDiagnosisRecorder.instance.endRequest(
+      diag.requestId,
+      outcome: outcome,
+      failure: failure,
+    );
+    _diagInitialized = false;
+    _diagBufferingActive = false;
+  }
+
+  Future<void> _showPlayDiagnosis() async {
+    await showPlayDiagnosisSheet(
+      context,
+      recorder: PlayDiagnosisRecorder.instance,
+      memberKey: _app.activeMemberKey,
+    );
+  }
+
   /// 长按「详情」：勾选要显示的指标、调整字号，保存到播放设置。
   Future<void> _showDetailsSettings() async {
     final app = _app;
@@ -3432,6 +6186,56 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
+  /// 音量标准化：只在支持音频滤镜图的内核下发，开关变化立即作用于当前集。
+  void _applyAudioNormalize(VideoPlayerController controller) {
+    if (!_mdkEnabled || !AudioLoudnessProcessor.supported) return;
+    final enabled = _app.playerSettings.audioNormalize;
+    final ok = AudioLoudnessProcessor.apply(controller, enabled: enabled);
+    AppLog.i(
+      'player',
+      '音量标准化${enabled ? '启用' : '关闭'}${ok ? '' : '（内核未接受）'} '
+          'graph=${enabled ? AudioLoudnessProcessor.filterGraph : 'off'}',
+    );
+    if (enabled && !ok) {
+      _toast('当前内核未接受音量标准化，输出保持原样');
+    }
+  }
+
+  void _onAssistSettingsChanged() {
+    if (!mounted) return;
+    final value = _app.playerSettings.audioNormalize;
+    if (value == _lastAudioNormalize) return;
+    _lastAudioNormalize = value;
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    if (!AudioLoudnessProcessor.supported) return;
+    final ok = AudioLoudnessProcessor.apply(controller, enabled: value);
+    AppLog.i(
+      'player',
+      '音量标准化${value ? '启用' : '关闭'}（设置变更）${ok ? '' : '（内核未接受）'} '
+          'graph=${value ? AudioLoudnessProcessor.filterGraph : 'off'}',
+    );
+    if (!ok) {
+      if (value) {
+        _lastAudioNormalize = false;
+        unawaited(
+          _app.setPlayerSettings(
+            _app.playerSettings.copyWith(audioNormalize: false),
+          ),
+        );
+        _toast('当前内核未接受音量标准化，已保持关闭');
+      } else {
+        _toast('关闭音量标准化失败，输出保持原样');
+      }
+      return;
+    }
+    _toast(
+      value
+          ? '音量标准化已下发：${AudioLoudnessProcessor.targetLabel}'
+          : '音量标准化已关闭，输出恢复原音量',
+    );
+  }
+
   /// 读 fvp 的 MediaInfo：分辨率、帧率、编码、容器与实时码率（当作网速）。
   ///
   /// fvp 未接管时扩展会抛 StateError，读不到就退化为 VideoPlayerValue。
@@ -3440,24 +6244,28 @@ class _PlayerPageState extends State<PlayerPage>
     final controller = _controller;
     if (controller == null) return null;
     try {
-      final info = controller.getMediaInfo();
+      final info = compatMediaInfo(controller.getMediaInfo());
       if (info == null) return null;
-      final video = (info.video?.isNotEmpty ?? false)
-          ? info.video!.first
-          : null;
-      final audio = (info.audio?.isNotEmpty ?? false)
-          ? info.audio!.first
-          : null;
-      return _MediaStats(
-        width: video?.codec.width ?? 0,
-        height: video?.codec.height ?? 0,
-        fps: video?.codec.frameRate ?? 0,
+      final video = info.video.isNotEmpty ? info.video.first : null;
+      final audio = info.audio.isNotEmpty ? info.audio.first : null;
+      final result = _MediaStats(
+        width: video?.width ?? 0,
+        height: video?.height ?? 0,
+        fps: video?.frameRate ?? 0,
         bitRate: info.bitRate,
-        videoCodec: video?.codec.codec ?? '',
-        audioCodec: audio?.codec.codec ?? '',
-        audioChannels: audio?.codec.channels ?? 0,
-        format: info.format ?? '',
+        videoCodec: video?.codec ?? '',
+        audioCodec: audio?.codec ?? '',
+        audioChannels: audio?.channels ?? 0,
+        format: info.format,
       );
+      final diag = _diag;
+      if (diag != null) {
+        PlayDiagnosisRecorder.instance.setMediaBitrate(
+          diag.requestId,
+          result.bitRate > 0 ? result.bitRate : null,
+        );
+      }
+      return result;
     } catch (_) {
       return null;
     }
@@ -3620,30 +6428,56 @@ class _PlayerPageState extends State<PlayerPage>
               // 鼠标移动只维持光标可见，不唤出控制栏（单击才唤出）。
               onHover: (_) => _onPointerMove(),
               child: GestureDetector(
-                // 单击切换控制栏；双击全屏。二者由 Flutter 手势仲裁区分：
+                // 单击切换控制栏；双击执行设定动作。二者由 Flutter 手势仲裁区分：
                 // 双击判定窗口内的第二次点击会取消 onTap，因此快速双击不会
                 // 顺带把控制栏切一下。
                 // opaque：加载中/无控制栏时子级（进度圈、弹幕层）不吸收点击，
                 // 默认的 deferToChild 会导致单击落空、无法唤出控制栏返回。
                 behavior: HitTestBehavior.opaque,
-                onTap: _toggleControls,
-                onDoubleTap: () => unawaited(_toggleFullscreen()),
+                onTap: _gestureLocked ? null : _toggleControls,
+                onDoubleTap: _gestureLocked
+                    ? null
+                    : (!_live && _app.playerSettings.doubleTapPlayback
+                          ? _togglePlay
+                          : () => unawaited(_toggleFullscreen())),
                 // 手机：画面任意位置左右滑动 = 拖动进度（松手后 seek）。
-                onHorizontalDragStart: _isMobile ? _onSeekDragStart : null,
-                onHorizontalDragUpdate: _isMobile ? _onSeekDragUpdate : null,
-                onHorizontalDragEnd: _isMobile ? _onSeekDragEnd : null,
-                onHorizontalDragCancel: _isMobile ? _onSeekDragCancel : null,
-                onVerticalDragStart: _isAndroid ? _onVerticalDragStart : null,
-                onVerticalDragUpdate: _isAndroid ? _onVerticalDragUpdate : null,
-                onVerticalDragEnd: _isAndroid ? _onVerticalDragEnd : null,
-                onVerticalDragCancel: _isAndroid ? _onVerticalDragCancel : null,
-                onLongPressStart: (_) => _startHoldRate(),
-                onLongPressEnd: (_) => _endHoldRate(),
-                onLongPressCancel: _endHoldRate,
+                // 锁定后禁用手势，避免误触切集 / 拖动 / 双击 / 音量亮度。
+                onHorizontalDragStart: _gestureLocked || !_isMobile
+                    ? null
+                    : _onSeekDragStart,
+                onHorizontalDragUpdate: _gestureLocked || !_isMobile
+                    ? null
+                    : _onSeekDragUpdate,
+                onHorizontalDragEnd: _gestureLocked || !_isMobile
+                    ? null
+                    : _onSeekDragEnd,
+                onHorizontalDragCancel: _gestureLocked || !_isMobile
+                    ? null
+                    : _onSeekDragCancel,
+                onVerticalDragStart: _gestureLocked || !_isAndroid
+                    ? null
+                    : _onVerticalDragStart,
+                onVerticalDragUpdate: _gestureLocked || !_isAndroid
+                    ? null
+                    : _onVerticalDragUpdate,
+                onVerticalDragEnd: _gestureLocked || !_isAndroid
+                    ? null
+                    : _onVerticalDragEnd,
+                onVerticalDragCancel: _gestureLocked || !_isAndroid
+                    ? null
+                    : _onVerticalDragCancel,
+                onLongPressStart: _gestureLocked
+                    ? null
+                    : (_) => _startHoldRate(),
+                onLongPressEnd: _gestureLocked ? null : (_) => _endHoldRate(),
+                onLongPressCancel: _gestureLocked ? null : _endHoldRate,
                 // 小窗 + 「允许拖动小窗」开关打开：按住画面直接拖窗口。
                 // 桌面端拖动进度 / 音量是移动端专属（这里为 null），不冲突；
-                // 单击唤出控制栏、双击全屏、长按倍速仍照常。
-                onPanStart: _mini && _app.playerSettings.miniWindowDragAnywhere
+                // 单击唤出控制栏、双击执行设定动作、长按倍速仍照常。
+                onPanStart:
+                    !_gestureLocked &&
+                        _mini &&
+                        _app.playerSettings.miniWindowDragAnywhere
                     ? (_) => startWindowDrag()
                     : null,
                 child: Stack(
@@ -3723,6 +6557,14 @@ class _PlayerPageState extends State<PlayerPage>
                                       ),
                                       label: const Text('换源'),
                                     ),
+                                  FilledButton.tonalIcon(
+                                    key: const Key('player-error-diagnosis'),
+                                    onPressed: _showPlayDiagnosis,
+                                    icon: const Icon(
+                                      Icons.monitor_heart_outlined,
+                                    ),
+                                    label: const Text('本次播放诊断'),
+                                  ),
                                   if (_mpvReady)
                                     FilledButton.tonalIcon(
                                       onPressed: _openWithMpv,
@@ -3737,69 +6579,63 @@ class _PlayerPageState extends State<PlayerPage>
                           ),
                         ),
                       ),
-                    AnimatedOpacity(
-                      opacity: _controls ? 1 : 0,
-                      duration: const Duration(milliseconds: 220),
-                      child: IgnorePointer(
-                        ignoring: !_controls,
-                        // 哨兵：只用来判断焦点是否落在控制栏子树里（方向键据此
-                        // 交回焦点遍历），自己不参与焦点遍历。
-                        child: Focus(
-                          focusNode: _chromeFocus,
-                          canRequestFocus: false,
-                          skipTraversal: true,
-                          child: Stack(
-                            children: [
-                              _topBar(context),
-                              if (!_mini)
-                                Center(
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      if (!_live)
-                                        _roundButton(
-                                          icon: _isMobile
-                                              ? Icons.skip_previous_rounded
-                                              : Icons.replay_10_rounded,
-                                          onTap: _isMobile
-                                              ? (_index > 0
-                                                    ? () =>
-                                                          _switchTo(_index - 1)
-                                                    : null)
-                                              : () => _seekBy(
-                                                  const Duration(seconds: -10),
-                                                ),
-                                        ),
-                                      if (!_live) const SizedBox(width: 22),
+                    PlayerChromeVisibility(
+                      visible: _controls,
+                      // 哨兵：只用来判断焦点是否落在控制栏子树里（方向键据此
+                      // 交回焦点遍历），自己不参与焦点遍历。
+                      child: Focus(
+                        focusNode: _chromeFocus,
+                        canRequestFocus: false,
+                        skipTraversal: true,
+                        child: Stack(
+                          children: [
+                            _topBar(context),
+                            if (!_mini)
+                              Center(
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (!_live)
                                       _roundButton(
-                                        icon: _playing
-                                            ? Icons.pause_rounded
-                                            : Icons.play_arrow_rounded,
-                                        size: 72,
-                                        focusNode: _chromeEntry,
-                                        onTap: _togglePlay,
+                                        icon: _isMobile
+                                            ? Icons.skip_previous_rounded
+                                            : Icons.replay_10_rounded,
+                                        onTap: _isMobile
+                                            ? (_index > 0
+                                                  ? () => _switchTo(_index - 1)
+                                                  : null)
+                                            : () => _seekBy(
+                                                const Duration(seconds: -10),
+                                              ),
                                       ),
-                                      if (!_live) const SizedBox(width: 22),
-                                      if (!_live)
-                                        _roundButton(
-                                          icon: _isMobile
-                                              ? Icons.skip_next_rounded
-                                              : Icons.forward_10_rounded,
-                                          onTap: _isMobile
-                                              ? (_index + 1 < _episodes.length
-                                                    ? () =>
-                                                          _switchTo(_index + 1)
-                                                    : null)
-                                              : () => _seekBy(
-                                                  const Duration(seconds: 10),
-                                                ),
-                                        ),
-                                    ],
-                                  ),
+                                    if (!_live) const SizedBox(width: 22),
+                                    _roundButton(
+                                      icon: _playing
+                                          ? Icons.pause_rounded
+                                          : Icons.play_arrow_rounded,
+                                      size: 72,
+                                      focusNode: _chromeEntry,
+                                      onTap: _togglePlay,
+                                    ),
+                                    if (!_live) const SizedBox(width: 22),
+                                    if (!_live)
+                                      _roundButton(
+                                        icon: _isMobile
+                                            ? Icons.skip_next_rounded
+                                            : Icons.forward_10_rounded,
+                                        onTap: _isMobile
+                                            ? (_index + 1 < _episodes.length
+                                                  ? () => _switchTo(_index + 1)
+                                                  : null)
+                                            : () => _seekBy(
+                                                const Duration(seconds: 10),
+                                              ),
+                                      ),
+                                  ],
                                 ),
-                              _bottomBar(context),
-                            ],
-                          ),
+                              ),
+                            _bottomBar(context),
+                          ],
                         ),
                       ),
                     ),
@@ -3814,9 +6650,56 @@ class _PlayerPageState extends State<PlayerPage>
                         ),
                       ),
                     ),
+                    if (_holdRateChipVisible &&
+                        !_controls &&
+                        _holdAppliedRate != null)
+                      Positioned(
+                        top: MediaQuery.paddingOf(context).top + 10,
+                        right: 12,
+                        child: IgnorePointer(
+                          child: DecoratedBox(
+                            key: const ValueKey('hold-rate-chip'),
+                            decoration: const BoxDecoration(
+                              color: Colors.black54,
+                              borderRadius: BorderRadius.all(
+                                Radius.circular(12),
+                              ),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3,
+                              ),
+                              // 用字体图标而不是 emoji：电视/Android 上 emoji
+                              // 字形差异大，避免出现方框或缺字。
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(
+                                    Icons.fast_forward_rounded,
+                                    color: Colors.white,
+                                    size: 14,
+                                  ),
+                                  const SizedBox(width: 3),
+                                  Text(
+                                    _formatRate(_holdAppliedRate!),
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     _seekDragHud(),
                     _androidBrightnessHud(),
+                    if (!_mini) _nextCountdownOverlay(context),
+                    if (!_mini) _pauseIntroOverlay(context),
                     if (_detailsVisible && !_mini) _detailsOverlay(context),
+                    if (_gestureLocked) _gestureLockOverlay(context),
                   ],
                 ),
               ),
@@ -3887,22 +6770,26 @@ class _PlayerPageState extends State<PlayerPage>
                     ],
                   ),
                 ),
-                if (_isDesktop)
+                if (!mini && _isMobile && !kMisaTv && !_gestureLocked)
                   IconButton(
-                    tooltip: _alwaysOnTop ? '取消窗口置顶' : '窗口置顶（仅本次播放）',
-                    onPressed: _toggleAlwaysOnTop,
-                    icon: _alwaysOnTop
-                        ? const Icon(
-                            Icons.push_pin_rounded,
-                            color: Colors.white,
-                          )
-                        : const Icon(
-                            Icons.push_pin_outlined,
-                            color: Colors.white,
-                          ),
+                    key: const Key('player-lock-button'),
+                    tooltip: '锁定手势',
+                    onPressed: _lockGestures,
+                    icon: const Icon(
+                      Icons.lock_outline_rounded,
+                      color: Colors.white,
+                    ),
                   ),
-                // 一起看入口已移到「功能」页：建房 / 加入房间与播放无关，
-                // 放在播放器里等于「必须先开播才能组队」。播放器只负责跟随。
+                if (_mini && _gestureLocked)
+                  IconButton(
+                    key: const Key('player-unlock-button-top'),
+                    tooltip: '解锁',
+                    onPressed: _unlockGestures,
+                    icon: const Icon(
+                      Icons.lock_open_rounded,
+                      color: Colors.white,
+                    ),
+                  ),
                 if (_isDesktop)
                   IconButton(
                     tooltip: _mini ? '回归正常窗口' : '小窗播放（始终置顶）',
@@ -3934,16 +6821,8 @@ class _PlayerPageState extends State<PlayerPage>
                           : Colors.white,
                     ),
                   ),
-                if (!mini)
-                  IconButton(
-                    tooltip: '播放列表',
-                    onPressed: _showEpisodes,
-                    icon: const Icon(
-                      Icons.format_list_bulleted_rounded,
-                      color: Colors.white,
-                    ),
-                  ),
-                // 最小化 / 窗口模式（最大化/还原）：只在桌面窗口有意义（移动端没有窗口，
+                // 播放列表/选集已移到「更多」与底栏，避免顶栏重复入口。
+                // 最小化到任务栏：只在桌面窗口有意义（移动端没有窗口，
                 // 全屏时缩下去会让人以为播放器崩了）。
                 if (!mini && !_fullscreen)
                   const WindowChromeButtons(
@@ -4010,7 +6889,11 @@ class _PlayerPageState extends State<PlayerPage>
   /// 桌面端没有遥控器，用户指着某一处得知道那是第几秒，才好决定要不要点。
   /// 位置按轨道内缩（[_progressInset]）换算，和 Slider 的可见轨道对齐；
   /// 气泡宽度固定并夹在轨道范围内，贴边时不会溢出屏幕。
-  List<Widget> _progressHoverOverlay(double hoverX, double width) {
+  List<Widget> _progressHoverOverlay(
+    double hoverX,
+    double width, {
+    bool showTimeBubble = true,
+  }) {
     if (width <= 0 || _duration.inMilliseconds <= 0) return const [];
     final x = hoverX.clamp(0.0, width);
     const bubbleWidth = 64.0;
@@ -4019,40 +6902,47 @@ class _PlayerPageState extends State<PlayerPage>
       (width - bubbleWidth).clamp(0.0, double.infinity),
     );
     return [
+      // 指示线只画在轨道带内：不穿过预览时间文字、底栏按钮与操作行。
       Positioned(
+        key: const ValueKey('player-progress-hover-line'),
         left: (x - 1).clamp(0.0, (width - 2).clamp(0.0, double.infinity)),
         width: 2,
-        top: 0,
-        bottom: 0,
+        top: 72,
+        height: 48,
         child: IgnorePointer(
           child: ColoredBox(color: Colors.white.withValues(alpha: 0.55)),
         ),
       ),
-      Positioned(
-        left: left,
-        width: bubbleWidth,
-        top: 0,
-        child: IgnorePointer(
-          // 气泡画在轨道上方：不占布局，直接往上挪。
-          child: Transform.translate(
-            offset: const Offset(0, -30),
-            child: Center(
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.82),
-                  borderRadius: BorderRadius.circular(6),
-                  border: Border.all(color: Colors.white24),
-                ),
-                child: Text(
-                  _fmt(_progressHoverTime(x, width)),
-                  style: const TextStyle(color: Colors.white, fontSize: 12),
+      if (showTimeBubble)
+        Positioned(
+          left: left,
+          width: bubbleWidth,
+          top: 0,
+          child: IgnorePointer(
+            // 气泡画在轨道上方：不占布局，直接往上挪。
+            child: Transform.translate(
+              offset: const Offset(0, -30),
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.82),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: Colors.white24),
+                  ),
+                  child: Text(
+                    _fmt(_progressHoverTime(x, width)),
+                    key: const ValueKey('player-hover-time-bubble'),
+                    style: const TextStyle(color: Colors.white, fontSize: 12),
+                  ),
                 ),
               ),
             ),
           ),
         ),
-      ),
     ];
   }
 
@@ -4105,9 +6995,11 @@ class _PlayerPageState extends State<PlayerPage>
   }
 
   Widget _bottomBar(BuildContext context) {
+    if (_mini || _live) _disposeTimelinePreviewSource();
     if (_mini) return _miniBottomBar(context);
     final total = _duration.inMilliseconds <= 0 ? 1 : _duration.inMilliseconds;
-    final value = _position.inMilliseconds.clamp(0, total).toDouble();
+    final shownPosition = _progressDragPreview ?? _position;
+    final value = shownPosition.inMilliseconds.clamp(0, total).toDouble();
     return Positioned(
       left: 0,
       right: 0,
@@ -4139,7 +7031,8 @@ class _PlayerPageState extends State<PlayerPage>
                 Row(
                   children: [
                     Text(
-                      _fmt(_position),
+                      _fmt(shownPosition),
+                      key: const ValueKey('player-position-label'),
                       style: const TextStyle(
                         color: Colors.white70,
                         fontSize: 12,
@@ -4149,98 +7042,260 @@ class _PlayerPageState extends State<PlayerPage>
                       // 进度条右键一次点选即生效：开头 5 分钟内取片头、结尾 5 分钟内取片尾；
                       // 右键双击则清除本资源的记录。
                       child: LayoutBuilder(
-                        builder: (_, constraints) => Listener(
-                          onPointerDown: (event) {
-                            if (event.kind != PointerDeviceKind.mouse) return;
-                            if ((event.buttons & kSecondaryMouseButton) != 0) {
-                              _onProgressSecondaryDown(
-                                width: constraints.maxWidth,
-                                dx: event.localPosition.dx,
+                        builder: (_, constraints) {
+                          final previewEnabled =
+                              _assistantPrefs.timelinePreview &&
+                              !_gestureLocked &&
+                              _duration > Duration.zero &&
+                              !_live &&
+                              !_mini;
+                          final previewKey = _timelineSessionKeyNow;
+                          _syncTimelinePreviewSource(
+                            sessionKey: previewKey,
+                            duration: _duration,
+                            localVideoPath: _localVideoPathForTimelinePreview(),
+                            enabled: previewEnabled,
+                            lowMemory: _timelineLowMemory,
+                          );
+                          Duration? previewTarget;
+                          if (previewEnabled && constraints.maxWidth > 0) {
+                            final rawTarget =
+                                _progressDragPreview ??
+                                _seekDragTarget ??
+                                (_progressHoverX == null
+                                    ? null
+                                    : _progressHoverTime(
+                                        _progressHoverX!,
+                                        constraints.maxWidth,
+                                      ));
+                            if (rawTarget != null) {
+                              final ms = rawTarget.inMilliseconds.clamp(
+                                0,
+                                _duration.inMilliseconds,
                               );
-                              return;
+                              previewTarget = Duration(milliseconds: ms);
                             }
-                            // 左键按下（拖动 / 跳转）就放弃还没执行的右键取点。
-                            _cancelPendingSkipPick();
-                          },
-                          child: Focus(
-                            focusNode: _progressFocus,
-                            onKeyEvent: _onProgressKey,
-                            child: MouseRegion(
-                              // 悬停时间提示：指针指到哪一段，就显示那一段的时间。
-                              onHover: (event) {
-                                if (event.kind != PointerDeviceKind.mouse) {
-                                  return;
-                                }
-                                _updateProgressHover(event.localPosition.dx);
-                              },
-                              onExit: (_) => _updateProgressHover(null),
-                              child: Stack(
-                                // 提示要画在轨道上方，不能被 Stack 裁掉。
-                                clipBehavior: Clip.none,
-                                alignment: Alignment.center,
-                                children: [
-                                  // 已缓冲区间：画在轨道下方，位置与 Slider 可见轨道对齐
-                                  // （两端各内缩 overlay 半径 12）。
-                                  Positioned.fill(
-                                    child: IgnorePointer(
-                                      child: CustomPaint(
-                                        painter: _BufferedBarPainter(
-                                          played: total <= 0
-                                              ? 0
-                                              : (value / total).clamp(0.0, 1.0),
-                                          buffered: total <= 0
-                                              ? 0
-                                              : (_bufferedEndMs() / total)
-                                                    .clamp(0.0, 1.0),
-                                          inset: 12,
-                                          thickness: _progressFocused ? 8 : 6,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  SliderTheme(
-                                    data: SliderTheme.of(context).copyWith(
-                                      // 遥控器聚焦时加粗轨道，焦点落在进度条上要一眼可见。
-                                      trackHeight: _progressFocused ? 8 : 6,
-                                      thumbShape: const RoundSliderThumbShape(
-                                        enabledThumbRadius: 6,
-                                      ),
-                                      overlayShape:
-                                          const RoundSliderOverlayShape(
-                                            overlayRadius: 12,
+                          }
+                          final previewMarks = previewEnabled
+                              ? _timelineMarksFor(_duration)
+                              : const <TimelineMark>[];
+                          // 时间轴预览层需要垂直居中于足够高的轨道区域：
+                          // 轨道条保持 48 逻辑像素视觉高度，层区域上下各借 72 像素
+                          // （192 高），轨道中心上方 96 像素可用，spaceAbove=90 安全。
+                          const double previewSpaceAbove = 90;
+                          TimelinePreviewHooks.debugOnBuild?.call(
+                            sessionKey: previewKey,
+                            duration: _duration,
+                            target: previewTarget,
+                            marks: previewMarks,
+                            lowMemory: _timelineLowMemory,
+                          );
+                          return Listener(
+                            onPointerDown: (event) {
+                              if (event.kind != PointerDeviceKind.mouse) return;
+                              if ((event.buttons & kSecondaryMouseButton) !=
+                                  0) {
+                                _onProgressSecondaryDown(
+                                  width: constraints.maxWidth,
+                                  dx: event.localPosition.dx,
+                                );
+                                return;
+                              }
+                              // 左键按下（拖动 / 跳转）就放弃还没执行的右键取点。
+                              _cancelPendingSkipPick();
+                            },
+                            child: Focus(
+                              focusNode: _progressFocus,
+                              onKeyEvent: _onProgressKey,
+                              child: MouseRegion(
+                                // 悬停时间提示：指针指到哪一段，就显示那一段的时间。
+                                onHover: (event) {
+                                  if (event.kind != PointerDeviceKind.mouse) {
+                                    return;
+                                  }
+                                  _updateProgressHover(event.localPosition.dx);
+                                },
+                                onExit: (_) => _updateProgressHover(null),
+                                child: SizedBox(
+                                  height: 48,
+                                  child: OverflowBox(
+                                    minHeight: 192,
+                                    maxHeight: 192,
+                                    alignment: Alignment.center,
+                                    child: Stack(
+                                      // 提示要画在轨道上方，不能被 Stack 裁掉。
+                                      clipBehavior: Clip.none,
+                                      alignment: Alignment.center,
+                                      children: [
+                                        // 已缓冲区间：画在轨道下方，位置与 Slider 可见轨道对齐
+                                        // （两端各内缩 overlay 半径 12）。
+                                        Positioned.fill(
+                                          child: IgnorePointer(
+                                            child: CustomPaint(
+                                              painter: _BufferedBarPainter(
+                                                played: total <= 0
+                                                    ? 0
+                                                    : (value / total).clamp(
+                                                        0.0,
+                                                        1.0,
+                                                      ),
+                                                buffered: total <= 0
+                                                    ? 0
+                                                    : (_bufferedEndMs() / total)
+                                                          .clamp(0.0, 1.0),
+                                                inset: 12,
+                                                thickness: _progressFocused
+                                                    ? 8
+                                                    : 6,
+                                              ),
+                                            ),
                                           ),
-                                      activeTrackColor: _progressFocused
-                                          ? Theme.of(context)
-                                                .colorScheme
-                                                .primary
-                                          : Colors.white,
-                                      inactiveTrackColor: Colors.white24,
-                                      thumbColor: Colors.white,
-                                    ),
-                                    child: Slider(
-                                      focusNode: _sliderFocus,
-                                      value: value,
-                                      max: total.toDouble(),
-                                      onChanged: (v) => setState(
-                                        () => _position = Duration(
-                                          milliseconds: v.round(),
                                         ),
-                                      ),
-                                      onChangeEnd: (v) => _seekTo(
-                                        Duration(milliseconds: v.round()),
-                                      ),
+                                        SliderTheme(
+                                          data: SliderTheme.of(context).copyWith(
+                                            // 遥控器聚焦时加粗轨道，焦点落在进度条上要一眼可见。
+                                            trackHeight: _progressFocused
+                                                ? 8
+                                                : 6,
+                                            thumbShape:
+                                                const RoundSliderThumbShape(
+                                                  enabledThumbRadius: 6,
+                                                ),
+                                            overlayShape:
+                                                const RoundSliderOverlayShape(
+                                                  overlayRadius: 12,
+                                                ),
+                                            activeTrackColor: _progressFocused
+                                                ? Theme.of(context)
+                                                      .colorScheme
+                                                      .primary
+                                                : Colors.white,
+                                            inactiveTrackColor: Colors.white24,
+                                            thumbColor: Colors.white,
+                                          ),
+                                          child: Listener(
+                                            onPointerDown: (_) {
+                                              _progressDragCancelled = false;
+                                            },
+                                            onPointerCancel: (_) {
+                                              _progressDragCancelled = true;
+                                              if (_progressDragPreview ==
+                                                  null) {
+                                                return;
+                                              }
+                                              setState(
+                                                () =>
+                                                    _progressDragPreview = null,
+                                              );
+                                            },
+                                            child: Slider(
+                                              focusNode: _sliderFocus,
+                                              value: value,
+                                              max: total.toDouble(),
+                                              onChangeStart: (v) {
+                                                _progressDragCancelled = false;
+                                                _progressDragGen++;
+                                                _progressDragOpenSeq = _openSeq;
+                                                _progressDragController =
+                                                    _controller;
+                                                setState(
+                                                  () => _progressDragPreview =
+                                                      Duration(
+                                                        milliseconds: v.round(),
+                                                      ),
+                                                );
+                                              },
+                                              onChanged: (v) => setState(
+                                                () => _progressDragPreview =
+                                                    Duration(
+                                                      milliseconds: v.round(),
+                                                    ),
+                                              ),
+                                              onChangeEnd: (v) {
+                                                final target = Duration(
+                                                  milliseconds: v.round(),
+                                                );
+                                                // 键盘/无障碍可能只触发 onChangeEnd（没有
+                                                // onChangeStart）：此时按当前打开会话绑定。
+                                                final hasDragStart =
+                                                    _progressDragOpenSeq > 0;
+                                                final dragGen =
+                                                    _progressDragGen;
+                                                final dragOpenSeq = hasDragStart
+                                                    ? _progressDragOpenSeq
+                                                    : _openSeq;
+                                                final dragController =
+                                                    hasDragStart
+                                                    ? _progressDragController
+                                                    : _controller;
+                                                setState(
+                                                  () => _progressDragPreview =
+                                                      null,
+                                                );
+                                                // Slider 在指针取消时同样调用
+                                                // onChangeEnd；等本次指针事件分发完
+                                                // 再判断是否真正提交，取消不 seek。
+                                                WidgetsBinding.instance
+                                                    .addPostFrameCallback((_) {
+                                                      if (!mounted) return;
+                                                      if (_progressDragCancelled) {
+                                                        _progressDragCancelled =
+                                                            false;
+                                                        return;
+                                                      }
+                                                      // 帧末前切集/换源/重新拖动：旧定位作废。
+                                                      if (dragGen !=
+                                                              _progressDragGen ||
+                                                          dragOpenSeq !=
+                                                              _openSeq ||
+                                                          !identical(
+                                                            dragController,
+                                                            _controller,
+                                                          )) {
+                                                        return;
+                                                      }
+                                                      _seekTo(target);
+                                                    });
+                                              },
+                                            ),
+                                          ),
+                                        ),
+                                        if (previewEnabled)
+                                          Positioned.fill(
+                                            child: IgnorePointer(
+                                              child: TimelinePreviewLayer(
+                                                key: const ValueKey(
+                                                  'player-timeline-preview-layer',
+                                                ),
+                                                sessionKey: previewKey,
+                                                duration: _duration,
+                                                target: previewTarget,
+                                                trackInset: _progressInset,
+                                                spaceAbove: previewSpaceAbove,
+                                                marks: previewMarks,
+                                                source: _timelineSource,
+                                                lowMemory: _timelineLowMemory,
+                                                onStats: TimelinePreviewHooks
+                                                    .onStats,
+                                              ),
+                                            ),
+                                          ),
+                                        // 指示线只占轨道带，画在预览层之上仍然
+                                        // 不会穿过上方时间文字与下方按钮。
+                                        if (_progressHoverX != null)
+                                          ..._progressHoverOverlay(
+                                            _progressHoverX!,
+                                            constraints.maxWidth,
+                                            showTimeBubble: !previewEnabled,
+                                          ),
+                                      ],
                                     ),
                                   ),
-                                  if (_progressHoverX != null)
-                                    ..._progressHoverOverlay(
-                                      _progressHoverX!,
-                                      constraints.maxWidth,
-                                    ),
-                                ],
+                                ),
                               ),
                             ),
-                          ),
-                        ),
+                          );
+                        },
                       ),
                     ),
                     Text(
@@ -4337,202 +7392,101 @@ class _PlayerPageState extends State<PlayerPage>
                         onPressed: _showVolume,
                         icon: Icon(_volumeIcon, color: Colors.white),
                       ),
+                      const SizedBox(width: 12),
                       Expanded(
                         child: Align(
                           alignment: Alignment.centerRight,
-                          child: SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.center,
-                              children: [
-                                if (!_live)
-                                  Tooltip(
-                                    message: '弹幕：点击开关，长按调节速度 / 屏占 / 屏蔽词',
-                                    child: _barAction(
-                                      icon: Icons.chat_bubble_outline_rounded,
-                                      label: '弹幕',
-                                      active: _danmakuEnabled,
-                                      onTap: _toggleDanmaku,
-                                      compact: compact,
-                                      onLongPress: _showDanmakuPanel,
-                                    ),
-                                  ),
-                                if (_mdkEnabled && !_live)
-                                  _barAction(
-                                    icon: Icons.subtitles_outlined,
-                                    label: '字幕',
-                                    active: _subtitleStatus.isNotEmpty,
-                                    onTap: _showSubtitlePanel,
-                                    compact: compact,
-                                  ),
-                                // 多音轨的视频直接给入口，不用再进「播放设置」里翻。
-                                if (_mdkEnabled &&
-                                    !_live &&
-                                    _audioOptions.length > 1)
-                                  _barAction(
-                                    icon: Icons.graphic_eq_rounded,
-                                    label: '音轨',
-                                    onTap: _showAudioTracks,
-                                    compact: compact,
-                                  ),
-                                if (_app.watchParty.active)
-                                  _barAction(
-                                    icon: Icons.sync_rounded,
-                                    label: '同步进度',
-                                    active: true,
-                                    onTap: _requestPartySync,
-                                    compact: compact,
-                                  ),
-                                if (!_live && _isMobile) ...[
-                                  Tooltip(
-                                    message: _skipIntro > 0
-                                        ? '点按以当前进度覆盖片头，长按精确调整/清除${_skipInheritedFrom.isEmpty ? '' : '（来自$_skipInheritedFrom）'}'
-                                        : '点按以当前进度设为片头，长按精确设置',
-                                    child: _barAction(
-                                      icon: Icons.first_page_rounded,
-                                      label: _skipIntro > 0
-                                          ? '片头 ${_fmt(Duration(seconds: _skipIntro))}'
-                                          : '片头',
-                                      active: _skipIntro > 0,
-                                      onTap: _markSkipIntroFromCurrent,
-                                      compact: compact,
-                                      onLongPress: _showSkipSettings,
-                                    ),
-                                  ),
-                                  Tooltip(
-                                    message: _skipOutro > 0
-                                        ? '点按以当前剩余时长覆盖片尾，长按精确调整/清除${_skipInheritedFrom.isEmpty ? '' : '（来自$_skipInheritedFrom）'}'
-                                        : '点按以当前剩余时长设为片尾，长按精确设置',
-                                    child: _barAction(
-                                      icon: Icons.last_page_rounded,
-                                      label: _skipOutro > 0
-                                          ? '片尾 ${_fmt(Duration(seconds: _skipOutro))}'
-                                          : '片尾',
-                                      active: _skipOutro > 0,
-                                      onTap: _markSkipOutroFromCurrent,
-                                      compact: compact,
-                                      onLongPress: _showSkipSettings,
-                                    ),
-                                  ),
-                                ] else if (!_live)
-                                  Tooltip(
-                                    message: '跳过片头 / 片尾：${_skipSummary()}',
-                                    child: _barAction(
-                                      icon: Icons.content_cut_rounded,
-                                      label: '跳过',
-                                      active: _skipIntro > 0 || _skipOutro > 0,
-                                      onTap: _showSkipSettings,
-                                      compact: compact,
-                                    ),
-                                  ),
+                          child: Wrap(
+                            alignment: WrapAlignment.end,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            spacing: 6,
+                            runSpacing: 4,
+                            children: [
+                              if (_app.watchParty.active)
                                 _barAction(
-                                  icon: Icons.analytics_outlined,
-                                  label: '详情',
-                                  active: _detailsVisible,
-                                  onTap: _toggleDetails,
+                                  icon: Icons.sync_rounded,
+                                  label: '同步进度',
+                                  active: true,
+                                  onTap: _requestPartySync,
                                   compact: compact,
-                                  onLongPress: _showDetailsSettings,
                                 ),
-                                IconButton(
-                                  tooltip: '播放设置（画面比例 / 音轨 / 外部播放器）',
-                                  onPressed: _showPlaybackSettings,
-                                  icon: const Icon(
-                                    Icons.tune_rounded,
-                                    color: Colors.white,
-                                  ),
+                              for (final id in _rowChromeActions(
+                                width: barConstraints.maxWidth,
+                              ))
+                                _buildChromeAction(
+                                  id,
+                                  compact:
+                                      compact || barConstraints.maxWidth < 760,
                                 ),
-                                if (_mpvReady)
-                                  TextButton.icon(
-                                    onPressed: _openWithMpv,
-                                    icon: const Icon(
-                                      Icons.open_in_new_rounded,
-                                      color: Colors.white70,
-                                      size: 18,
-                                    ),
-                                    label: compact
-                                        ? const SizedBox.shrink()
-                                        : const Text(
-                                            'MPV',
-                                            style: TextStyle(
-                                              color: Colors.white70,
-                                              fontSize: 12,
-                                            ),
-                                          ),
-                                  ),
-                                TextButton.icon(
-                                  onPressed: _showSpeed,
-                                  icon: const Icon(
-                                    Icons.speed_rounded,
-                                    color: Colors.white70,
-                                    size: 18,
-                                  ),
-                                  label: compact
-                                      ? const SizedBox.shrink()
-                                      : Text(
-                                          '${_rate.toStringAsFixed(_rate % 1 == 0 ? 0 : 2)}x',
-                                          style: const TextStyle(
-                                            color: Colors.white70,
-                                            fontSize: 12,
-                                          ),
-                                        ),
+                              if (!_live && _isMobile) ...[
+                                _barAction(
+                                  icon: Icons.first_page_rounded,
+                                  label: _skipIntro > 0
+                                      ? '片头 ${_fmt(Duration(seconds: _skipIntro))}'
+                                      : '片头',
+                                  active: _skipIntro > 0,
+                                  onTap: _markSkipIntroFromCurrent,
+                                  compact: true,
+                                  onLongPress: _showSkipSettings,
                                 ),
-                                // 设备流转：把这一集推给局域网内另一台 MisaTV。
-                                //
-                                // TV 版**只保留接收**、不提供推送：电视通常是被推的
-                                // 那一端（手机/电脑上选片更方便），而且推送逻辑会把
-                                // flow_client 与整个发现流程拉进编译单元。
-                                if (!_live && !kMisaTv)
-                                  TextButton.icon(
-                                    onPressed: _flowToDevice,
-                                    icon: const Icon(
-                                      Icons.devices_rounded,
-                                      color: Colors.white70,
-                                      size: 18,
-                                    ),
-                                    label: compact
-                                        ? const SizedBox.shrink()
-                                        : const Text(
-                                            '流转',
-                                            style: TextStyle(
-                                              color: Colors.white70,
-                                              fontSize: 12,
-                                            ),
-                                          ),
-                                  ),
+                                _barAction(
+                                  icon: Icons.last_page_rounded,
+                                  label: _skipOutro > 0
+                                      ? '片尾 ${_fmt(Duration(seconds: _skipOutro))}'
+                                      : '片尾',
+                                  active: _skipOutro > 0,
+                                  onTap: _markSkipOutroFromCurrent,
+                                  compact: true,
+                                  onLongPress: _showSkipSettings,
+                                ),
                               ],
-                            ),
-                          ),
-                        ),
-                      ),
-                      // TV 版强制横屏，不需要手动切换（电视机没有竖屏形态）。
-                      if (_isAndroid && !kMisaTv)
-                        IconButton(
-                          tooltip: _portraitFullscreen ? '横屏全屏' : '竖屏全屏',
-                          onPressed: () {
-                            unawaited(
-                              _applyAndroidOrientation(
-                                portrait: !_portraitFullscreen,
-                                manual: true,
+                              const SizedBox(width: 12),
+                              IconButton(
+                                key: ValueKey(
+                                  barConstraints.maxWidth < 900
+                                      ? 'narrow-more-button'
+                                      : 'player-more-button',
+                                ),
+                                tooltip: '更多',
+                                onPressed: _showMoreMenu,
+                                icon: const Icon(
+                                  Icons.more_horiz_rounded,
+                                  color: Colors.white,
+                                ),
                               ),
-                            );
-                          },
-                          icon: Icon(
-                            _portraitFullscreen
-                                ? Icons.stay_current_landscape_rounded
-                                : Icons.stay_current_portrait_rounded,
-                            color: Colors.white70,
-                            size: 20,
+                              if (_isAndroid && !kMisaTv)
+                                IconButton(
+                                  tooltip: _portraitFullscreen
+                                      ? '横屏全屏'
+                                      : '竖屏全屏',
+                                  onPressed: () {
+                                    unawaited(
+                                      _applyAndroidOrientation(
+                                        portrait: !_portraitFullscreen,
+                                        manual: true,
+                                      ),
+                                    );
+                                  },
+                                  icon: Icon(
+                                    _portraitFullscreen
+                                        ? Icons.stay_current_landscape_rounded
+                                        : Icons.stay_current_portrait_rounded,
+                                    color: Colors.white70,
+                                    size: 20,
+                                  ),
+                                ),
+                              IconButton(
+                                tooltip: '全屏（F / Enter）',
+                                onPressed: _toggleFullscreen,
+                                icon: Icon(
+                                  _fullscreen
+                                      ? Icons.fullscreen_exit_rounded
+                                      : Icons.fullscreen_rounded,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ],
                           ),
-                        ),
-                      IconButton(
-                        tooltip: '全屏（F / Enter）',
-                        onPressed: _toggleFullscreen,
-                        icon: Icon(
-                          _fullscreen
-                              ? Icons.fullscreen_exit_rounded
-                              : Icons.fullscreen_rounded,
-                          color: Colors.white,
                         ),
                       ),
                     ],
@@ -4578,6 +7532,39 @@ class _PlayerPageState extends State<PlayerPage>
   /// [compact] 为真时只画图标：窄窗口 / 分屏下把横向空间让出来，
   /// 否则这一排固定宽度按钮会把窗口最小宽度顶到 900+，用户就没法分屏。
   /// 悬停仍有 tooltip（多数由调用方的 Tooltip 包裹），功能不丢。
+  /// 底栏右侧优先动作：内容选择 → 倍速 → 弹幕 → 宽屏补充工具。
+  ///
+  /// 空间不足只折叠，不缩小热区、不横向滚动；被折叠项仍可从「更多」找回。
+  List<ChromeActionId> _rowChromeActions({required double width}) {
+    final out = <ChromeActionId>[];
+    void add(ChromeActionId id) {
+      if (out.contains(id)) return;
+      if (!_chromePrefs.isVisible(id)) return;
+      if (!_chromeActionAvailable(id)) return;
+      out.add(id);
+    }
+
+    add(ChromeActionId.episodes);
+    if (width >= 760) add(ChromeActionId.lines);
+    add(ChromeActionId.speed);
+    if (width >= 760) add(ChromeActionId.danmaku);
+    if (width >= 1120) {
+      for (final id in _chromePrefs.visibleOrder) {
+        // 刷新/音量已在左侧/更多中，避免同一层重复；其余工具宽屏直接可达。
+        if (id == ChromeActionId.refresh || id == ChromeActionId.volume) {
+          continue;
+        }
+        add(id);
+      }
+    }
+    // 用户改过顺序时按用户顺序排；默认布局仍把选集/倍速放在最前。
+    if (_chromePrefs.order.join(',') != kDefaultChromeOrder.join(',')) {
+      final order = _chromePrefs.visibleOrder;
+      out.sort((a, b) => order.indexOf(a).compareTo(order.indexOf(b)));
+    }
+    return out;
+  }
+
   Widget _barAction({
     required IconData icon,
     required String label,
@@ -4585,6 +7572,7 @@ class _PlayerPageState extends State<PlayerPage>
     VoidCallback? onLongPress,
     bool active = false,
     bool compact = false,
+    bool highlight = false,
     FocusNode? focusNode,
     bool autofocus = false,
   }) {
@@ -4595,6 +7583,7 @@ class _PlayerPageState extends State<PlayerPage>
       onLongPress: onLongPress,
       active: active,
       compact: compact,
+      highlight: highlight,
       focusNode: focusNode,
       autofocus: autofocus,
     );
@@ -4635,7 +7624,11 @@ class _PlayerPageState extends State<PlayerPage>
         PlayerMenuEntry(
           icon: Icons.subtitles_outlined,
           title: '字幕',
-          subtitle: _subtitleStatus.isEmpty ? '未载入' : _subtitleStatus,
+          subtitle: _subtitleMode == 'off'
+              ? '已关闭'
+              : _subtitleStatus.isEmpty
+              ? '未载入'
+              : _subtitleStatus,
           onTap: _showSubtitlePanel,
         ),
         PlayerMenuEntry(
@@ -4657,44 +7650,114 @@ class _PlayerPageState extends State<PlayerPage>
           onTap: _showSkipSettings,
         ),
         PlayerMenuEntry(
+          icon: Icons.bookmark_outline_rounded,
+          title: '视频书签',
+          subtitle: _live ? '直播不可用' : '当前时间添加 / 改名 / 跳转 / 删除',
+          onTap: _showBookmarks,
+        ),
+        if (_frameCaptureAvailable)
+          PlayerMenuEntry(
+            icon: Icons.photo_camera_outlined,
+            title: '保存当前画面',
+            subtitle: '仅保存当前视频帧（fvp 桌面），不截控件树',
+            onTap: _captureCurrentFrame,
+          ),
+        PlayerMenuEntry(
+          icon: Icons.info_outline_rounded,
+          title: '暂停时显示简介',
+          subtitle: _assistantPrefs.pauseIntro ? '已开启' : '已关闭',
+          onTap: _togglePauseIntroPref,
+        ),
+        PlayerMenuEntry(
+          icon: Icons.keyboard_alt_outlined,
+          title: '界面与快捷键',
+          subtitle: '按钮显隐 / 顺序 / 快捷键 / 恢复默认',
+          onTap: _showChromeAndShortcutSettings,
+        ),
+        PlayerMenuEntry(
           icon: Icons.tune_rounded,
           title: '设置',
           subtitle: '画面比例 / 弹幕 / 外部播放器 / 下载',
           onTap: _showPlaybackSettings,
         ),
       ],
-    );
+    ).whenComplete(() {
+      if (mounted) _showControls();
+    });
   }
 
   /// 聚合面板里的「线路」：单独换线路，不用先进选集再点线路按钮。
-  Future<void> _showLines() async {
+  Future<void> _showLines({FocusNode? restoreFocus}) async {
     final flags = <String>[..._detail.flags];
     if (flags.isEmpty) flags.add(_flag);
     await showPlayerSheet<void>(
       context,
       title: '线路',
+      rightDrawer: _wideDesktopDrawer,
+      restoreFocus: restoreFocus,
       builder: (ctx) => Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: Text(
+              '当前线路：${_flag.isEmpty ? '默认线路' : _flag}',
+              key: const ValueKey('lines-current'),
+              style: Theme.of(ctx).textTheme.bodySmall,
+            ),
+          ),
           for (final flag in flags)
-            PlayerSheetTile(
-              leading: Icon(
-                flag == _flag
-                    ? Icons.check_circle_rounded
-                    : Icons.swap_horiz_rounded,
-                color: flag == _flag ? Theme.of(ctx).colorScheme.primary : null,
-              ),
-              title: flag.isEmpty ? '默认线路' : flag,
-              onTap: () {
-                Navigator.of(ctx).pop();
-                if (flag == _flag) return;
-                final index = matchEpisodeIndex(
-                  _detail.episodeList(flag),
-                  _episodeName,
-                  _index,
+            Builder(
+              builder: (_) {
+                final profile = _matchProfileId;
+                final score = SourceQualityScorer.score(
+                  siteKey: _site.key,
+                  flag: flag,
+                  profileId: profile,
+                  memberKey: _app.activeMemberKey,
+                  recorder: PlayDiagnosisRecorder.instance,
+                  prefs: _qualityPrefs,
+                  sourceHealthy: _app.searchService.breaker.isAvailable(
+                    SearchService.healthKeyOf(_site),
+                  ),
+                  itemQualityText: '${_detail.name} $_episodeName $flag',
                 );
-                unawaited(_switchLine(flag, index));
+                final blocked = _qualityPrefs.blockedLines.contains(
+                  score.lineKey,
+                );
+                return PlayerSheetTile(
+                  leading: Icon(
+                    flag == _flag
+                        ? Icons.check_circle_rounded
+                        : Icons.swap_horiz_rounded,
+                    color: flag == _flag
+                        ? Theme.of(ctx).colorScheme.primary
+                        : null,
+                  ),
+                  title: flag.isEmpty ? '默认线路' : flag,
+                  subtitle: SourceQualityScorer.qualitySummaryText(score),
+                  trailing: IconButton(
+                    key: ValueKey('line-block-$flag'),
+                    tooltip: blocked ? '取消屏蔽该线路' : '屏蔽该线路',
+                    icon: Icon(
+                      blocked ? Icons.block_rounded : Icons.block_outlined,
+                    ),
+                    onPressed: () async {
+                      await _toggleBlockedLine(score.lineKey);
+                      if (ctx.mounted) Navigator.of(ctx).pop();
+                    },
+                  ),
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    if (flag == _flag) return;
+                    if (blocked) {
+                      _toast('该线路已屏蔽，请先取消屏蔽');
+                      return;
+                    }
+                    unawaited(_manualSwitchLine(flag));
+                  },
+                );
               },
             ),
         ],
@@ -4702,7 +7765,7 @@ class _PlayerPageState extends State<PlayerPage>
     );
   }
 
-  Future<void> _showEpisodes() async {
+  Future<void> _showEpisodes({FocusNode? restoreFocus}) async {
     String? selectedFlag;
     final lineScroll = ScrollController();
     // 倒序只影响展示顺序，真实下标用 order 映射回去；默认顺序。
@@ -4714,6 +7777,8 @@ class _PlayerPageState extends State<PlayerPage>
     await showPlayerSheet<void>(
       context,
       title: '选集',
+      rightDrawer: _wideDesktopDrawer,
+      restoreFocus: restoreFocus,
       builder: (ctx) {
         return ListenableBuilder(
           listenable: _episodeSheetRevision,
@@ -4725,10 +7790,22 @@ class _PlayerPageState extends State<PlayerPage>
                 ? selectedFlag!
                 : _flag;
             final episodes = _detail.episodeList(sheetFlag);
-            // 当前线路高亮正在播放的集；切到别的线路后按集名 / 集号找到同一集。
+            // 当前线路高亮正在播放的集；切到别的线路后按显式同集身份定位，
+            // 无法唯一确认时不乱猜高亮（返回 -1）。
             final activeIndex = sheetFlag == _flag
                 ? _index
-                : matchEpisodeIndex(episodes, _episodeName, _index);
+                : (locateSameSiteEpisodeIndex(
+                        detail: _detail,
+                        sourceFlag: _flag,
+                        sourceIndex: _index,
+                        targetFlag: sheetFlag,
+                        targetEpisodes: episodes,
+                        profileId: _matchProfileId.isEmpty
+                            ? null
+                            : _matchProfileId,
+                        siteKey: _site.key,
+                      ) ??
+                      -1);
             final order = <int>[
               for (var i = 0; i < episodes.length; i++)
                 reversed ? episodes.length - 1 - i : i,
@@ -4820,10 +7897,21 @@ class _PlayerPageState extends State<PlayerPage>
                 Row(
                   children: [
                     Expanded(
-                      child: Text(
-                        '${sheetFlag.isEmpty ? '默认线路' : sheetFlag} · '
-                        '共 ${episodes.length} 集',
-                        style: theme.textTheme.bodySmall,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '${sheetFlag.isEmpty ? '默认线路' : sheetFlag} · '
+                            '共 ${episodes.length} 集',
+                            style: theme.textTheme.bodySmall,
+                          ),
+                          Text(
+                            '当前：${_episodeName.isEmpty ? '正片' : _episodeName}',
+                            key: const ValueKey('episodes-current'),
+                            style: theme.textTheme.bodySmall,
+                          ),
+                        ],
                       ),
                     ),
                     // 右上角顺序切换：几百集的剧不用每次从头往下拖。
@@ -4866,8 +7954,8 @@ class _PlayerPageState extends State<PlayerPage>
                     shrinkWrap: true,
                     gridDelegate:
                         const SliverGridDelegateWithMaxCrossAxisExtent(
-                          maxCrossAxisExtent: 120,
-                          mainAxisExtent: 44,
+                          maxCrossAxisExtent: 132,
+                          mainAxisExtent: 56,
                           crossAxisSpacing: 8,
                           mainAxisSpacing: 8,
                         ),
@@ -4902,14 +7990,39 @@ class _PlayerPageState extends State<PlayerPage>
                                   : Colors.transparent,
                             ),
                           ),
-                          child: HoverMarqueeText(
-                            episodes[index].name,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: active
-                                  ? FontWeight.w800
-                                  : FontWeight.w500,
-                            ),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              HoverMarqueeText(
+                                episodes[index].name,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: active
+                                      ? FontWeight.w800
+                                      : FontWeight.w500,
+                                ),
+                              ),
+                              Builder(
+                                builder: (_) {
+                                  final status = _episodeWatchStatus(
+                                    _detail,
+                                    episodes[index],
+                                    index,
+                                  );
+                                  return Text(
+                                    _episodeWatchLabel(status),
+                                    key: ValueKey('episode-status-$index'),
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      color:
+                                          status == EpisodeWatchStatus.watched
+                                          ? theme.colorScheme.primary
+                                          : theme.colorScheme.onSurfaceVariant,
+                                    ),
+                                  );
+                                },
+                              ),
+                            ],
                           ),
                         ),
                       );
@@ -4976,6 +8089,7 @@ class _PlayerBarAction extends StatefulWidget {
     this.onLongPress,
     this.active = false,
     this.compact = false,
+    this.highlight = false,
     this.focusNode,
     this.autofocus = false,
   });
@@ -4986,6 +8100,9 @@ class _PlayerBarAction extends StatefulWidget {
   final VoidCallback? onLongPress;
   final bool active;
   final bool compact;
+
+  /// 长按加速期间高亮当前的倍速数字（控制栏已显示时不弹额外小标）。
+  final bool highlight;
   final FocusNode? focusNode;
   final bool autofocus;
 
@@ -5007,6 +8124,9 @@ class _PlayerBarActionState extends State<_PlayerBarAction> {
       duration: ImmersiveTokens.focusDuration,
       curve: ImmersiveTokens.focusCurve,
       decoration: BoxDecoration(
+        color: widget.highlight
+            ? accent.withValues(alpha: 0.28)
+            : Colors.transparent,
         borderRadius: BorderRadius.circular(ImmersiveTokens.radiusButton),
         border: Border.all(
           color: ring ? ImmersiveTokens.focusRing(accent) : Colors.transparent,
@@ -5044,6 +8164,138 @@ class _PlayerBarActionState extends State<_PlayerBarAction> {
         ),
       ),
     );
+  }
+}
+
+class _CrossSourceChoice {
+  const _CrossSourceChoice({
+    required this.site,
+    required this.detail,
+    required this.flag,
+    required this.episodeIndex,
+    required this.episodeName,
+    required this.workName,
+    required this.year,
+    required this.type,
+    required this.message,
+    required this.suggestedStartMs,
+    required this.fromStartOnly,
+    required this.requiresRuntimeCheck,
+    required this.qualityText,
+    this.item,
+  });
+
+  final SourceBean site;
+  final VodDetail detail;
+  final String flag;
+  final int episodeIndex;
+  final String episodeName;
+  final String workName;
+  final String year;
+  final String type;
+  final String message;
+  final int? suggestedStartMs;
+  final bool fromStartOnly;
+  final bool requiresRuntimeCheck;
+  final String qualityText;
+  final VodItem? item;
+}
+
+class _ContinuationOrigin {
+  const _ContinuationOrigin({
+    required this.detail,
+    required this.site,
+    required this.flag,
+    required this.index,
+    required this.positionMs,
+    required this.durationMs,
+    required this.episodeName,
+    required this.memberKey,
+    required this.profileId,
+    required this.subscriptionKey,
+    required this.incognito,
+  });
+
+  final VodDetail detail;
+  final SourceBean site;
+  final String flag;
+  final int index;
+  final int positionMs;
+  final int durationMs;
+  final String episodeName;
+  final String memberKey;
+  final String profileId;
+  final String subscriptionKey;
+  final bool incognito;
+}
+
+class _PlayerStateSnapshot {
+  const _PlayerStateSnapshot({
+    required this.detail,
+    required this.site,
+    required this.flag,
+    required this.episodes,
+    required this.index,
+    required this.position,
+    required this.duration,
+    required this.error,
+    required this.resolving,
+    required this.buffering,
+    required this.playing,
+    required this.currentPlay,
+    required this.currentPlayIndex,
+  });
+
+  final VodDetail detail;
+  final SourceBean site;
+  final String flag;
+  final List<Episode> episodes;
+  final int index;
+  final Duration position;
+  final Duration duration;
+  final String error;
+  final bool resolving;
+  final bool buffering;
+  final bool playing;
+  final PlayResult? currentPlay;
+  final int? currentPlayIndex;
+}
+
+/// 不可变的请求/尝试句柄：异步任务捕获它后，旧回调无法读写新的尝试。
+class _DiagHandle {
+  _DiagHandle(this.requestId, this.token);
+
+  final int requestId;
+  final PlayAttemptToken token;
+
+  /// 本尝试是否已冻结起播成功（后续异常按播放中断处理）。
+  bool startupSucceeded = false;
+
+  PlayDiagnosisRecorder get _r => PlayDiagnosisRecorder.instance;
+
+  void stageStart(PlayStage stage) =>
+      _r.markStageStart(requestId, token, stage);
+
+  void stageEnd(PlayStage stage, {bool failed = false}) =>
+      _r.markStageEnd(requestId, token, stage, failed: failed);
+
+  void stageUnknown(PlayStage stage) =>
+      _r.markStageUnknown(requestId, token, stage);
+
+  void endAttempt(AttemptOutcome outcome, DiagnoseFailure failure) =>
+      _r.endAttempt(requestId, token, outcome, failure: failure);
+
+  void setRelayThroughput(ThroughputAvailability availability) =>
+      _r.setRelayThroughput(requestId, token, availability);
+
+  void firstFrameUnavailable() =>
+      _r.markFirstFrameUnavailable(requestId, token);
+
+  void freezeStartup() {
+    if (startupSucceeded) return;
+    startupSucceeded = true;
+    _r.endAttempt(requestId, token, AttemptOutcome.success);
+    _r.freezeStartup(requestId, success: true);
   }
 }
 

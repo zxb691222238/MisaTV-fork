@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>MisaTV 手机协助</title>
+  <link rel="stylesheet" href="assets/app.css">
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">MisaTV</p>
+        <h1>手机协助</h1>
+      </div>
+      <span id="phase-pill" class="pill" data-phase="off">未连接</span>
+    </header>
+
+    <p id="global-hint" class="hint" role="status" aria-live="polite">
+      手机只提交操作，订阅导入与权限确认仍需在电视上完成。
+    </p>
+
+    <section id="stage-manual" class="card hidden" aria-labelledby="manual-title">
+      <h2 id="manual-title">输入电视上的短码</h2>
+      <p class="muted">电视打开“手机协助”后会显示 6 位短码。手机需与电视在同一网络。</p>
+      <form id="manual-form" autocomplete="off">
+        <label class="field">
+          <span>短码</span>
+          <input id="short-code" inputmode="numeric" pattern="[0-9]*" maxlength="6"
+                 placeholder="例如 482913" autocomplete="one-time-code">
+        </label>
+        <button id="btn-apply" class="primary" type="submit">连接电视</button>
+      </form>
+      <p id="manual-error" class="error" role="alert"></p>
+    </section>
+
+    <section id="stage-waiting" class="card hidden" aria-labelledby="waiting-title">
+      <div class="waiting-row">
+        <span class="spinner" aria-hidden="true"></span>
+        <div>
+          <h2 id="waiting-title">等待电视确认</h2>
+          <p id="waiting-text" class="muted">申请已送到电视。请在电视上核对来源并允许连接。</p>
+          <p id="verify-code" class="verify hidden">核对码：<strong id="verify-code-value"></strong></p>
+        </div>
+      </div>
+      <button id="btn-retry" class="secondary" type="button">重新连接</button>
+    </section>
+
+    <section id="stage-ended" class="card hidden" aria-labelledby="ended-title">
+      <h2 id="ended-title">连接已结束</h2>
+      <p id="ended-text" class="muted">旧页面不能继续操作电视。</p>
+      <button id="btn-reconnect" class="secondary" type="button">重新扫码或输入短码</button>
+    </section>
+
+    <section id="stage-connected" class="hidden">
+      <div class="card status-card">
+        <div class="status-line">
+          <span class="dot" aria-hidden="true"></span>
+          <strong id="tv-info">已连接电视</strong>
+          <span id="remaining" class="remaining"></span>
+        </div>
+        <p id="connected-hint" class="muted">可以在手机上搜索、选片和遥控；导入需在电视上确认。</p>
+      </div>
+
+      <div id="pending-banner" class="banner pending hidden" role="status" aria-live="polite">
+        等待电视本机确认：<strong id="pending-label"></strong>
+        <span id="pending-request" class="pending-request"></span>
+      </div>
+
+      <section id="import-card" class="card" aria-labelledby="import-title">
+        <h2 id="import-title">发送订阅</h2>
+        <p id="empty-tv-banner" class="banner hidden">电视还没有订阅：先发送一个订阅地址。</p>
+        <p class="muted">粘贴新的订阅地址。电视会先显示脱敏来源与导入预览，由本机确认后才保存。</p>
+        <form id="import-form" autocomplete="off">
+          <label class="field">
+            <span>订阅地址</span>
+            <input id="import-url" type="url" inputmode="url" maxlength="2048"
+                   placeholder="https://example.com/subscription.json" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>备注（可选）</span>
+            <input id="import-note" type="text" maxlength="80" placeholder="例如：备用订阅">
+          </label>
+          <div class="button-row">
+            <button id="btn-import" class="primary" type="submit">发送给电视</button>
+            <button id="btn-import-cancel" class="secondary hidden" type="button">取消等待</button>
+          </div>
+        </form>
+        <p id="import-status" class="status" role="status" aria-live="polite"></p>
+      </section>
+
+      <section id="content-tools" class="card" aria-labelledby="content-title">
+        <h2 id="content-title">内容管理</h2>
+        <p class="muted">直播、节目单、字幕和播放推送都会先送到电视预览，由电视本机确认后才会生效。</p>
+
+        <details class="tool" id="tool-live">
+          <summary>直播源</summary>
+          <form id="live-form" autocomplete="off">
+            <label class="field">
+              <span>名称（可选）</span>
+              <input id="live-name" type="text" maxlength="40" placeholder="例如：客厅直播">
+            </label>
+            <label class="field">
+              <span>直播源地址</span>
+              <input id="live-url" type="url" inputmode="url" maxlength="2048"
+                     placeholder="https://example.com/live/list.m3u" spellcheck="false">
+            </label>
+            <button id="btn-live" class="primary" type="submit">发送给电视预览</button>
+            <p id="live-status" class="status" role="status" aria-live="polite"></p>
+          </form>
+        </details>
+
+        <details class="tool" id="tool-epg">
+          <summary>节目单 EPG</summary>
+          <form id="epg-form" autocomplete="off">
+            <label class="field">
+              <span>名称（可选）</span>
+              <input id="epg-name" type="text" maxlength="40" placeholder="例如：一周节目单">
+            </label>
+            <label class="field">
+              <span>EPG 地址（XMLTV）</span>
+              <input id="epg-url" type="url" inputmode="url" maxlength="2048"
+                     placeholder="https://example.com/epg/guide.xml" spellcheck="false">
+            </label>
+            <button id="btn-epg" class="primary" type="submit">发送给电视预览</button>
+            <p id="epg-status" class="status" role="status" aria-live="polite"></p>
+          </form>
+        </details>
+
+        <details class="tool" id="tool-subtitle">
+          <summary>字幕</summary>
+          <form id="subtitle-form" autocomplete="off">
+            <label class="field">
+              <span>字幕文件（.srt / .ass / .ssa / .vtt，≤256KB）</span>
+              <input id="subtitle-file" type="file"
+                     accept=".srt,.ass,.ssa,.vtt,text/plain,application/x-subrip">
+            </label>
+            <label class="field">
+              <span>语言（可选）</span>
+              <select id="subtitle-language">
+                <option value="">未指定</option>
+                <option value="zh">中文</option>
+                <option value="en">English</option>
+                <option value="ja">日本語</option>
+              </select>
+            </label>
+            <p id="subtitle-file-status" class="status" role="status" aria-live="polite"></p>
+            <button id="btn-subtitle" class="primary" type="submit">发送字幕给电视</button>
+            <p id="subtitle-status" class="status" role="status" aria-live="polite"></p>
+          </form>
+        </details>
+
+        <details class="tool" id="tool-push">
+          <summary>播放推送</summary>
+          <form id="push-form" autocomplete="off">
+            <label class="field">
+              <span>影片/剧集标题</span>
+              <input id="push-title" type="text" maxlength="120" placeholder="例如：示例影片">
+            </label>
+            <label class="field">
+              <span>播放地址</span>
+              <input id="push-url" type="url" inputmode="url" maxlength="2048"
+                     placeholder="https://example.com/video/demo.mp4" spellcheck="false">
+            </label>
+            <label class="field">
+              <span>集名（可选）</span>
+              <input id="push-episode" type="text" maxlength="60" placeholder="例如：第 1 集">
+            </label>
+            <label class="field">
+              <span>起播位置（秒，可留空）</span>
+              <input id="push-position" type="number" inputmode="numeric" min="0" step="1"
+                     max="999999" placeholder="0">
+            </label>
+            <button id="btn-push" class="primary" type="submit">推送到电视（需确认）</button>
+            <p id="push-status" class="status" role="status" aria-live="polite"></p>
+          </form>
+        </details>
+      </section>
+
+      <section id="search-card" class="card" aria-labelledby="search-title">
+        <h2 id="search-title">搜索</h2>
+        <form id="search-form" autocomplete="off">
+          <label class="field">
+            <span>片名</span>
+            <input id="search-input" type="search" maxlength="80" enterkeyhint="search"
+                   placeholder="输入片名后搜索">
+          </label>
+          <button id="btn-search" class="primary" type="submit">搜索</button>
+        </form>
+        <p id="search-status" class="status" role="status" aria-live="polite"></p>
+      </section>
+
+      <section id="remote-card" class="card" aria-labelledby="remote-title">
+        <h2 id="remote-title">遥控</h2>
+        <p class="muted">长按方向键会连续移动，松手立即停止。断线后不会补发按键。</p>
+        <div class="dpad" role="group" aria-label="方向键">
+          <button class="dpad-btn up" data-action="direction" data-direction="up" aria-label="上">▲</button>
+          <button class="dpad-btn left" data-action="direction" data-direction="left" aria-label="左">◀</button>
+          <button class="dpad-btn ok" data-action="confirm" aria-label="确认">OK</button>
+          <button class="dpad-btn right" data-action="direction" data-direction="right" aria-label="右">▶</button>
+          <button class="dpad-btn down" data-action="direction" data-direction="down" aria-label="下">▼</button>
+        </div>
+        <div class="remote-grid">
+          <button class="remote-btn" data-action="back" aria-label="返回">返回</button>
+          <button id="btn-playpause" class="remote-btn" data-action="pause" aria-label="暂停或继续">暂停</button>
+          <button class="remote-btn" data-action="previousEpisode" aria-label="上一集">上一集</button>
+          <button class="remote-btn" data-action="nextEpisode" aria-label="下一集">下一集</button>
+          <button class="remote-btn" data-action="volumeDown" aria-label="音量减">音量 −</button>
+          <button class="remote-btn" data-action="volumeUp" aria-label="音量加">音量 +</button>
+        </div>
+        <p id="remote-status" class="status" role="status" aria-live="polite"></p>
+      </section>
+    </section>
+
+    <div id="toast" class="toast hidden" role="alert" aria-live="assertive"></div>
+    <p class="footnote">MisaTV 手机协助 · 页面不显示电视上的订阅原文、账号、历史或本地路径。</p>
+  </div>
+  <script src="assets/phone.js" defer></script>
+</body>
+</html>

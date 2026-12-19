@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// 播放器按键提示：点播 / 直播共用，按 H 或 F1 打开。
 ///

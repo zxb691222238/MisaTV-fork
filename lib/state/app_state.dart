@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart';
 
 import '../core/app_version.dart';
@@ -11,6 +11,7 @@ import '../core/net/app_http.dart';
 import '../core/net/proxy_config.dart';
 import '../core/net/proxy_runtime.dart';
 import '../core/net/url_utils.dart';
+import '../core/platform/system_notification_bridge.dart';
 import '../core/utils/json_utils.dart';
 import '../models/dav.dart';
 import '../models/drive_account.dart';
@@ -23,8 +24,21 @@ import '../models/user_data.dart';
 import '../models/vod.dart';
 import '../models/xunlei_account.dart';
 import '../services/backup_data.dart';
+import '../services/viewer/member_runtime.dart';
+import '../services/viewer/history_progress_applier.dart';
+import '../services/viewer/playback_target.dart';
+import '../services/viewer/progress_merge.dart';
+import '../services/viewer/progress_service.dart'
+    show BundleImportChannel, BundleImportOutcome;
+import '../services/viewer/legacy_sync_guard.dart';
+import '../models/viewer_identity.dart' show MediaTarget, ViewerId, ViewerKind;
 import '../services/config_parser.dart';
 import '../services/content_filter.dart';
+import '../services/matching/episode_normalizer.dart';
+import '../services/player/player_assistant_prefs.dart';
+import '../services/viewing/viewing_event_store.dart';
+import '../services/viewing_stats/viewing_stats.dart';
+import '../ui/widgets/follow_center/follow_center.dart';
 import '../services/danmaku/danmaku_service.dart';
 import '../services/danmaku/danmaku_settings.dart';
 import '../services/discover/discover_service.dart';
@@ -65,12 +79,15 @@ import '../services/search_service.dart';
 import '../services/source_circuit_breaker.dart';
 import '../services/source_service.dart';
 import '../services/spider_debug/spider_debug_service.dart';
+import '../ui/widgets/family_profiles/family_profiles.dart';
 import '../services/subtitle/subtitle_service.dart';
 import '../services/sync/history_sync.dart';
 import '../services/sync/profile_name_sync.dart';
 import '../services/sync/sync_bundle.dart';
 import '../services/sync/sync_device.dart';
+import '../services/download/download_settings.dart';
 import '../services/download/video_download_manager.dart';
+import '../services/playback/playback_in_use.dart';
 import '../services/torrent/download_manager.dart';
 import '../services/torrent/torrent_play.dart';
 import '../services/torrent/xunlei_cloud.dart';
@@ -139,6 +156,26 @@ class AppException implements Exception {
   String toString() => message;
 }
 
+class _AppPlaybackBinding {
+  _AppPlaybackBinding({
+    required this.session,
+    required this.target,
+    required this.seq,
+    required this.viewerId,
+    required this.historyKey,
+    required this.episodeToken,
+  });
+
+  final PlaybackSession session;
+  final MediaTarget target;
+  int seq;
+  final ViewerId viewerId;
+  final String historyKey;
+
+  /// 打开该会话时的线路/集名/集下标绑定：换集后的新绑定不得接收旧集迟到写入。
+  final String episodeToken;
+}
+
 class AppState extends ChangeNotifier {
   AppState({
     required this.store,
@@ -187,7 +224,17 @@ class AppState extends ChangeNotifier {
   final DownloadManager downloadManager = DownloadManager();
 
   /// 播放器「下载视频」的任务管理：记录持久化，支持暂停 / 继续 / 删除。
-  late final VideoDownloadManager videoDownloads = VideoDownloadManager(store);
+  ///
+  /// 成员、下载许可、在播占用都从这里实时取：异步下载/清理完成时复核，
+  /// 切档或儿童撤权后不会继续操作别人的文件。
+  late final VideoDownloadManager videoDownloads = VideoDownloadManager(
+    store,
+    settingsStore: DownloadSettingsStore(),
+    currentMemberIdProvider: () => activeViewerId.value,
+    allowsDownloadOperationProvider: (surface) =>
+        _activeFamilyMember?.allowDownloads ?? true,
+    inUsePathsProvider: () => PlaybackInUseRegistry.paths,
+  );
 
   /// 局域网同步服务：给其他设备提供同步包与「一起看」房间。
   late final LanServer lanServer = LanServer(
@@ -338,6 +385,154 @@ class AppState extends ChangeNotifier {
   bool ready = false;
   List<ConfigProfile> profiles = [];
 
+  /// 01C-3：成员运行时（默认成员 + 主/子窗口写入隔离）。
+  ViewerMemberRuntime? viewerRuntime;
+
+  /// 当前活动成员；旧用户默认进入默认成员，旧个人数据归默认成员。
+  ViewerId activeViewerId = ViewerId.defaultMember;
+
+  /// 诊断/选源按成员隔离使用的键（保持默认成员旧键名 'default' 兼容）。
+  String get activeMemberKey =>
+      activeViewerId.isDefaultMember ? 'default' : activeViewerId.value;
+
+  bool get isSecondaryViewerWindow => viewerRuntime?.secondaryWindow ?? false;
+
+  final Map<String, _AppPlaybackBinding> _playbackBindings = {};
+  int _playbackSessionSeq = 0;
+
+  int get _historyKeepLimit =>
+      playerSettings.historyLimit.clamp(30, 500).toInt();
+
+  /// 独立播放器窗口载荷生成时绑定成员与会话：之后主窗口切换成员也不改变
+  /// 这次子窗口播放的归属。
+  Future<({String sessionId, String viewerId})?>
+  prepareStandalonePlaybackBinding({
+    required VodDetail detail,
+    required SourceBean? site,
+    required String flag,
+    required int episodeIndex,
+    required String episodeName,
+    int totalEpisodes = 0,
+  }) async {
+    final runtime = viewerRuntime;
+    if (runtime == null) return null;
+    final owner = activeViewerId;
+    final key = '${detail.sourceKey}|${detail.id}';
+    final target = buildPlaybackTarget(
+      detail: detail,
+      site: site,
+      flag: flag,
+      episodeIndex: episodeIndex,
+      episodeName: episodeName,
+      profileId: activeProfileId,
+      totalEpisodes: totalEpisodes,
+    );
+    final sessionId =
+        'win-${DateTime.now().microsecondsSinceEpoch}-${++_playbackSessionSeq}';
+    final session = await runtime.prepareMainSession(
+      sessionId: sessionId,
+      viewerId: owner,
+      target: target,
+      historyKey: key,
+      meta: _historyTargetMeta(
+        detail: detail,
+        site: site,
+        flag: flag,
+        episodeIndex: episodeIndex,
+        episodeName: episodeName,
+      ),
+      explicitReplay: true,
+      authorizationRef: 'ui',
+    );
+    if (session == null) return null;
+    return (sessionId: sessionId, viewerId: owner.value);
+  }
+
+  Map<String, String> _historyTargetMeta({
+    required VodDetail detail,
+    required SourceBean? site,
+    required String flag,
+    required int episodeIndex,
+    required String episodeName,
+  }) => {
+    'name': detail.name,
+    'sourceName': site?.displayName ?? '',
+    'flag': flag,
+    'episodeName': episodeName,
+    'episodeIndex': '$episodeIndex',
+    if (detail.detailRequestId.isNotEmpty)
+      'detailRequestId': detail.detailRequestId,
+    if (detail.remarks.isNotEmpty) 'remarks': detail.remarks,
+  };
+
+  void _reloadActiveHistoryFromStore(ViewerId viewer) {
+    if (viewer != activeViewerId) return;
+    history = store.loadHistory()
+      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    notifyListeners();
+  }
+
+  /// 主窗口真实播放器的打开/进度保存：统一走成员会话校验 + 目标增量写入。
+  Future<bool> _recordPlaybackOpenViaRuntime({
+    required ViewerMemberRuntime runtime,
+    required ViewerId owner,
+    required MediaTarget target,
+    required HistoryItem item,
+    required String historyKey,
+    required Map<String, String> meta,
+    required String episodeToken,
+    String? sessionId,
+  }) async {
+    final sid =
+        sessionId ??
+        'main-${DateTime.now().microsecondsSinceEpoch}-${++_playbackSessionSeq}';
+    final session = await runtime.prepareMainSession(
+      sessionId: sid,
+      viewerId: owner,
+      target: target,
+      historyKey: historyKey,
+      meta: meta,
+      explicitReplay: true,
+      authorizationRef: 'ui',
+    );
+    if (session == null) return false;
+    final binding = _AppPlaybackBinding(
+      session: session,
+      target: target,
+      seq: 1,
+      viewerId: owner,
+      historyKey: historyKey,
+      episodeToken: episodeToken,
+    );
+    _playbackBindings[historyKey] = binding;
+    final event = PendingProgressEvent(
+      idempotencyId: 'm-${session.sessionId}-1',
+      sessionId: session.sessionId,
+      viewerId: session.viewerId,
+      target: session.target,
+      clearEpoch: session.clearEpoch,
+      recordGeneration: session.recordGeneration,
+      seq: 1,
+      positionMs: item.positionMs,
+      durationMs: item.durationMs,
+      sentAtMs: item.updatedAt,
+    );
+    final decision = await runtime.submitMainEvent(
+      session,
+      event,
+      fullItem: item,
+    );
+    if (decision.accepted || decision.reason == MergeReason.duplicateIgnored) {
+      _reloadActiveHistoryFromStore(owner);
+      return true;
+    }
+    AppLog.w(
+      'viewer',
+      '主窗口历史写入未接受：${decision.reason.name} ${decision.message ?? ''}',
+    );
+    return false;
+  }
+
   /// 订阅原文快照（每个档案最多 3 份，总量最多 12 份），回滚用。
   List<ConfigSnapshot> profileHistory = [];
   String? activeProfileId;
@@ -350,6 +545,10 @@ class AppState extends ChangeNotifier {
     _config = value;
     ProxyRules.current = ProxyRules.fromRules(value?.rules ?? const []);
   }
+
+  /// 测试用：直接注入订阅配置，不经过网络/档案解析。
+  @visibleForTesting
+  void debugSetConfig(SiteConfig? value) => _setConfig(value);
 
   /// 用户导入的 Kazumi 规则；启动时合并进 [config]。
   List<KazumiRule> kazumiRules = const [];
@@ -458,10 +657,28 @@ class AppState extends ChangeNotifier {
   /// 跳过片头片尾记录（键 `资源|集`；本集无记录时沿用资源最近一次设置）。
   Map<String, SkipRecord> skipSegments = {};
 
-  /// 上次选过的在线字幕（键 `资源|集` → `{p: providerId, i: id, n: 包内名}`）。
-  ///
-  /// 同一部片子再播时，命中就自动载入上次那条字幕，不用重搜、不用重下。
+  /// 按选择时间排列的字幕记忆。旧版无 mode 的记录为在线字幕 p/i/n。
   Map<String, Map<String, String>> subtitleChoices = {};
+
+  Map<String, String>? playerSubtitleChoiceFor(
+    String resource,
+    String episode,
+  ) {
+    final exact = subtitleChoices['$resource|$episode'];
+    if (exact != null && exact.isNotEmpty) return exact;
+    // 文件和在线字幕只适用于原集。资源 ID 本身可能含有分隔符。
+    for (final key in subtitleChoices.keys.toList().reversed) {
+      if (key.lastIndexOf('|') != resource.length ||
+          !key.startsWith(resource)) {
+        continue;
+      }
+      final choice = subtitleChoices[key]!;
+      if (const {'embedded', 'off', 'auto'}.contains(choice['mode'])) {
+        return choice;
+      }
+    }
+    return null;
+  }
 
   /// 取本集记录的上次选择（无则 null）。
   Map<String, String>? subtitleChoiceFor(String resource, String episode) {
@@ -481,13 +698,21 @@ class AppState extends ChangeNotifier {
     required String providerId,
     required String id,
     required String name,
-  }) async {
-    subtitleChoices['$resource|$episode'] = {
-      'p': providerId,
-      'i': id,
-      'n': name,
-    };
-    // 每资源最多留 40 集，避免无限增长。
+  }) => savePlayerSubtitleChoice(resource, episode, {
+    'p': providerId,
+    'i': id,
+    'n': name,
+  });
+
+  Future<void> savePlayerSubtitleChoice(
+    String resource,
+    String episode,
+    Map<String, String> choice,
+  ) async {
+    final key = '$resource|$episode';
+    subtitleChoices.remove(key);
+    subtitleChoices[key] = Map.of(choice);
+    // 总共保留最近的 200 条选择。
     if (subtitleChoices.length > 200) {
       final keys = subtitleChoices.keys.take(subtitleChoices.length - 200);
       for (final k in keys.toList()) {
@@ -806,6 +1031,24 @@ class AppState extends ChangeNotifier {
   Future<void> addLocalLive(LiveBean bean, {bool activate = true}) async {
     localLives = [
       ...localLives.where((e) => liveKeyOf(e) != liveKeyOf(bean)),
+      bean,
+    ];
+    await store.saveLocalLives(localLives);
+    if (activate) {
+      activeLiveKey = liveKeyOf(bean);
+      await store.setActiveLiveKey(activeLiveKey);
+    }
+    notifyListeners();
+  }
+
+  /// 手机协助等入口提交的本地直播源：同名按替换处理，避免出现两条同名线路。
+  ///
+  /// 只动本地列表，不改写订阅原文；是否替换由调用方在电视本机确认。
+  Future<void> upsertLocalLive(LiveBean bean, {bool activate = true}) async {
+    localLives = [
+      ...localLives.where(
+        (e) => e.name != bean.name && liveKeyOf(e) != liveKeyOf(bean),
+      ),
       bean,
     ];
     await store.saveLocalLives(localLives);
@@ -1156,6 +1399,13 @@ class AppState extends ChangeNotifier {
     showMovieQuotes = store.showMovieQuotes;
     rememberedWindowSize = store.loadWindowSize();
     eulaAccepted = store.eulaAccepted;
+    // 01C-3：显式创建/读取默认成员（幂等）；启动不切换已有活动成员。
+    // 独立播放器窗口作为子窗口：个人数据写入进入待处理队列，不覆盖共享偏好。
+    viewerRuntime = await ViewerMemberRuntime.bootstrap(
+      store,
+      secondaryWindow: playerWindow,
+    );
+    activeViewerId = viewerRuntime!.activeViewerId;
     favorites = store.loadFavorites()
       ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
     history = store.loadHistory()
@@ -1248,6 +1498,18 @@ class AppState extends ChangeNotifier {
       await _purgeUnusedJars();
     }
     ready = true;
+    if (const bool.fromEnvironment('MISA_NOTIFY_SMOKE')) {
+      // 原生通知端到端自检：只在显式 --dart-define 下执行，不影响正常启动。
+      unawaited(() async {
+        await Future<void>.delayed(const Duration(seconds: 3));
+        final shown = await SystemNotificationBridge.show(
+          id: 'smoke',
+          title: 'MisaTV 通知自检',
+          body: '合成测试通知（不会跳转）',
+        );
+        AppLog.i('notify', '原生通知自检 shown=$shown');
+      }());
+    }
     notifyListeners();
     AppLog.i(
       'state',
@@ -1255,6 +1517,278 @@ class AppState extends ChangeNotifier {
           '直播订阅=${activeLiveProfile?.name ?? '-'} 直播线路=${lives.length} '
           '收藏=${favorites.length} 历史=${history.length} jarReady=$jarReady',
     );
+  }
+
+  /// 创建一个成员：不复制默认成员数据，不自动授权。
+  Future<ViewerMemberRecord?> createViewerMember({
+    required String id,
+    required String displayName,
+    ViewerKind kind = ViewerKind.standard,
+    String avatarAssetKey = 'avatar_builtin_default',
+    int maxRating = 18,
+    bool allowDownloads = true,
+    bool allowSearch = true,
+  }) async {
+    final runtime = viewerRuntime;
+    if (runtime == null) return null;
+    return runtime.createMember(
+      id: id,
+      displayName: displayName,
+      kind: kind,
+      avatarAssetKey: avatarAssetKey,
+      maxRating: maxRating,
+      allowDownloads: allowDownloads,
+      allowSearch: allowSearch,
+    );
+  }
+
+  List<ViewerMemberRecord> get viewerMembers =>
+      viewerRuntime?.members ?? const <ViewerMemberRecord>[];
+
+  static const FamilyLimits _deviceFamilyLimits = (
+    maxRating: 18,
+    allowSearch: true,
+    allowDownloads: true,
+  );
+
+  FamilyMember? get _activeFamilyMember {
+    final record = activeViewerMember;
+    if (record == null) return null;
+    return (
+      id: record.id.value,
+      name: record.displayName,
+      avatarKey: record.avatarAssetKey,
+      child: record.kind == ViewerKind.child,
+      isDefault: record.isDefault,
+      maxRating: record.maxRating,
+      allowSearch: record.allowSearch,
+      allowDownloads: record.allowDownloads,
+    );
+  }
+
+  /// 当前档案是否受到比“默认全开”更严的限制。
+  bool get familyRestrictedActive {
+    final member = _activeFamilyMember;
+    if (member == null) return false;
+    return member.child ||
+        member.maxRating < familyRatingMax ||
+        !member.allowSearch ||
+        !member.allowDownloads;
+  }
+
+  /// 内容入口统一判定：先过内容过滤，再过档案分级/搜索/下载限制。
+  ///
+  /// 目前主工程没有可信年龄分级来源，受限档案按“未知分级不可见”处理；
+  /// 默认成人档案（18/允许搜索/允许下载）保持原有完整列表。
+  bool familyAllowsFavorite(FavoriteItem item) => familyAllowsVod(
+    VodItem(
+      id: item.vodId,
+      name: item.name,
+      pic: item.pic,
+      remarks: item.remarks,
+      year: item.year,
+      type: item.type,
+      sourceKey: item.sourceKey,
+      sourceName: item.sourceName,
+    ),
+    surface: 'favorite',
+  );
+
+  bool familyAllowsHistory(HistoryItem item) => familyAllowsVod(
+    VodItem(
+      id: item.vodId,
+      name: item.name,
+      pic: item.pic,
+      remarks: item.remarks,
+      sourceKey: item.sourceKey,
+      sourceName: item.sourceName,
+    ),
+    surface: 'history',
+  );
+
+  /// 儿童明确许可：由家长验证后按“档案+订阅+稳定作品”三元组放宽未知分级。
+  /// 与 C 的页面共用同一存储键与格式。
+  static const String kFamilyAllowanceStoreKey =
+      'kniephos.family.allowances.v1';
+  String? _allowanceRawCache;
+  FamilyAllowanceBook _allowanceBookCache = FamilyAllowanceBook.empty();
+
+  FamilyAllowanceBook get familyAllowances {
+    final raw = store.readRawMeta(kFamilyAllowanceStoreKey);
+    if (raw == _allowanceRawCache) return _allowanceBookCache;
+    _allowanceRawCache = raw;
+    if (raw == null || raw.trim().isEmpty) {
+      _allowanceBookCache = FamilyAllowanceBook.empty();
+      return _allowanceBookCache;
+    }
+    try {
+      _allowanceBookCache =
+          FamilyAllowanceBook.tryFromJson(jsonDecode(raw)) ??
+          FamilyAllowanceBook.empty();
+    } catch (_) {
+      _allowanceBookCache = FamilyAllowanceBook.empty();
+    }
+    return _allowanceBookCache;
+  }
+
+  /// 稳定作品标识（许可、通知、统计共用；不含链接）。
+  static String workKeyForVod(VodItem item) => '${item.sourceKey}|${item.id}';
+
+  /// 许可写入/撤回后刷新可见性与搜索建议缓存。
+  void refreshFamilyVisibility() {
+    _allowanceRawCache = null;
+    notifyListeners();
+  }
+
+  bool familyAllowsVod(VodItem item, {required String surface}) {
+    final member = _activeFamilyMember;
+    if (member == null) return true;
+    if (!familyRestrictedActive) {
+      return !contentFilter.blocksVod(item);
+    }
+    final blocked = contentFilter.blocksVod(item);
+    final approved = familyAllowances.allows(
+      memberId: member.id,
+      profileId: activeProfileId ?? '',
+      workId: workKeyForVod(item),
+    );
+    final verdict = familyContentVerdict(
+      member: member,
+      device: _deviceFamilyLimits,
+      surface: surface,
+      blockedByFilter: blocked,
+      rating: null,
+      guardianApproved: approved,
+    );
+    return verdict == FamilyContentVerdict.allowed ||
+        verdict == FamilyContentVerdict.guardianApproved;
+  }
+
+  /// 媒体库/服务器播放入口的范围授权；C 页面的成员可见性在打开前也会筛选。
+  ///
+  /// 拒绝伪造的空范围、未知服务器和未绑定服务器用户；本地媒体库要求至少
+  /// 有一个已授权目录。真实目录/服务器条目的细粒度校验由 C 的适配器回填。
+  bool allowsPersistentScope({
+    required String scopeKind,
+    required String mediaScopeId,
+    required String workId,
+    required String resourceRef,
+  }) {
+    if (resourceRef.trim().isEmpty || mediaScopeId.trim().isEmpty) {
+      return false;
+    }
+    if (scopeKind == 'mediaLibrary') {
+      return localMedia.dirs.isNotEmpty;
+    }
+    if (scopeKind == 'mediaServer') {
+      return mediaServers.servers.any(
+        (server) =>
+            server.id == mediaScopeId && server.userId.trim().isNotEmpty,
+      );
+    }
+    return false;
+  }
+
+  /// 当前档案可见的收藏（普通、沉浸、TV 计数与列表共用同一判定）。
+  List<FavoriteItem> get visibleFavorites =>
+      favorites.where(familyAllowsFavorite).toList(growable: false);
+
+  /// 当前档案可见的历史。
+  List<HistoryItem> get visibleHistory =>
+      history.where(familyAllowsHistory).toList(growable: false);
+
+  /// 当前档案可见的收藏更新数（受限内容不计数）。
+  int get visibleFavoriteUpdateCount =>
+      visibleFavorites.where((f) => f.hasUpdate).length;
+
+  ViewerMemberRecord? get activeViewerMember =>
+      viewerRuntime?.memberById(activeViewerId);
+
+  Future<bool> updateViewerMember(ViewerMemberRecord record) async {
+    final runtime = viewerRuntime;
+    if (runtime == null) return false;
+    final ok = await runtime.updateMember(record);
+    if (ok) notifyListeners();
+    return ok;
+  }
+
+  /// 切换活动成员：页面与个人数据读写跟随当前成员（不触碰设备级订阅/凭据）。
+  Future<bool> switchViewerMember(ViewerId id) async {
+    final runtime = viewerRuntime;
+    if (runtime == null) return false;
+    final ok = await runtime.switchActiveMember(id);
+    if (!ok) return false;
+    // 切档立即让所有进行中的收藏/追更检查失效，切回原档案也不复活旧结果。
+    _favoriteCheckGen++;
+    favoriteChecking = false;
+    activeViewerId = id;
+    await reloadUserDataFromStore();
+    return true;
+  }
+
+  /// 成员同步包导入入口（设置/同步适配层调用）：按成员归属校验后落盘。
+  Future<BundleImportOutcome?> importViewerSyncBundle({
+    required ViewerSyncBundle bundle,
+    required ViewerId localViewerId,
+    required bool pairedExplicitly,
+    ViewerPairingRegistry? pairings,
+    String? localDeviceId,
+    String? remoteDeviceId,
+    BundleImportChannel channel = BundleImportChannel.localRestore,
+  }) async {
+    final runtime = viewerRuntime;
+    if (runtime == null) return null;
+    final outcome = await runtime.importSyncBundle(
+      bundle: bundle,
+      localViewerId: localViewerId,
+      pairedExplicitly: pairedExplicitly,
+      pairings: pairings,
+      localDeviceId: localDeviceId,
+      remoteDeviceId: remoteDeviceId,
+      channel: channel,
+    );
+    if (outcome.applied) {
+      await reloadUserDataFromStore();
+    }
+    return outcome;
+  }
+
+  /// 主窗口处理子窗口待确认事件/个人数据队列（串行、幂等、确认后清除）。
+  Future<void> syncChildViewerEvents() async {
+    final runtime = viewerRuntime;
+    if (runtime == null || runtime.secondaryWindow) return;
+    final outcome = await runtime.processPending();
+    if (outcome.personalApplied > 0 ||
+        outcome.accepted > 0 ||
+        outcome.ignored > 0) {
+      await reloadUserDataFromStore();
+    }
+  }
+
+  /// 主窗口收到子窗口 sync/closed 通知后的统一入口：先落盘子窗口队列再重载。
+  Future<void> handleChildWindowSync() async {
+    await syncChildViewerEvents();
+    await reloadUserDataFromStore();
+  }
+
+  /// 独立播放器窗口关闭前：请求主窗口确认，有限等待队列清空。
+  Future<void> flushSecondaryViewerEvents({
+    Duration timeout = const Duration(seconds: 2),
+  }) async {
+    final runtime = viewerRuntime;
+    if (runtime == null || !runtime.secondaryWindow) return;
+    try {
+      await runtime.notifyMain?.call();
+    } catch (_) {}
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      await runtime.reloadRuntime();
+      if (runtime.personalQueue.isEmpty &&
+          runtime.storage.pendingQueue.isEmpty) {
+        return;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
   }
 
   /// 独立播放器窗口关闭后，把另一个引擎写回的历史与设置重新读进主窗口。
@@ -1452,6 +1986,43 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  bool isFavoriteSite(String key) =>
+      activeProfileId != null &&
+      store.siteFavorites(activeProfileId!).contains(key);
+
+  Future<void> toggleFavoriteSite(String profileId, String key) async {
+    final keys = store.siteFavorites(profileId).toSet();
+    if (!keys.remove(key)) keys.add(key);
+    await store.saveSiteFavorites(profileId, keys.toList());
+    notifyListeners();
+  }
+
+  // 只在打开收藏夹时解析有收藏的订阅，不请求尚未加载的子仓。
+  Iterable<({ConfigProfile profile, SourceBean site})> favoriteSites() sync* {
+    for (final profile in vodProfiles) {
+      final keys = store.siteFavorites(profile.id).toSet();
+      if (keys.isEmpty || profile.isLazy) continue;
+      SiteConfig? source;
+      try {
+        source = profile.id == activeProfileId
+            ? config
+            : ConfigParser.parse(
+                profile.rawJson,
+                baseUrl: profile.resolveBaseUrl,
+                jarReady: jarReady,
+              ).config;
+      } catch (_) {
+        continue;
+      }
+      for (final site in source?.sites ?? const <SourceBean>[]) {
+        if (keys.contains(site.key) &&
+            !profile.deletedSiteKeys.contains(site.key)) {
+          yield (profile: profile, site: site);
+        }
+      }
+    }
+  }
+
   Future<void> setActiveSite(String key) async {
     activeSiteKey = key;
     await store.setActiveSiteKey(key);
@@ -1516,22 +2087,7 @@ class AppState extends ChangeNotifier {
   ///   且它的 md5 与摘要文件完全一致。
   ///
   /// 除了 `.js.md5`，也兼容 `.js.md5?x=1` 这种带查询串的写法。
-  static String? _catJsMd5Target(String url) {
-    final trimmed = url.trim();
-    final lower = trimmed.toLowerCase();
-    // 必须是 http(s)，且路径以 .js.md5 结尾（查询串 / 片段允许存在）。
-    if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
-      return null;
-    }
-    final uri = Uri.tryParse(trimmed);
-    if (uri == null) return null;
-    final path = uri.path.toLowerCase();
-    if (!path.endsWith('.js.md5')) return null;
-    // 去掉末尾的 `.md5`，保留原始大小写与查询串。
-    final cut = trimmed.toLowerCase().lastIndexOf('.md5');
-    if (cut < 0) return null;
-    return trimmed.substring(0, cut) + trimmed.substring(cut + 4);
-  }
+  static String? _catJsMd5Target(String url) => catVodScriptUrl(url);
 
   Future<
     ({String text, String url, String baseUrl, String name, bool nameIsCustom})
@@ -1607,7 +2163,7 @@ class AppState extends ChangeNotifier {
     final raw = res.body;
     _ensureTextResponse(raw, res.contentType);
     // 有的订阅把 JSON 包成 base64 / CBC 密文，先解一层再判断形态。
-    final body = ConfigParser.decodePayload(raw);
+    final body = ConfigParser.decodeUrlSubscription(raw, trimmed);
     if (_looksLikeLiveList(body)) {
       // 直播列表不是 TVBox 配置：包成只含 live 的配置，直播页即可直接使用。
       final label = custom
@@ -1991,7 +2547,7 @@ class AppState extends ChangeNotifier {
       final res = await _fetchSubscription(url);
       final raw = res.body;
       _ensureTextResponse(raw, res.contentType);
-      final body = ConfigParser.decodePayload(raw);
+      final body = ConfigParser.decodeUrlSubscription(raw, url);
       if (_looksLikeLiveList(body)) {
         final liveJson = jsonEncode({
           'lives': [
@@ -2325,6 +2881,8 @@ class AppState extends ChangeNotifier {
     // 点播：纯直播订阅（M3U / TXT / 只有 lives 的 JSON）不碰点播档案。
     if (!liveOnly && (activate || activeProfileId == profile.id)) {
       activeProfileId = profile.id;
+      _favoriteCheckGen++;
+      favoriteChecking = false;
       _setConfig(effective);
       _syncGlobalJar();
       if (!(config?.sites.any((s) => s.key == activeSiteKey) ?? false)) {
@@ -2544,6 +3102,8 @@ class AppState extends ChangeNotifier {
         return;
       }
       activeProfileId = id;
+      _favoriteCheckGen++;
+      favoriteChecking = false;
       _loadActiveConfig();
       _syncGlobalJar();
       await store.setActiveProfileId(activeProfileId);
@@ -2830,6 +3390,8 @@ class AppState extends ChangeNotifier {
       return;
     }
     activeProfileId = id;
+    _favoriteCheckGen++;
+    favoriteChecking = false;
     await store.setActiveProfileId(id);
     _loadActiveConfig();
     await store.setActiveSiteKey(activeSiteKey);
@@ -3692,6 +4254,9 @@ class AppState extends ChangeNotifier {
     // 会随着旧备份一起回来。
     'historyTombstones': historyTombstones.toJson(),
     'searchHistory': searchHistory,
+    // 追剧状态随当前成员备份；旧版应用忽略该字段。
+    'followBooks': store.readFollowBooksDocRaw() ?? '',
+    'viewingEvents': store.readViewingEventsRaw() ?? '',
     'playerSettings': playerSettings.toJson(),
     'proxy': proxy.toJson(),
     'driveAccounts': driveAccounts.values.map((e) => e.toJson()).toList(),
@@ -3717,7 +4282,14 @@ class AppState extends ChangeNotifier {
   };
 
   /// 还原备份（原生备份或旧版 Win-Box 备份，由 [BackupData.parse] 归一）。
+  ///
+  /// 写入按事务处理：任一偏好写入返回 false 或抛错时回滚已经写入的键与
+  /// 内存状态，并抛出异常让调用方（普通/沉浸导入流程）明确提示失败，
+  /// 不把部分写入当作成功。未提供的字段保持原值。
   Future<void> restoreBackupData(Map<String, dynamic> data) async {
+    final rollback = _BackupRollbackState.capture(this);
+    final rollbackKeys = _backupRestoreStorageKeys(store);
+    final rollbackRaw = store.snapshotKeys(rollbackKeys);
     final incomingProfiles = <ConfigProfile>[];
     if (data['profiles'] is List) {
       for (final item in data['profiles'] as List) {
@@ -3915,39 +4487,88 @@ class AppState extends ChangeNotifier {
 
     _syncGlobalJar();
     _syncDriveTokens();
-    await _persistProfiles();
-    await store.setActiveProfileId(activeProfileId);
-    await store.setActiveSiteKey(activeSiteKey);
-    await store.setActiveLiveProfileId(activeLiveProfileId);
-    await store.setActiveLiveKey(activeLiveKey);
-    await store.saveFavorites(favorites);
-    await store.saveHistory(history);
-    await store.saveSearchHistory(searchHistory);
-    await store.savePlayerSettings(playerSettings);
-    await store.setProxyJson(proxy.toJsonString());
-    await ProxyRuntime.instance.apply(proxy);
-    await sourceService.jar.resetForNetworkChange();
-    await store.saveDriveAccounts(driveAccounts);
-    await store.saveLocalLives(localLives);
-    await store.setAssrtToken(assrtToken);
-    await store.setCustomSubtitleApis(customSubtitleApis);
-    LiveUaPolicy.current = liveUaPolicy;
-    await store.saveLiveUaPolicyJson(liveUaPolicy.toJsonString());
-    await store.saveDanmakuSettingsJson(danmakuSettings.toJsonString());
-    await store.saveContentFilterJson(contentFilter.toJsonString());
-    await store.saveKazumiRules([for (final rule in kazumiRules) rule.raw]);
-    await store.setThemeMode(switch (themeMode) {
-      ThemeMode.light => 'light',
-      ThemeMode.dark => 'dark',
-      _ => 'system',
-    });
-    await store.setAccentIndex(accentIndex);
-    await store.setNavBarSize(navBarSize);
-    await store.setNavBarAutoHide(navBarAutoHide);
-    await store.setHomeColumns(homeColumns);
-    await store.setHomeBrowseMode(homeBrowseMode);
-    await store.setLiveLayoutMode(liveLayoutMode);
-    await store.setShowMovieQuotes(showMovieQuotes);
+    final rawFollowBooks = (data['followBooks'] ?? '').toString();
+    final rawViewingEvents = (data['viewingEvents'] ?? '').toString();
+    final writes = <String, Future<bool> Function()>{
+      'profiles': () => store.saveProfiles(profiles),
+      'activeProfile': () => store.setActiveProfileId(activeProfileId),
+      'activeSite': () => store.setActiveSiteKey(activeSiteKey),
+      'activeLiveProfile': () =>
+          store.setActiveLiveProfileId(activeLiveProfileId),
+      'activeLiveKey': () => store.setActiveLiveKey(activeLiveKey),
+      'favorites': () => store.saveFavorites(favorites),
+      'history': () => store.saveHistory(history),
+      'historyTombstones': () => store.saveHistoryTombstones(historyTombstones),
+      'searchHistory': () => store.saveSearchHistory(searchHistory),
+      if (rawFollowBooks.isNotEmpty)
+        'followBooks': () => store.writeFollowBooksDocRaw(rawFollowBooks),
+      if (rawViewingEvents.isNotEmpty)
+        'viewingEvents': () => store.writeViewingEventsRaw(rawViewingEvents),
+      'playerSettings': () => store.savePlayerSettings(playerSettings),
+      'proxy': () => store.setProxyJson(proxy.toJsonString()),
+      'driveAccounts': () => store.saveDriveAccounts(driveAccounts),
+      'localLives': () => store.saveLocalLives(localLives),
+      'assrtToken': () => store.setAssrtToken(assrtToken),
+      'customSubtitleApis': () =>
+          store.setCustomSubtitleApis(customSubtitleApis),
+      'liveUaPolicy': () =>
+          store.saveLiveUaPolicyJson(liveUaPolicy.toJsonString()),
+      'danmakuSettings': () =>
+          store.saveDanmakuSettingsJson(danmakuSettings.toJsonString()),
+      'contentFilter': () =>
+          store.saveContentFilterJson(contentFilter.toJsonString()),
+      'kazumiRules': () =>
+          store.saveKazumiRules([for (final rule in kazumiRules) rule.raw]),
+      'themeMode': () => store.setThemeMode(switch (themeMode) {
+        ThemeMode.light => 'light',
+        ThemeMode.dark => 'dark',
+        _ => 'system',
+      }),
+      'accentIndex': () => store.setAccentIndex(accentIndex),
+      'navBarSize': () => store.setNavBarSize(navBarSize),
+      'navBarAutoHide': () => store.setNavBarAutoHide(navBarAutoHide),
+      'homeColumns': () => store.setHomeColumns(homeColumns),
+      'homeBrowseMode': () => store.setHomeBrowseMode(homeBrowseMode),
+      'liveLayoutMode': () => store.setLiveLayoutMode(liveLayoutMode),
+      'showMovieQuotes': () => store.setShowMovieQuotes(showMovieQuotes),
+    };
+    String? failedStep;
+    try {
+      for (final entry in writes.entries) {
+        final ok = await entry.value();
+        if (!ok) {
+          failedStep = entry.key;
+          break;
+        }
+      }
+      if (failedStep == null) {
+        await ProxyRuntime.instance.apply(proxy);
+        await sourceService.jar.resetForNetworkChange();
+        LiveUaPolicy.current = liveUaPolicy;
+      }
+    } catch (e) {
+      failedStep = e.toString();
+    }
+    if (failedStep != null) {
+      final rolledBack = await store.restoreSnapshot(rollbackRaw, rollbackKeys);
+      rollback.restore(this);
+      try {
+        await ProxyRuntime.instance.apply(proxy);
+      } catch (_) {}
+      LiveUaPolicy.current = liveUaPolicy;
+      sourceService.js.setWorkerCount(playerSettings.jsWorkerPool ? 3 : 1);
+      sourceService.jar.setKeepHostsWarm(playerSettings.keepSpiderHosts);
+      sourceService.jar.setServePoolSize(playerSettings.spiderPoolSize);
+      _loadActiveConfig();
+      _loadActiveLiveConfig();
+      _syncDriveTokens();
+      notifyListeners();
+      throw StateError(
+        rolledBack
+            ? '写入偏好失败（$failedStep），已恢复导入前状态'
+            : '写入偏好失败（$failedStep），且回滚未完全成功',
+      );
+    }
     await _purgeUnusedJars();
     notifyListeners();
   }
@@ -4114,6 +4735,14 @@ class AppState extends ChangeNotifier {
   /// 收藏更新检测进行中（收藏页据此显示进度）。
   bool favoriteChecking = false;
   int _lastFavoriteCheckAt = 0;
+  String _lastFavoriteCheckScope = '';
+
+  /// 收藏检查代次：切档案/订阅或重新发起检查时递增，旧请求的结果直接丢弃。
+  int _favoriteCheckGen = 0;
+
+  /// 当前收藏检查绑定的存储作用域（成员 + 订阅）。
+  String get _favoriteScopeKey =>
+      '${store.viewerScope ?? ''}|${activeProfileId ?? ''}';
 
   int get favoriteUpdateCount => favorites.where((f) => f.hasUpdate).length;
 
@@ -4136,24 +4765,45 @@ class AppState extends ChangeNotifier {
   /// 首次检查只记录基线；之后指纹变化才标记 [FavoriteItem.hasUpdate]。
   /// 默认 30 分钟内不重复检查，[force] 用于页面上的手动刷新。
   Future<int> checkFavoriteUpdates({bool force = false}) async {
-    if (favoriteChecking || favorites.isEmpty) return 0;
+    final scope = _favoriteScopeKey;
+    if (favoriteChecking) {
+      // 旧检查还在跑但作用域已变：让旧结果失效，允许新档案立即检查。
+      if (_lastFavoriteCheckScope == scope) return 0;
+      _favoriteCheckGen++;
+    }
+    if (favorites.isEmpty) return 0;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (!force &&
+        _lastFavoriteCheckScope == scope &&
         now - _lastFavoriteCheckAt <
             const Duration(minutes: 30).inMilliseconds) {
       return 0;
     }
+    final gen = ++_favoriteCheckGen;
+    _lastFavoriteCheckScope = scope;
     favoriteChecking = true;
     notifyListeners();
+    // 任务开始时绑定归属：之后每次 await 都按这份归属校验，切档/切订阅即失效。
+    final ownerViewer = activeViewerId;
+    final ownerSubscription = activeProfileId ?? '';
+    // 04B：更新判断改用 B 的剧集基线；旧签名继续落库做兼容展示。
+    var followBook = _loadFollowBookFor(ownerViewer, ownerSubscription);
+    var followBookDirty = false;
     final sw = Stopwatch()..start();
     final list = List<FavoriteItem>.of(favorites);
     final sites = <String, SourceBean>{
       for (final site in config?.sites ?? const <SourceBean>[]) site.key: site,
     };
+    bool stale() =>
+        gen != _favoriteCheckGen ||
+        _favoriteScopeKey != scope ||
+        activeViewerId.value != ownerViewer.value ||
+        (activeProfileId ?? '') != ownerSubscription;
     var cursor = 0;
     var found = 0;
     Future<void> worker() async {
       while (cursor < list.length) {
+        if (stale()) return;
         final index = cursor++;
         final fav = list[index];
         final site = sites[fav.sourceKey];
@@ -4167,12 +4817,35 @@ class AppState extends ChangeNotifier {
           final detail = await sourceService
               .detail(site, fav.vodId)
               .timeout(const Duration(seconds: 20));
-          if (detail == null) continue;
+          if (stale() || detail == null) continue;
           final signature = favoriteSignature(detail);
           if (signature.isEmpty) continue;
+          // B 的基线只看可信、可看、正片；首次只建基线不算新增。
+          var added = false;
+          if (!followBookCorrupt) {
+            final workId = playbackWorkKey(
+              subscriptionKey: ownerSubscription,
+              sourceKey: fav.sourceKey,
+              vodId: fav.vodId,
+            );
+            final followWork = _followWorkForDetail(workId, fav, detail);
+            final scan = scanFollowUpdates(
+              book: followBook,
+              work: followWork,
+              now: DateTime.now(),
+            );
+            followBook = scan.book;
+            followBookDirty = true;
+            added = scan.added.isNotEmpty;
+            // 成功详情才更新目录缓存；超时/空详情不会抹掉已知剧集。
+            _rememberFollowCatalog(ownerViewer, workId, followWork);
+          }
+          // FollowBook 不可用时退回旧签名比较，至少保持原有更新提醒。
           final changed =
-              fav.updateSignature.isNotEmpty &&
-              signature != fav.updateSignature;
+              !followBookCorrupt && added ||
+              (followBookCorrupt &&
+                  fav.updateSignature.isNotEmpty &&
+                  signature != fav.updateSignature);
           if (changed) found++;
           list[index] = fav.withUpdateCheck(
             signature: signature,
@@ -4191,9 +4864,49 @@ class AppState extends ChangeNotifier {
 
     final workers = list.length < 3 ? list.length : 3;
     await Future.wait([for (var i = 0; i < workers; i++) worker()]);
-    // 只回填仍在收藏里的条目：检查期间被取消收藏的不能复活。
+    if (stale()) {
+      // 检查期间切了成员/订阅：旧结果不得写入新作用域，也不得占用新档案的节流时间。
+      if (gen == _favoriteCheckGen) favoriteChecking = false;
+      notifyListeners();
+      AppLog.i('favorite', '更新检查丢弃：作用域已变化 gen=$gen');
+      return 0;
+    }
+    // 只回填仍在收藏里的条目的“更新字段”：检查期间的改名、备注、分组与删除
+    // 都保留当前值，旧快照不能整条覆盖。
+    if (followBookDirty && !followBookCorrupt) {
+      // 提交前按原归属重读最新 book，做有范围合并；期间的分组/退订/改名不被覆盖。
+      final latest = _loadFollowBookFor(ownerViewer, ownerSubscription);
+      if (!followBookCorrupt) {
+        final merged = latest.merge(followBook);
+        final wrote = await store.writeFollowBookRawForViewer(
+          ownerViewer,
+          ownerSubscription,
+          jsonEncode(merged.toJson()),
+        );
+        if (!wrote) {
+          AppLog.i(
+            'favorite',
+            'FollowBook 提交失败，保留旧数据 owner=${ownerViewer.value}|$ownerSubscription',
+          );
+        }
+      }
+    }
+    if (stale()) {
+      if (gen == _favoriteCheckGen) favoriteChecking = false;
+      notifyListeners();
+      AppLog.i('favorite', '更新检查在写入前失效，结果丢弃 gen=$gen');
+      return 0;
+    }
     final checked = {for (final f in list) f.key: f};
-    favorites = favorites.map((f) => checked[f.key] ?? f).toList();
+    favorites = favorites.map((f) {
+      final hit = checked[f.key];
+      if (hit == null) return f;
+      return f.withUpdateCheck(
+        signature: hit.updateSignature,
+        hasUpdate: hit.hasUpdate,
+        updateNote: hit.updateNote,
+      );
+    }).toList();
     _lastFavoriteCheckAt = now;
     favoriteChecking = false;
     await store.saveFavorites(favorites);
@@ -4203,6 +4916,470 @@ class AppState extends ChangeNotifier {
       '更新检查完成 共=${list.length} 新增更新=$found ${sw.elapsedMilliseconds}ms force=$force',
     );
     return found;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 04B 追剧中心宿主适配：FollowBook 持久化、作品快照与观看状态共用
+  // ---------------------------------------------------------------------------
+
+  /// 追剧作用域 = 成员 + 当前订阅；FollowBook 与作品快照都按它隔离。
+  String get followScope => '${activeViewerId.value}|${activeProfileId ?? ''}';
+
+  /// 当前订阅的 FollowBook 损坏：加载失败时保留原文并拒绝覆盖。
+  bool followBookCorrupt = false;
+
+  /// 读取当前成员+订阅的 FollowBook；损坏时返回空书但标记并保留原文。
+  FollowBook loadFollowBook() =>
+      _loadFollowBookFor(activeViewerId, activeProfileId ?? '');
+
+  /// 显式绑定成员+订阅读取：异步检查任务在切档后仍读原归属。
+  FollowBook _loadFollowBookFor(
+    ViewerId viewer,
+    String subscriptionId, {
+    bool markCorrupt = true,
+  }) {
+    if (markCorrupt) followBookCorrupt = false;
+    final docRaw = store.readFollowBooksDocRawForViewer(viewer);
+    if (docRaw == null || docRaw.isEmpty) return FollowBook.empty();
+    try {
+      final decoded = jsonDecode(docRaw);
+      if (decoded is! Map) throw const FormatException('not an object');
+      final raw = decoded[subscriptionId];
+      if (raw is! String || raw.isEmpty) return FollowBook.empty();
+      final payload = jsonDecode(raw);
+      if (payload is! Map) throw const FormatException('bad payload');
+      return FollowBook.fromJson(Map<String, dynamic>.from(payload));
+    } catch (_) {
+      if (markCorrupt) followBookCorrupt = true;
+      AppLog.i(
+        'follow',
+        'FollowBook 损坏，保留原文并拒绝覆盖 scope=${viewer.value}|$subscriptionId',
+      );
+      return FollowBook.empty();
+    }
+  }
+
+  /// 播放器按会话绑定读取偏好（自动标已看等），不扰动页面级损坏标记。
+  FollowBook followBookForSession(ViewerId viewer, String subscriptionId) =>
+      _loadFollowBookFor(viewer, subscriptionId, markCorrupt: false);
+
+  /// 年度统计：按成员读取/追加去重后的观看事件。
+  List<ViewingEvent> loadViewingEventsForViewer(ViewerId viewer) =>
+      ViewingEventStore(store, viewerId: viewer).load();
+
+  Future<bool> recordViewingEvents(
+    ViewerId viewer,
+    Iterable<ViewingEvent> events,
+  ) async {
+    final ok = await ViewingEventStore(store, viewerId: viewer).append(events);
+    if (ok) notifyListeners();
+    return ok;
+  }
+
+  /// 保存当前成员+订阅的 FollowBook；损坏原文不会被静默覆盖。
+  Future<bool> persistFollowBook(FollowBook book) async {
+    if (followBookCorrupt) return false;
+    final ok = await store.writeFollowBookRaw(
+      activeProfileId ?? '',
+      jsonEncode(book.toJson()),
+    );
+    if (ok) notifyListeners();
+    return ok;
+  }
+
+  /// 把当前收藏 + 观看状态 + 历史归一成 B 需要的不可变作品快照。
+  ///
+  /// 先过滤档案权限；剧集身份只来自本订阅+来源+作品的观看状态键，
+  /// 不在刷新时对所有收藏强行拉详情。历史只补一条同集进度，不冒充可信集数。
+  List<FollowWork> buildFollowWorks() {
+    final subscriptionId = activeProfileId ?? '';
+    final watch = EpisodeWatchStateStore(
+      store,
+      viewerId: activeViewerId,
+    ).load();
+    final historyByWork = <String, HistoryItem>{};
+    for (final item in history) {
+      if (item.vodId.isEmpty) continue;
+      final workId = playbackWorkKey(
+        subscriptionKey: subscriptionId,
+        sourceKey: item.sourceKey,
+        vodId: item.vodId,
+      );
+      final prev = historyByWork[workId];
+      if (prev == null || item.updatedAt > prev.updatedAt) {
+        historyByWork[workId] = item;
+      }
+    }
+    final works = <FollowWork>[];
+    for (final fav in favorites) {
+      if (!familyAllowsFavorite(fav)) continue;
+      final workId = playbackWorkKey(
+        subscriptionKey: subscriptionId,
+        sourceKey: fav.sourceKey,
+        vodId: fav.vodId,
+      );
+      final episodes = <FollowEpisode>[];
+      final seen = <String>{};
+      final tokenSeen = <String>{};
+      final catalog = _followCatalogFor(activeViewerId, workId);
+      final catalogByToken = <String, Map<String, dynamic>>{
+        for (final entry in catalog) entry['id'].toString(): entry,
+      };
+      final watchByToken = <String, EpisodeWatchRecord>{};
+      for (final record in watch.values) {
+        final token = _followEpisodeTokenOfKey(workId, record.key);
+        if (token != null) watchByToken[token] = record;
+      }
+      for (final record in watch.values) {
+        if (!record.key.startsWith('$workId|')) continue;
+        final token = _followEpisodeTokenOfKey(workId, record.key);
+        final episode = _followEpisodeFromWatchRecord(
+          workId,
+          record,
+          catalogLabel: token == null
+              ? null
+              : catalogByToken[token]?['label']?.toString(),
+        );
+        if (episode == null || !seen.add(episode.id)) continue;
+        if (token != null) tokenSeen.add(token);
+        episodes.add(episode);
+      }
+      final last = historyByWork[workId];
+      if (last != null && last.episodeName.trim().isNotEmpty) {
+        final key = episodeStateKeyFor(
+          workKey: workId,
+          episodeName: last.episodeName,
+          episodeIndex: last.episodeIndex,
+          versionId: 'unknown',
+        );
+        if (seen.add(key)) {
+          final info = normalizeEpisodeInfo(last.episodeName);
+          final token = _followEpisodeTokenOfKey(workId, key);
+          if (token != null) tokenSeen.add(token);
+          episodes.add((
+            id: key,
+            label: last.episodeName.trim(),
+            order: info.episode,
+            regular: !info.isSpecial && info.dateOrdinal == null,
+            trusted:
+                info.episode != null ||
+                info.isSpecial ||
+                info.dateOrdinal != null,
+            available: true,
+            watched: null,
+            positionMs: last.positionMs,
+            durationMs: last.durationMs,
+            lastPlayedAt: DateTime.fromMillisecondsSinceEpoch(last.updatedAt),
+            scheduledAt: null,
+            estimated: false,
+          ));
+        }
+      }
+      // 更新检查成功时缓存的目录：补齐未看的新集（第 17 集），不存播放地址。
+      for (final entry in catalog) {
+        final token = (entry['id'] ?? '').toString();
+        final label = (entry['label'] ?? '').toString().trim();
+        if (token.isEmpty || label.isEmpty || !tokenSeen.add(token)) continue;
+        final order = (entry['order'] as num?)?.toInt();
+        final record = watchByToken[token];
+        final watched = record == null
+            ? null
+            : switch (record.status) {
+                EpisodeWatchStatus.watched => true,
+                EpisodeWatchStatus.unknown => null,
+                _ => false,
+              };
+        final key = episodeStateKeyFor(
+          workKey: workId,
+          episodeName: label,
+          episodeIndex: order != null ? order - 1 : 0,
+          versionId: 'unknown',
+        );
+        final scheduledAt = (entry['scheduledAt'] as num?)?.toInt();
+        episodes.add((
+          id: key,
+          label: label,
+          order: order,
+          regular: entry['regular'] != false,
+          trusted: entry['trusted'] != false,
+          available: true,
+          watched: watched,
+          positionMs: record?.positionMs ?? 0,
+          durationMs: record?.durationMs ?? 0,
+          lastPlayedAt: record == null
+              ? null
+              : DateTime.fromMillisecondsSinceEpoch(record.updatedAtMs),
+          scheduledAt: scheduledAt == null
+              ? null
+              : DateTime.fromMillisecondsSinceEpoch(scheduledAt),
+          estimated: entry['estimated'] == true,
+        ));
+      }
+      episodes.sort(_followEpisodeOrder);
+      final remarks = fav.remarks.trim();
+      works.add((
+        id: workId,
+        title: fav.displayTitle,
+        subtitle: remarks.isEmpty ? null : remarks,
+        ended: _followEndedFromRemarks(remarks),
+        episodes: List<FollowEpisode>.unmodifiable(episodes),
+      ));
+    }
+    return List<FollowWork>.unmodifiable(works);
+  }
+
+  static int _followEpisodeOrder(FollowEpisode a, FollowEpisode b) {
+    final oa = a.order;
+    final ob = b.order;
+    if (oa != null && ob != null) return oa.compareTo(ob);
+    if (oa != null) return -1;
+    if (ob != null) return 1;
+    return a.label.compareTo(b.label);
+  }
+
+  static bool? _followEndedFromRemarks(String remarks) {
+    final text = remarks.trim();
+    if (text.isEmpty) return null;
+    if (text.contains('完结') || text.contains('已完')) return true;
+    if (text.contains('全') && text.contains('集')) return true;
+    return null;
+  }
+
+  /// 从观看状态键还原 B 的剧集：id 用完整状态键，保证与播放器共用同一真值。
+  FollowEpisode? _followEpisodeFromWatchRecord(
+    String workId,
+    EpisodeWatchRecord record, {
+    String? catalogLabel,
+  }) {
+    final rest = record.key.substring(workId.length + 1);
+    final separator = rest.lastIndexOf('|v');
+    if (separator <= 0) return null;
+    final token = rest.substring(0, separator);
+    String label;
+    int? order;
+    var regular = true;
+    var trusted = true;
+    if (token.startsWith('SP')) {
+      final number = RegExp(r'^SP(\d+)').firstMatch(token)?.group(1);
+      label = number == null ? '特别篇' : '特别篇 $number';
+      regular = false;
+    } else if (token.startsWith('D')) {
+      label = '第 ${token.substring(1)} 天';
+      regular = false;
+    } else {
+      final match = RegExp(r'^S(\d+|-)?E(\d+)$').firstMatch(token);
+      if (match == null) {
+        if (!token.startsWith('IDX')) return null;
+        final index = int.tryParse(token.substring(3)) ?? 0;
+        label = '第${index + 1}集';
+        order = index + 1;
+        trusted = false;
+      } else {
+        final season = int.tryParse(match.group(1) ?? '');
+        final number = int.tryParse(match.group(2) ?? '') ?? 0;
+        label = season != null && season > 1
+            ? '第$season季 第$number集'
+            : '第$number集';
+        order = number;
+      }
+    }
+    final watched = switch (record.status) {
+      EpisodeWatchStatus.watched => true,
+      EpisodeWatchStatus.unknown => null,
+      _ => false,
+    };
+    final overrideLabel = (catalogLabel ?? '').trim();
+    if (overrideLabel.isNotEmpty) label = overrideLabel;
+    return (
+      id: record.key,
+      label: label,
+      order: order,
+      regular: regular,
+      trusted: trusted,
+      available: true,
+      watched: watched,
+      positionMs: record.positionMs,
+      durationMs: record.durationMs,
+      lastPlayedAt: DateTime.fromMillisecondsSinceEpoch(record.updatedAtMs),
+      scheduledAt: null,
+      estimated: false,
+    );
+  }
+
+  /// 观看状态键里的剧集 token（`S1E17` / `SP1` / `D20240510` / `IDX3`）。
+  String? _followEpisodeTokenOfKey(String workId, String key) {
+    if (!key.startsWith('$workId|')) return null;
+    final rest = key.substring(workId.length + 1);
+    final separator = rest.lastIndexOf('|v');
+    if (separator <= 0) return null;
+    return rest.substring(0, separator);
+  }
+
+  /// 读取某个作品的轻量目录（只含稳定集标识与标签）。
+  List<Map<String, dynamic>> _followCatalogFor(ViewerId viewer, String workId) {
+    final raw = store.readFollowCatalogsRawForViewer(viewer);
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return const [];
+      final entry = decoded[workId];
+      if (entry is! Map) return const [];
+      final episodes = entry['episodes'];
+      if (episodes is! List) return const [];
+      return [
+        for (final item in episodes)
+          if (item is Map) Map<String, dynamic>.from(item),
+      ];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// 成功详情刷新后缓存目录；空详情/超时不写，绝不保存播放地址或请求头。
+  void _rememberFollowCatalog(ViewerId owner, String workId, FollowWork work) {
+    if (work.episodes.isEmpty) return;
+    final raw = store.readFollowCatalogsRawForViewer(owner);
+    var doc = <String, dynamic>{};
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) doc = Map<String, dynamic>.from(decoded);
+      } catch (_) {
+        // 损坏目录不阻塞更新检查：整份重建，但只影响目录缓存。
+        doc = <String, dynamic>{};
+      }
+    }
+    doc[workId] = {
+      'updatedAt': DateTime.now().millisecondsSinceEpoch,
+      'episodes': [
+        for (final episode in work.episodes)
+          {
+            'id': episode.id,
+            'label': episode.label,
+            'order': episode.order,
+            'regular': episode.regular,
+            'trusted': episode.trusted,
+            'scheduledAt': episode.scheduledAt?.millisecondsSinceEpoch,
+            'estimated': episode.estimated,
+          },
+      ],
+    };
+    if (doc.length > 300) {
+      final keys = doc.keys.toList()
+        ..sort((a, b) {
+          final ua = (doc[a] is Map)
+              ? ((doc[a] as Map)['updatedAt'] as num?)?.toInt() ?? 0
+              : 0;
+          final ub = (doc[b] is Map)
+              ? ((doc[b] as Map)['updatedAt'] as num?)?.toInt() ?? 0
+              : 0;
+          return ua.compareTo(ub);
+        });
+      for (final key in keys.take(doc.length - 300)) {
+        doc.remove(key);
+      }
+    }
+    unawaited(store.writeFollowCatalogsRawForViewer(owner, jsonEncode(doc)));
+  }
+
+  /// 追剧中心批量标记：直接写播放器共用的观看状态（不新增第二套真值）。
+  ///
+  /// 事务语义：任一集写入失败或中途切档，恢复批量前的原始文档并返回 false，
+  /// 不留下“写了一半却整批失败”的中间状态。
+  Future<bool> applyFollowWatchedChanges(
+    String workId,
+    Map<String, bool?> changes,
+  ) async {
+    final owner = activeViewerId;
+    final watch = EpisodeWatchStateStore(store, viewerId: owner);
+    final existing = watch.load();
+    final before = watch.snapshotRaw();
+    var ok = true;
+    var changed = false;
+    for (final entry in changes.entries) {
+      final key = entry.key;
+      if (!key.startsWith('$workId|')) continue;
+      changed = true;
+      final duration = existing[key]?.durationMs ?? 0;
+      final applied = switch (entry.value) {
+        true => await watch.markWatchedManual(key: key, durationMs: duration),
+        false => await watch.markUnwatched(key: key, durationMs: duration),
+        null => await watch.markUnknown(key: key),
+      };
+      if (!applied) {
+        ok = false;
+        break;
+      }
+    }
+    if (changed && (!ok || activeViewerId.value != owner.value)) {
+      await watch.restoreRaw(before ?? '');
+      return false;
+    }
+    if (ok) notifyListeners();
+    return ok;
+  }
+
+  /// 更新检查专用：把详情归一成 B 的作品快照（id 为跨线路稳定的集数标识）。
+  FollowWork _followWorkForDetail(
+    String workId,
+    FavoriteItem fav,
+    VodDetail detail,
+  ) {
+    final episodes = <FollowEpisode>[];
+    final seen = <String>{};
+    final flags = detail.flags.isNotEmpty
+        ? detail.flags
+        : detail.episodes.keys.toList();
+    for (final flag in flags) {
+      final list = detail.episodes[flag] ?? const <Episode>[];
+      for (var index = 0; index < list.length; index++) {
+        final episode = list[index];
+        final info = normalizeEpisodeInfo(episode.name);
+        String token;
+        int? order;
+        var regular = true;
+        if (info.isSpecial) {
+          token = 'SP${info.episode ?? 0}:${info.season ?? '-'}';
+          regular = false;
+        } else if (info.dateOrdinal != null) {
+          token = 'D${info.dateOrdinal}';
+          regular = false;
+        } else if (info.episode != null) {
+          token = 'S${info.season ?? '-'}E${info.episode}';
+          order = info.episode;
+        } else {
+          token = 'IDX$index';
+        }
+        final trusted =
+            info.episode != null || info.isSpecial || info.dateOrdinal != null;
+        if (!seen.add(token)) continue;
+        episodes.add((
+          id: token,
+          label: episode.name.trim().isEmpty
+              ? '第${index + 1}集'
+              : episode.name.trim(),
+          order: order,
+          regular: regular,
+          trusted: trusted,
+          available: true,
+          watched: null,
+          positionMs: 0,
+          durationMs: 0,
+          lastPlayedAt: null,
+          scheduledAt: null,
+          estimated: false,
+        ));
+      }
+    }
+    episodes.sort(_followEpisodeOrder);
+    final remarks = fav.remarks.trim();
+    return (
+      id: workId,
+      title: fav.displayTitle,
+      subtitle: remarks.isEmpty ? null : remarks,
+      ended: _followEndedFromRemarks(remarks),
+      episodes: List<FollowEpisode>.unmodifiable(episodes),
+    );
   }
 
   /// 打开收藏详情后清除「有更新」标记（指纹已在新值上，不会重复提醒）。
@@ -4239,8 +5416,12 @@ class AppState extends ChangeNotifier {
     Map<String, String> headers = const {},
     int positionMs = 0,
     int durationMs = 0,
+    int totalEpisodes = 0,
+    ViewerId? viewerId,
+    String? viewerSessionId,
   }) async {
     final key = '${detail.sourceKey}|${detail.id}';
+    final episodeToken = '$flag|$episodeName|$episodeIndex';
     final now = DateTime.now().millisecondsSinceEpoch;
     // 历史是明文落盘的，只记防盗链需要的头；Cookie / Authorization 属于
     // 账号凭据，不能跟着历史一起写出去（网盘线路也不复用历史地址）。
@@ -4250,54 +5431,212 @@ class AppState extends ChangeNotifier {
         if (safeHeaderKeys.contains(entry.key.toLowerCase()))
           entry.key: entry.value,
     };
-    history = [
-      HistoryItem(
-        key: key,
-        name: detail.name,
-        updatedAt: now,
-        sourceKey: detail.sourceKey,
-        sourceName: site?.displayName ?? '',
-        vodId: detail.id,
-        detailRequestId: detail.detailRequestId,
-        pic: detail.cleanPic,
-        remarks: detail.remarks,
-        flag: flag,
-        episodeName: episodeName,
-        episodeIndex: episodeIndex,
-        url: url,
-        rawUrl: rawUrl,
-        headers: savedHeaders,
+    final item = HistoryItem(
+      key: key,
+      name: detail.name,
+      updatedAt: now,
+      sourceKey: detail.sourceKey,
+      sourceName: site?.displayName ?? '',
+      vodId: detail.id,
+      detailRequestId: detail.detailRequestId,
+      pic: detail.cleanPic,
+      remarks: detail.remarks,
+      flag: flag,
+      episodeName: episodeName,
+      episodeIndex: episodeIndex,
+      url: url,
+      rawUrl: rawUrl,
+      headers: savedHeaders,
+      positionMs: positionMs,
+      durationMs: durationMs,
+    );
+    final runtime = viewerRuntime;
+    if (runtime == null) {
+      await _writeHistoryItemDirect(item, viewerId ?? activeViewerId);
+      return;
+    }
+    final owner = viewerId ?? runtime.activeViewerId;
+    final meta = _historyTargetMeta(
+      detail: detail,
+      site: site,
+      flag: flag,
+      episodeIndex: episodeIndex,
+      episodeName: episodeName,
+    );
+    final target = buildPlaybackTarget(
+      detail: detail,
+      site: site,
+      flag: flag,
+      episodeIndex: episodeIndex,
+      episodeName: episodeName,
+      profileId: activeProfileId,
+      totalEpisodes: totalEpisodes,
+    );
+    if (runtime.secondaryWindow) {
+      // 子窗口绝不把整份历史（含媒体地址/请求头）写进共享偏好或队列：
+      // 只提交该目标的增量进度事件，历史条目由主窗口按映射落盘。
+      final sid = viewerSessionId ?? 'child-$now-${++_playbackSessionSeq}';
+      final session = await runtime.childSessionFor(
+        sessionId: sid,
+        viewerId: owner,
+        target: target,
+        explicitReplay: true,
+        authorizationRef: 'ui',
+      );
+      final binding = _AppPlaybackBinding(
+        session: session,
+        target: session.target,
+        seq: 1,
+        viewerId: session.viewerId,
+        historyKey: key,
+        episodeToken: episodeToken,
+      );
+      _playbackBindings[key] = binding;
+      final decision = await runtime.enqueueChildProgress(
+        session: session,
+        seq: 1,
         positionMs: positionMs,
         durationMs: durationMs,
-      ),
-      ...history.where((h) => h.key != key),
-    ];
-    final limit = playerSettings.historyLimit.clamp(30, 500).toInt();
-    if (history.length > limit) {
-      history = history.take(limit).toList();
+        historyKey: key,
+        meta: meta,
+      );
+      if (!decision.accepted) {
+        AppLog.w(
+          'viewer',
+          '子窗口历史进度入队失败：${decision.reason.name} ${decision.message ?? ''}',
+        );
+      }
+      return;
     }
-    await store.saveHistory(history);
-    notifyListeners();
+    final ok = await _recordPlaybackOpenViaRuntime(
+      runtime: runtime,
+      owner: owner,
+      target: target,
+      item: item,
+      historyKey: key,
+      meta: meta,
+      episodeToken: episodeToken,
+      sessionId: viewerSessionId,
+    );
+    if (!ok) {
+      // 运行时校验/落盘不可用时保留只读提示，不用旧快照覆盖历史。
+      AppLog.w('viewer', '主窗口历史写入失败（未覆盖现有历史）');
+    }
+  }
+
+  Future<void> _writeHistoryItemDirect(
+    HistoryItem item,
+    ViewerId viewer,
+  ) async {
+    final ok = await applyProgressToHistory(
+      store: store,
+      viewerId: viewer,
+      targetKey: '',
+      positionMs: item.positionMs,
+      durationMs: item.durationMs,
+      updatedAtMs: item.updatedAt,
+      eventId: 'local:${item.key}:${item.updatedAt}',
+      fullItem: item,
+      keepLimit: _historyKeepLimit,
+    );
+    if (ok) _reloadActiveHistoryFromStore(viewer);
+  }
+
+  Future<void> _updateHistoryProgressDirect(
+    ViewerId viewer,
+    String key,
+    int positionMs,
+    int durationMs,
+    int now, {
+    String? episodeToken,
+  }) async {
+    final ok = await updateHistoryProgressInStore(
+      store: store,
+      viewerId: viewer,
+      historyKey: key,
+      positionMs: positionMs,
+      durationMs: durationMs,
+      updatedAtMs: now,
+      eventId: 'local-progress:$key:$now',
+      keepLimit: _historyKeepLimit,
+      expectedEpisodeToken: episodeToken,
+    );
+    if (ok) _reloadActiveHistoryFromStore(viewer);
   }
 
   Future<void> updateHistoryProgress(
     String key,
     int positionMs,
-    int durationMs,
-  ) async {
-    var changed = false;
-    history = history.map((h) {
-      if (h.key != key) return h;
-      changed = true;
-      return h.copyWith(
+    int durationMs, {
+    ViewerId? viewerId,
+    String? episodeToken,
+  }) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final requestedViewer = viewerId ?? activeViewerId;
+    final runtime = viewerRuntime;
+    if (runtime == null) {
+      await _updateHistoryProgressDirect(
+        requestedViewer,
+        key,
+        positionMs,
+        durationMs,
+        now,
+        episodeToken: episodeToken,
+      );
+      return;
+    }
+    final binding = _playbackBindings[key];
+    final bindingMatches =
+        binding != null &&
+        // 显式传入成员时必须与绑定一致；未传成员（旧调用/子窗晚回调）沿用绑定归属。
+        (viewerId == null || binding.viewerId == viewerId) &&
+        (episodeToken == null || binding.episodeToken == episodeToken);
+    if (runtime.secondaryWindow) {
+      if (!bindingMatches) {
+        // 不再用整表快照兜底：缺少匹配会话绑定时宁可不写，也不覆盖主窗口新数据。
+        AppLog.w('viewer', '子窗口缺少匹配的播放会话绑定，跳过历史进度写入');
+        return;
+      }
+      binding.seq++;
+      final decision = await runtime.enqueueChildProgress(
+        session: binding.session,
+        seq: binding.seq,
         positionMs: positionMs,
         durationMs: durationMs,
-        updatedAt: DateTime.now().millisecondsSinceEpoch,
+        historyKey: key,
       );
-    }).toList();
-    if (!changed) return;
-    await store.saveHistory(history);
-    notifyListeners();
+      if (!decision.accepted && decision.message != 'alreadyQueued') {
+        AppLog.w(
+          'viewer',
+          '子窗口进度入队失败：${decision.reason.name} ${decision.message ?? ''}',
+        );
+      }
+      return;
+    }
+    if (bindingMatches) {
+      binding.seq++;
+      final decision = await runtime.submitMainProgress(
+        session: binding.session,
+        seq: binding.seq,
+        positionMs: positionMs,
+        durationMs: durationMs,
+      );
+      if (decision.accepted ||
+          decision.reason == MergeReason.duplicateIgnored) {
+        _reloadActiveHistoryFromStore(binding.viewerId);
+      } else if (decision.message == 'historyPersistFailed') {
+        AppLog.w('viewer', '主窗口历史进度写入失败');
+      }
+      return;
+    }
+    await _updateHistoryProgressDirect(
+      requestedViewer,
+      key,
+      positionMs,
+      durationMs,
+      now,
+      episodeToken: episodeToken,
+    );
   }
 
   /// 合并两份墓碑：同一个 key 保留版本更新的一个；清空版本取更新的一方。
@@ -5371,5 +6710,162 @@ class AppState extends ChangeNotifier {
   Future<void> removeLocalMediaDir(String dir) async {
     await localMedia.removeDir(dir);
     notifyListeners();
+  }
+}
+
+List<String> _backupRestoreStorageKeys(LocalStore store) => [
+  store.scopedKey(LocalStore.kFavorites),
+  store.scopedKey(LocalStore.kHistory),
+  store.scopedKey(LocalStore.kHistoryTombstones),
+  store.scopedKey(LocalStore.kSearchHistory),
+  store.scopedKey(LocalStore.kFollowBooks),
+  store.scopedKey(LocalStore.kViewingEvents),
+  LocalStore.kProfiles,
+  LocalStore.kActiveProfile,
+  LocalStore.kActiveSite,
+  LocalStore.kActiveLiveProfile,
+  LocalStore.kActiveLive,
+  LocalStore.kPlayerSettings,
+  LocalStore.kProxy,
+  LocalStore.kDriveAccounts,
+  LocalStore.kLocalLives,
+  LocalStore.kAssrtToken,
+  LocalStore.kCustomSubtitleApis,
+  LocalStore.kLiveUaPolicy,
+  LocalStore.kDanmakuSettings,
+  LocalStore.kContentFilter,
+  LocalStore.kKazumiRules,
+  LocalStore.kThemeMode,
+  LocalStore.kAccentIndex,
+  LocalStore.kNavBarSize,
+  LocalStore.kNavBarAutoHide,
+  LocalStore.kHomeColumns,
+  LocalStore.kHomeBrowseMode,
+  LocalStore.kLiveLayoutMode,
+  LocalStore.kShowMovieQuotes,
+];
+
+/// 备份导入前内存字段快照；写入中途失败时与偏好快照一起回滚。
+class _BackupRollbackState {
+  _BackupRollbackState._(
+    this.profiles,
+    this.activeProfileId,
+    this.activeSiteKey,
+    this.activeLiveProfileId,
+    this.activeLiveKey,
+    this.favorites,
+    this.history,
+    this.historyTombstones,
+    this.searchHistory,
+    this.playerSettings,
+    this.proxy,
+    this.driveAccounts,
+    this.localLives,
+    this.assrtToken,
+    this.customSubtitleApis,
+    this.liveUaPolicy,
+    this.danmakuSettings,
+    this.contentFilter,
+    this.themeMode,
+    this.accentIndex,
+    this.navBarSize,
+    this.navBarAutoHide,
+    this.homeColumns,
+    this.homeBrowseMode,
+    this.liveLayoutMode,
+    this.showMovieQuotes,
+    this.kazumiRules,
+    this.kazumiRev,
+  );
+
+  factory _BackupRollbackState.capture(AppState s) => _BackupRollbackState._(
+    s.profiles,
+    s.activeProfileId,
+    s.activeSiteKey,
+    s.activeLiveProfileId,
+    s.activeLiveKey,
+    s.favorites,
+    s.history,
+    s.historyTombstones,
+    s.searchHistory,
+    s.playerSettings,
+    s.proxy,
+    Map<String, DriveAccount>.of(s.driveAccounts),
+    List<LiveBean>.of(s.localLives),
+    s.assrtToken,
+    s.customSubtitleApis,
+    s.liveUaPolicy,
+    s.danmakuSettings,
+    s.contentFilter,
+    s.themeMode,
+    s.accentIndex,
+    s.navBarSize,
+    s.navBarAutoHide,
+    s.homeColumns,
+    s.homeBrowseMode,
+    s.liveLayoutMode,
+    s.showMovieQuotes,
+    s.kazumiRules,
+    s._kazumiRev,
+  );
+
+  final List<ConfigProfile> profiles;
+  final String? activeProfileId;
+  final String? activeSiteKey;
+  final String? activeLiveProfileId;
+  final String? activeLiveKey;
+  final List<FavoriteItem> favorites;
+  final List<HistoryItem> history;
+  final HistoryTombstones historyTombstones;
+  final List<String> searchHistory;
+  final PlayerSettings playerSettings;
+  final ProxyConfig proxy;
+  final Map<String, DriveAccount> driveAccounts;
+  final List<LiveBean> localLives;
+  final String assrtToken;
+  final String customSubtitleApis;
+  final LiveUaPolicy liveUaPolicy;
+  final DanmakuSettings danmakuSettings;
+  final ContentFilterSettings contentFilter;
+  final ThemeMode themeMode;
+  final int accentIndex;
+  final int navBarSize;
+  final bool navBarAutoHide;
+  final int homeColumns;
+  final int homeBrowseMode;
+  final int liveLayoutMode;
+  final bool showMovieQuotes;
+  final List<KazumiRule> kazumiRules;
+  final int kazumiRev;
+
+  void restore(AppState s) {
+    s.profiles = profiles;
+    s.activeProfileId = activeProfileId;
+    s.activeSiteKey = activeSiteKey;
+    s.activeLiveProfileId = activeLiveProfileId;
+    s.activeLiveKey = activeLiveKey;
+    s.favorites = favorites;
+    s.history = history;
+    s.historyTombstones = historyTombstones;
+    s.searchHistory = searchHistory;
+    s.playerSettings = playerSettings;
+    s.proxy = proxy;
+    s.driveAccounts = driveAccounts;
+    s.localLives = localLives;
+    s.assrtToken = assrtToken;
+    s.customSubtitleApis = customSubtitleApis;
+    s.liveUaPolicy = liveUaPolicy;
+    s.danmakuSettings = danmakuSettings;
+    s.contentFilter = contentFilter;
+    s.themeMode = themeMode;
+    s.accentIndex = accentIndex;
+    s.navBarSize = navBarSize;
+    s.navBarAutoHide = navBarAutoHide;
+    s.homeColumns = homeColumns;
+    s.homeBrowseMode = homeBrowseMode;
+    s.liveLayoutMode = liveLayoutMode;
+    s.showMovieQuotes = showMovieQuotes;
+    s.kazumiRules = kazumiRules;
+    s._kazumiRev = kazumiRev;
   }
 }

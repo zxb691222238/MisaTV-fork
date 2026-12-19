@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// 快捷键 / 滚轮调音量时短暂出现的音量提示。
 ///

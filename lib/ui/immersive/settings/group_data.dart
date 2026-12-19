@@ -1,14 +1,17 @@
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/logging/app_log.dart';
-import '../../../services/backup_data.dart';
 import '../../../services/fonts/hero_fonts.dart';
+import '../../../services/relay/local_relay.dart';
+import '../../../services/playback/cache_download_identity.dart';
 import '../../../services/tv_file_store.dart';
 import '../../../state/app_state.dart';
+import '../../widgets/play_diagnosis_panel.dart';
+import '../../widgets/backup_restore_flow.dart';
 import '../../widgets/uc_tv_login_dialog.dart';
 import '../../widgets/xunlei_login_dialog.dart';
 import '../../pages/downloads_page.dart';
@@ -31,7 +34,17 @@ TvGroup driveGroup(AppState app) => TvGroup(
       title: '下载管理',
       hint: '播放器下载的视频与边播缓存；支持暂停 / 继续 / 删除',
       run: (context) => Navigator.of(context).push(
-        MaterialPageRoute<void>(builder: (_) => const VideoDownloadsPage()),
+        MaterialPageRoute<void>(
+          builder: (_) => VideoDownloadsPage(
+            cache: LocalRelay.instance.streamCache,
+            identityForEntry: (entry) => cacheEntryDownloadIdentity(
+              memberId: app.activeViewerId.value,
+              subscriptionId: app.activeProfileId ?? '',
+              cacheKey: entry.key,
+            ),
+            titleForEntry: cacheEntryDownloadTitle,
+          ),
+        ),
       ),
     ),
     TvActionItem(
@@ -144,21 +157,21 @@ TvGroup dataGroup(AppState app) => TvGroup(
             if (context.mounted) _snack(context, '读取备份失败');
             return;
           }
-          final data = BackupData.parse(text);
           if (!context.mounted) return;
-          final ok = await showImmersiveConfirm(
+          final result = await restoreBackupImmersive(
             context,
-            title: '导入设置备份？',
-            message:
-                '会用备份内容覆盖当前的订阅档案、收藏、历史、播放设置与网盘 Cookie。'
-                '备份文件里的网盘凭据是明文，请只导入你信任的文件。',
-            confirmLabel: '覆盖导入',
-            destructive: true,
+            app,
+            rawText: text,
           );
-          if (!ok) return;
-          await app.restoreBackupData(data);
-          if (context.mounted) _snack(context, '设置备份已导入');
+          if (context.mounted) _snack(context, result.message);
         },
+      ),
+      TvActionItem(
+        icon: Icons.monitor_heart_outlined,
+        title: '近期线路质量',
+        hint: '本次运行内最近线路样本；按成员隔离，仅当前窗口',
+        run: (context) =>
+            showRecentLineStatsDialog(context, memberKey: app.activeMemberKey),
       ),
       TvActionItem(
         icon: Icons.content_cut_rounded,
@@ -231,36 +244,50 @@ TvGroup dataGroup(AppState app) => TvGroup(
     TvActionItem(
       icon: Icons.history_rounded,
       title: '清空观看历史',
-      hint: '${app.history.length} 条记录',
+      hint: '${app.history.where(app.familyAllowsHistory).length} 条记录',
       destructive: true,
-      enabled: () => app.history.isNotEmpty,
+      enabled: () => app.history.any(app.familyAllowsHistory),
       run: (context) async {
         final ok = await showImmersiveConfirm(
           context,
-          title: '清空全部观看历史？',
-          message: '此操作不可恢复',
+          title: app.familyRestrictedActive ? '清空可见的观看历史？' : '清空全部观看历史？',
+          message: app.familyRestrictedActive
+              ? '只删除当前档案可见的记录，受限记录保留'
+              : '此操作不可恢复',
           confirmLabel: '清空',
           destructive: true,
         );
-        if (ok) await app.clearHistory();
+        if (!ok) return;
+        // 逐条删除可见记录，受限内容不因计数隐藏而被连带清除。
+        for (final item
+            in app.history
+                .where(app.familyAllowsHistory)
+                .toList(growable: false)) {
+          await app.removeHistory(item.key);
+        }
       },
     ),
     TvActionItem(
       icon: Icons.favorite_border_rounded,
       title: '清空收藏',
-      hint: '${app.favorites.length} 条收藏',
+      hint: '${app.favorites.where(app.familyAllowsFavorite).length} 条收藏',
       destructive: true,
-      enabled: () => app.favorites.isNotEmpty,
+      enabled: () => app.favorites.any(app.familyAllowsFavorite),
       run: (context) async {
         final ok = await showImmersiveConfirm(
           context,
-          title: '清空全部收藏？',
-          message: '此操作不可恢复',
+          title: app.familyRestrictedActive ? '清空可见的收藏？' : '清空全部收藏？',
+          message: app.familyRestrictedActive
+              ? '只删除当前档案可见的收藏，受限条目保留'
+              : '此操作不可恢复',
           confirmLabel: '清空',
           destructive: true,
         );
         if (!ok) return;
-        for (final item in List.of(app.favorites)) {
+        for (final item
+            in app.favorites
+                .where(app.familyAllowsFavorite)
+                .toList(growable: false)) {
           await app.removeFavorite(item.key);
         }
       },

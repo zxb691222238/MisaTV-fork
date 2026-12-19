@@ -167,3 +167,17 @@ Map<String, String> splitUrlHeaders(String raw) {
   }
   return out;
 }
+
+/// TVBox 用 # 分集 / 分线路，但井号键帽（可省略 VS16）是一个完整字符。
+final _playlistSeparator = RegExp(r'#(?!\uFE0F?\u20E3)');
+final _keycapHash = RegExp(r'#(?=\uFE0F?\u20E3)');
+
+Iterable<String> splitPlaylistEntries(String text) =>
+    text.split(_playlistSeparator);
+
+/// HTTP URL 中的裸 # 会被当成 fragment；蜘蛛的非 URL 参数保持原样。
+String escapeKeycapHash(String value) =>
+    value.contains('#') &&
+        RegExp(r'^https?://', caseSensitive: false).hasMatch(value)
+    ? value.replaceAll(_keycapHash, '%23')
+    : value;

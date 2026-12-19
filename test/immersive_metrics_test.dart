@@ -1,5 +1,6 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kniephos/core/app_variant.dart';
 import 'package:kniephos/ui/immersive/immersive_metrics.dart';
 
 /// 沉浸 / TV 的响应式断点：左侧导航栏只在真正的大屏上启用。
@@ -47,12 +48,21 @@ void main() {
     expect(m.contentTop, 20 + 28);
   });
 
-  testWidgets('矮屏（手机横屏）回落到顶部栏', (tester) async {
+  testWidgets('横屏矮屏：普通手机回落到顶部栏，TV 960×540 使用侧栏', (tester) async {
     final m = await _metrics(tester, const Size(960, 540));
-    expect(m.short, isTrue);
-    expect(m.useRail, isFalse);
-    expect(m.contentLeft, 0);
-    expect(m.contentTop, m.topBarHeight + 8);
+    if (kMisaTv) {
+      expect(m.short, isFalse);
+      expect(m.useRail, isTrue);
+      expect(m.contentLeft, 76);
+      expect(m.contentTop, 28);
+      expect(m.heroHeight, lessThanOrEqualTo(540 - m.contentTop));
+      expect(m.heroHeight, greaterThanOrEqualTo(180));
+    } else {
+      expect(m.short, isTrue);
+      expect(m.useRail, isFalse);
+      expect(m.contentLeft, 0);
+      expect(m.contentTop, m.topBarHeight + 8);
+    }
   });
 
   testWidgets('窄屏（手机竖屏）回落到顶部栏', (tester) async {
@@ -74,13 +84,28 @@ void main() {
     expect(m.useRail, isTrue);
   });
 
-  testWidgets('手机横屏：Hero 不超出可视区，标题整体缩小', (tester) async {
+  testWidgets('手机横屏：Hero 不超出可视区，标题整体缩小；TV 851×393 保持顶栏并收敛 Hero', (
+    tester,
+  ) async {
     final m = await _metrics(tester, const Size(851, 393));
-    expect(m.short, isTrue);
-    // 原来统一 clamp 到 420，比整屏还高，底部主按钮被裁到屏幕外。
-    expect(m.heroHeight, lessThanOrEqualTo(393 - m.contentTop));
-    expect(m.heroHeight, greaterThanOrEqualTo(180));
-    expect(m.heroTitleScale, lessThan(1));
+    if (kMisaTv) {
+      // short 仍明确排除 TV（960×540 走侧栏）；851<900 无法使用侧栏，保持顶栏导航，
+      // 但 Hero 必须按实际可用高度收敛，避免主操作被挤出首屏。
+      expect(m.short, isFalse);
+      expect(m.useRail, isFalse);
+      expect(m.contentLeft, 0);
+      expect(m.heroHeight, lessThanOrEqualTo(393 - m.contentTop));
+      expect(m.heroHeight, greaterThanOrEqualTo(180));
+      expect(m.heroTitleScale, lessThan(1));
+    } else {
+      expect(m.short, isTrue);
+      expect(m.contentLeft, 0);
+      expect(m.contentTop, m.topBarHeight + 8);
+      // 原来统一 clamp 到 420，比整屏还高，底部主按钮被裁到屏幕外。
+      expect(m.heroHeight, lessThanOrEqualTo(393 - m.contentTop));
+      expect(m.heroHeight, greaterThanOrEqualTo(180));
+      expect(m.heroTitleScale, lessThan(1));
+    }
   });
 
   testWidgets('手机竖屏：Hero 半屏、标题缩小', (tester) async {

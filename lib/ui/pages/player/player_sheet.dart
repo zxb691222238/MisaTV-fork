@@ -1,4 +1,7 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 
 import '../../../app.dart';
@@ -33,6 +36,8 @@ Future<T?> showPlayerSheet<T>(
   required String title,
   required WidgetBuilder builder,
   bool autofocusFirst = true,
+  bool rightDrawer = false,
+  FocusNode? restoreFocus,
 }) {
   playerSheetDepth.value = playerSheetDepth.value + 1;
   var released = false;
@@ -42,20 +47,72 @@ Future<T?> showPlayerSheet<T>(
     playerSheetDepth.value = playerSheetDepth.value - 1;
   }
 
-  return showModalBottomSheet<T>(
+  if (!rightDrawer) {
+    return showModalBottomSheet<T>(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(
+          top: Radius.circular(ImmersiveTokens.radiusSheet),
+        ),
+      ),
+      builder: (ctx) => _PlayerSheetFrame(
+        title: title,
+        autofocusFirst: autofocusFirst,
+        builder: builder,
+      ),
+    ).whenComplete(release);
+  }
+
+  // 宽桌面右侧抽屉：从右侧滑入，保留同一套焦点/Esc 关闭逻辑；
+  // 关闭后把焦点还给打开前的入口控件（切换选集/线路后回原入口）。
+  final previousFocus = restoreFocus ?? FocusManager.instance.primaryFocus;
+  final width = (MediaQuery.sizeOf(context).width * 0.38).clamp(340.0, 480.0);
+  return showGeneralDialog<T>(
     context: context,
-    isScrollControlled: true,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(
-        top: Radius.circular(ImmersiveTokens.radiusSheet),
+    barrierDismissible: true,
+    barrierLabel: title,
+    barrierColor: Colors.black54,
+    transitionDuration: const Duration(milliseconds: 200),
+    pageBuilder: (dialogCtx, _, _) => Align(
+      alignment: Alignment.centerRight,
+      child: Material(
+        key: const ValueKey('player-side-drawer'),
+        color: Theme.of(dialogCtx).colorScheme.surface,
+        elevation: 16,
+        child: SizedBox(
+          width: width,
+          height: double.infinity,
+          child: SafeArea(
+            left: false,
+            child: _PlayerSheetFrame(
+              title: title,
+              autofocusFirst: autofocusFirst,
+              builder: builder,
+            ),
+          ),
+        ),
       ),
     ),
-    builder: (ctx) => _PlayerSheetFrame(
-      title: title,
-      autofocusFirst: autofocusFirst,
-      builder: builder,
+    transitionBuilder: (ctx, animation, _, child) => SlideTransition(
+      position: Tween<Offset>(
+        begin: const Offset(1, 0),
+        end: Offset.zero,
+      ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
+      child: child,
     ),
-  ).whenComplete(release);
+  ).whenComplete(() {
+    release();
+    if (previousFocus != null &&
+        (previousFocus.context?.mounted ?? false) &&
+        previousFocus.canRequestFocus) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (previousFocus.context?.mounted ?? false) {
+          previousFocus.requestFocus();
+        }
+      });
+    }
+  });
 }
 
 /// 聚合面板里的一项：图标 + 标题 + 当前值摘要，OK 进入对应面板。
@@ -84,22 +141,24 @@ Future<void> showPlayerMenuSheet(
   return showPlayerSheet<void>(
     context,
     title: title,
-    builder: (ctx) => Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        for (final entry in entries)
-          PlayerSheetTile(
-            leading: Icon(entry.icon),
-            title: entry.title,
-            subtitle: entry.subtitle,
-            enabled: entry.enabled,
-            onTap: () {
-              Navigator.of(ctx).pop();
-              entry.onTap();
-            },
-          ),
-      ],
+    builder: (ctx) => SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final entry in entries)
+            PlayerSheetTile(
+              leading: Icon(entry.icon),
+              title: entry.title,
+              subtitle: entry.subtitle,
+              enabled: entry.enabled,
+              onTap: () {
+                Navigator.of(ctx).pop();
+                entry.onTap();
+              },
+            ),
+        ],
+      ),
     ),
   );
 }
@@ -289,17 +348,47 @@ class _PlayerSheetFrame extends StatefulWidget {
 
 class _PlayerSheetFrameState extends State<_PlayerSheetFrame> {
   final FocusNode _node = FocusNode(debugLabel: 'player-sheet');
+  Timer? _focusRetry;
 
   @override
   void initState() {
     super.initState();
     if (widget.autofocusFirst) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _focusFirstItem());
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _focusFirstItem();
+        // 从聚合菜单直接进入二级面板时，上一个面板退场会在转场末尾清掉焦点：
+        // 在转场期间持续补焦，直到焦点真正落到当前面板内（或到达重试上限）。
+        _focusRetry?.cancel();
+        var attempts = 0;
+        _focusRetry = Timer.periodic(const Duration(milliseconds: 80), (t) {
+          attempts++;
+          final route = ModalRoute.of(context);
+          final animation = route?.animation;
+          final closing =
+              animation != null &&
+              (animation.status == AnimationStatus.reverse ||
+                  animation.status == AnimationStatus.dismissed);
+          final hasFocused = _node.traversalDescendants.any(
+            (n) => n.hasPrimaryFocus,
+          );
+          if (!mounted ||
+              hasFocused ||
+              attempts >= 10 ||
+              closing ||
+              (route != null && !route.isCurrent)) {
+            t.cancel();
+            _focusRetry = null;
+            return;
+          }
+          _focusFirstItem();
+        });
+      });
     }
   }
 
   @override
   void dispose() {
+    _focusRetry?.cancel();
     _node.dispose();
     super.dispose();
   }

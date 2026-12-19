@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../models/video_download.dart';
 import '../../models/video_download_record.dart';
+import 'download_resume.dart';
 
 /// 浏览器版没有可写的本地目录：保留接口，任务立即给出可读错误。
 class VideoDownloadTask {
@@ -15,11 +16,15 @@ class VideoDownloadTask {
     bool? hls,
     String? outputDir,
     String? targetPath,
+    DownloadResumeState resume = DownloadResumeState.empty,
+    String expectedSha256 = '',
+    Duration idleTimeout = const Duration(seconds: 20),
   }) {
     final task = VideoDownloadTask._();
     task.progress.value = const VideoDownloadProgress(
       stage: '不可用',
       error: '浏览器版不支持下载视频，请使用桌面版',
+      failureCode: DownloadFailureCode.unsupportedFormat,
     );
     return task;
   }
@@ -45,6 +50,17 @@ String videoDownloadExtension(String url, [String fallback = 'mp4']) =>
     fallback;
 
 String allocateDownloadPath(String dir, String title, String url) => '';
+
+String downloadExtensionForContentType(
+  String contentType, [
+  String fallback = 'mp4',
+]) => fallback;
+
+String allocateDownloadPathForExtension(
+  String dir,
+  String title,
+  String extension,
+) => '';
 
 Future<void> deleteDownloadFile(String path) async {}
 

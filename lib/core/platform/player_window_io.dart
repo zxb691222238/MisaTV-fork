@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:screen_retriever/screen_retriever.dart';
@@ -78,6 +78,7 @@ Future<void> registerMainPlayerWindowBridge({
   required Future<void> Function() onSync,
   required Future<void> Function(String keyword) onSearch,
   required Future<void> Function() onClosed,
+  Future<void> Function()? onViewerSync,
 }) async {
   if (!supportsStandalonePlayerWindow || _mainBridgeRegistered) return;
   _mainBridgeRegistered = true;
@@ -89,6 +90,13 @@ Future<void> registerMainPlayerWindowBridge({
     switch (call.method) {
       case 'sync':
         await onSync();
+        return true;
+      case 'viewer-sync':
+        if (onViewerSync != null) {
+          await onViewerSync();
+        } else {
+          await onSync();
+        }
         return true;
       case 'closed':
         await onClosed();

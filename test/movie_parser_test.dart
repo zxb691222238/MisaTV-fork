@@ -2,6 +2,18 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kniephos/services/movie_parser.dart';
 
 void main() {
+  test('键帽不分集，中文、组合表情及已编码字符保留', () {
+    final entries = MovieParser.parseEpisodes(
+      r'标题#️⃣$https://example.org/电影🎥/👩‍💻#️⃣%20.mp4#二$云盘/🎬#️⃣',
+    );
+    expect(entries, hasLength(2));
+    expect(entries.first.name, '标题#️⃣');
+    final uri = Uri.parse(entries.first.url);
+    expect(uri.hasFragment, isFalse);
+    expect(uri.pathSegments, ['电影🎥', '👩‍💻#️⃣ .mp4']);
+    expect(entries.last.url, '云盘/🎬#️⃣');
+  });
+
   group('MovieParser XML', () {
     test('解析分类、列表与选集', () {
       const xml = r'''
